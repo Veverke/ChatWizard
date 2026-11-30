@@ -31,6 +31,14 @@ export interface KbEngineResult {
      * when no structure exists and the model labels are rendered as-is.
      */
     categoryOrder?: string[];
+    /**
+     * Root categories **the user** created by hand in the shared structure.
+     * They render as ordinary slices but are *user folders*, not computed
+     * categories — the header metadata must not count them as categories.
+     */
+    userCategories?: string[];
+    /** How many folders of the shared structure the user created/amended. */
+    userFolderCount?: number;
     /** ISO-8601 timestamp of the last KB update (generation or incremental refresh). */
     lastUpdated?: string;
 }
@@ -69,6 +77,8 @@ export async function mergeIntoResult(
         usedLlm: existing.usedLlm,
         lastUpdated: existing.lastUpdated,
         ...(existing.categoryOrder ? { categoryOrder: existing.categoryOrder } : {}),
+        ...(existing.userCategories ? { userCategories: existing.userCategories } : {}),
+        ...(existing.userFolderCount !== undefined ? { userFolderCount: existing.userFolderCount } : {}),
     };
 }
 
@@ -93,6 +103,8 @@ export function removeFromResult(
         usedLlm: existing.usedLlm,
         lastUpdated: existing.lastUpdated,
         ...(existing.categoryOrder ? { categoryOrder: existing.categoryOrder } : {}),
+        ...(existing.userCategories ? { userCategories: existing.userCategories } : {}),
+        ...(existing.userFolderCount !== undefined ? { userFolderCount: existing.userFolderCount } : {}),
     };
 }
 
@@ -220,5 +232,7 @@ export function buildKbEntriesFromClassifications(
         total: entries.length,
         usedLlm: anyLlm,
         ...(resolved.categoryOrder ? { categoryOrder: resolved.categoryOrder } : {}),
+        ...(resolved.userCategories ? { userCategories: resolved.userCategories } : {}),
+        ...(resolved.userFolderCount > 0 ? { userFolderCount: resolved.userFolderCount } : {}),
     };
 }

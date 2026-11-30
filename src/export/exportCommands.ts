@@ -1,9 +1,10 @@
 import * as vscode from 'vscode';
 import * as path from 'path';
 import { SessionIndex } from '../index/sessionIndex';
-import { Session, SessionSummary } from '../types/index';
-import { SessionTreeItem } from '../views/sessionTreeProvider';
-import { serializeSession, serializeSessions } from '../export/markdownSerializer';
+import { FolderStore } from '../index/folderStore';
+import { Session, SessionFolder, SessionSummary } from '../types/index';
+import { SessionTreeItem, FolderGroupTreeItem } from '../views/sessionTreeProvider';
+import { serializeSession, serializeSessions, serializeFolderExport } from '../export/markdownSerializer';
 import { friendlySourceName, sourceCodiconId } from '../ui/sourceUi';
 
 // ---------------------------------------------------------------------------
@@ -24,6 +25,50 @@ function defaultFolderUri(): vscode.Uri {
     if (folders && folders.length > 0) { return folders[0].uri; }
     const home = process.env['USERPROFILE'] ?? process.env['HOME'] ?? '/';
     return vscode.Uri.file(home);
+}
+
+/**
+ * Collects every chat of a folder — the ones filed directly in it **and** the
+ * ones in all of its nested child folders — in newest-first order.
+ *
+ * Sessions are de-duplicated (a chat cannot be in two folders, but a tree read
+ * while it is being edited can hand the same id twice) and chats missing from
+ * the index are skipped. `folders` may be `null` (store not loaded, or an export
+ * from a row only) — then just the folder's own sessions are returned.
+ */
+export function collectFolderSessions(
+    folder: SessionFolder,
+    folders: Map<string, SessionFolder> | null,
+    getSession: (sessionId: string) => Session | undefined | null,
+): Session[] {
+    const tree = folders ?? new Map<string, SessionFolder>([[folder.id, folder]]);
+    const root = tree.get(folder.id) ?? folder;
+
+    const sessionIds: string[] = [...root.sessionIds];
+    const visited = new Set<string>([root.id]);
+    const walk = (folderId: string): void => {
+        const current = tree.get(folderId);
+        if (!current) { return; }
+        for (const childId of current.childFolderIds) {
+            if (visited.has(childId)) { continue; } // circular-reference guard
+            visited.add(childId);
+            const child = tree.get(childId);
+            if (!child) { continue; }
+            sessionIds.push(...child.sessionIds);
+            walk(childId);
+        }
+    };
+    walk(root.id);
+
+    const seen = new Set<string>();
+    const sessions: Session[] = [];
+    for (const id of sessionIds) {
+        if (seen.has(id)) { continue; }
+        seen.add(id);
+        const session = getSession(id);
+        if (session) { sessions.push(session); }
+    }
+    return sessions.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
 }
 
 /**
@@ -84,6 +129,12 @@ export function registerExportCommands(
     context: vscode.ExtensionContext,
     index: SessionIndex,
     getOrderedSummaries?: () => SessionSummary[],
+    /**
+     * Resolves the folder trees the Sessions view renders (the user's own and the
+     * auto-classified one), so a folder export can walk nested child folders.
+     * Omit when folder export is not needed (tests).
+     */
+    getFolderStores?: () => { user: FolderStore | null; auto: FolderStore | null },
 ): void {
 
     // -----------------------------------------------------------------------
@@ -161,6 +212,47 @@ export function registerExportCommands(
                 .map(p => index.get(p.id))
                 .filter((s): s is Session => s !== null && s !== undefined);
             await performExport(sessions);
+        })
+    );
+
+    // -----------------------------------------------------------------------
+    // chatwizard.exportFolder — export a whole folder (nested folders included)
+    // -----------------------------------------------------------------------
+    context.subscriptions.push(
+        vscode.commands.registerCommand('chatwizard.exportFolder', async (item: FolderGroupTreeItem) => {
+            if (!item?.folder) { return; }
+
+            const stores = getFolderStores?.();
+            const store = item.origin === 'auto' ? stores?.auto : stores?.user;
+            // Prefer the store's own tree: a chat moved into the folder a second ago
+            // must be in the file even when the row was rendered before that.
+            let tree: Map<string, SessionFolder> | null = store?.getCached() ?? null;
+            if (store && !tree) { tree = await store.getAll(); }
+
+            const folder = tree?.get(item.folder.id) ?? item.folder;
+            const folderPath = (store?.getPath(folder.id) || folder.name);
+            const sessions = collectFolderSessions(folder, tree, id => index.get(id));
+
+            if (sessions.length === 0) {
+                vscode.window.showInformationMessage(`Folder "${folderPath}" has no chats to export.`);
+                return;
+            }
+
+            const uri = await vscode.window.showSaveDialog({
+                defaultUri: vscode.Uri.joinPath(
+                    defaultFolderUri(),
+                    `${safeFilename(folderPath.replace(/[\\/]+/g, '-'))}.md`,
+                ),
+                filters: { 'Markdown': ['md'] },
+                title: `Export folder "${folderPath}" — ${sessions.length} chat${sessions.length === 1 ? '' : 's'}`,
+            });
+            if (!uri) { return; }
+
+            // One document: a folder header, then every chat (nested folders
+            // included) separated by a visible rule line.
+            const markdown = serializeFolderExport(sessions, folderPath);
+            await vscode.workspace.fs.writeFile(uri, Buffer.from(markdown, 'utf8'));
+            await vscode.window.showTextDocument(uri);
         })
     );
 

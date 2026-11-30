@@ -411,87 +411,98 @@ export class ChatSessionArranger {
                 return { ...base, reason: 'no-sessions', durationMs: Date.now() - startedAt };
             }
 
-            let classifications: SessionClassification[];
-            let revision = classificationRevision;
-            if (this.options.classify) {
-                // Injected pipeline (tests / custom callers) — no shared store writes.
-                classifications = await this.options.classify(sessions, {
-                    levels: 2,
-                    onProgress: this.options.onProgress,
+            // One "busy" scope for the **whole** run: the model work *and* the
+            // folder rebuild that follows it. Both views keep their spinner (and
+            // hide the partial tree/chart) until the finished structure is on
+            // disk — that is what "the run completed" means to the user.
+            const endRun = this.classificationStore.beginWork(
+                `Classifying ${sessions.length} chat${sessions.length === 1 ? '' : 's'}…`,
+            );
+            try {
+                let classifications: SessionClassification[];
+                let revision = classificationRevision;
+                if (this.options.classify) {
+                    // Injected pipeline (tests / custom callers) — no shared store writes.
+                    classifications = await this.options.classify(sessions, {
+                        levels: 2,
+                        onProgress: this.options.onProgress,
+                    });
+                } else {
+                    // Exactly the classification the knowledge base uses: same prompt
+                    // depth, same consolidation, no view projection. Because both sides
+                    // ask for the same labels, a run over already-classified chats
+                    // changes nothing and the KB pie chart stays exactly as it is.
+                    const shared = await classifySessionsShared(sessions, this.classificationStore, {
+                        levels: 2,
+                        onProgress: this.options.onProgress,
+                        pruneMissing: true,
+                    });
+                    classifications = shared.classifications;
+                    revision = shared.revision;
+                }
+
+                // Neither the free model nor the embedding model produced a real topic:
+                // keep the previous tree (and the previous state) instead of flattening
+                // everything into a single "Other" folder. A later run retries.
+                if (!classifications.some(c => c.category !== 'Other')) {
+                    this.log.warn(
+                        'Automatic classification produced no topic labels ' +
+                        '(no free model and no embedding model available) — keeping the previous tree.',
+                    );
+                    return { ...base, reason: 'no-signal', durationMs: Date.now() - startedAt };
+                }
+
+                // The category cap shapes the *shared* structure: it is applied while
+                // the tree is built, and the knowledge base derives its categories
+                // from that tree — so capping here caps both views. The proposal
+                // labels in the classification store stay uncapped, which is what
+                // lets a later run raise the cap again without re-classifying.
+                const treeClassifications = categoryCount > 0
+                    ? enforceCategoryCount(classifications, categoryCount)
+                    : classifications;
+
+                const plan = buildFolderTreePlan(treeClassifications, maxDepth);
+                const existing = this.folderStore.getCached() ?? await this.folderStore.load();
+
+                // Rebuild the classifier's structure *around* the user's amendments
+                // (manually created/renamed/moved folders, manually placed sessions,
+                // deleted folders) instead of overwriting them.
+                const reconciled = reconcileAutoTree({
+                    specs: plan.tree,
+                    placements: plan.placements,
+                    existing,
+                    amendments: previous?.amendments,
+                    knownSessionIds: new Set(sessions.map(s => s.id)),
                 });
-            } else {
-                // Exactly the classification the knowledge base uses: same prompt
-                // depth, same consolidation, no view projection. Because both sides
-                // ask for the same labels, a run over already-classified chats
-                // changes nothing and the KB pie chart stays exactly as it is.
-                const shared = await classifySessionsShared(sessions, this.classificationStore, {
-                    levels: 2,
-                    onProgress: this.options.onProgress,
-                    pruneMissing: true,
-                });
-                classifications = shared.classifications;
-                revision = shared.revision;
+                await this.folderStore.save(reconciled.folders);
+
+                const state: AutoClassifyState = {
+                    version: AUTO_CLASSIFY_STATE_VERSION,
+                    lastRunAt: (this.options.now?.() ?? new Date()).toISOString(),
+                    fingerprint,
+                    sessionCount: sessions.length,
+                    categoryCount,
+                    maxDepth,
+                    usedLlm: classifications.some(c => c.usedLlm),
+                    categories: summarizeTree(plan.tree),
+                    amendments: reconciled.amendments,
+                    classificationRevision: revision,
+                };
+                await this.stateStore.save(state);
+                this.lastState = state;
+
+                return {
+                    ran: true,
+                    reason: 'completed',
+                    sessionCount: sessions.length,
+                    categoryCount: plan.tree.length,
+                    folderCount: reconciled.folders.size,
+                    usedLlm: state.usedLlm,
+                    durationMs: Date.now() - startedAt,
+                };
+            } finally {
+                endRun();
             }
-
-            // Neither the free model nor the embedding model produced a real topic:
-            // keep the previous tree (and the previous state) instead of flattening
-            // everything into a single "Other" folder. A later run retries.
-            if (!classifications.some(c => c.category !== 'Other')) {
-                this.log.warn(
-                    'Automatic classification produced no topic labels ' +
-                    '(no free model and no embedding model available) — keeping the previous tree.',
-                );
-                return { ...base, reason: 'no-signal', durationMs: Date.now() - startedAt };
-            }
-
-            // The category cap shapes the *shared* structure: it is applied while
-            // the tree is built, and the knowledge base derives its categories
-            // from that tree — so capping here caps both views. The proposal
-            // labels in the classification store stay uncapped, which is what
-            // lets a later run raise the cap again without re-classifying.
-            const treeClassifications = categoryCount > 0
-                ? enforceCategoryCount(classifications, categoryCount)
-                : classifications;
-
-            const plan = buildFolderTreePlan(treeClassifications, maxDepth);
-            const existing = this.folderStore.getCached() ?? await this.folderStore.load();
-
-            // Rebuild the classifier's structure *around* the user's amendments
-            // (manually created/renamed/moved folders, manually placed sessions,
-            // deleted folders) instead of overwriting them.
-            const reconciled = reconcileAutoTree({
-                specs: plan.tree,
-                placements: plan.placements,
-                existing,
-                amendments: previous?.amendments,
-                knownSessionIds: new Set(sessions.map(s => s.id)),
-            });
-            await this.folderStore.save(reconciled.folders);
-
-            const state: AutoClassifyState = {
-                version: AUTO_CLASSIFY_STATE_VERSION,
-                lastRunAt: (this.options.now?.() ?? new Date()).toISOString(),
-                fingerprint,
-                sessionCount: sessions.length,
-                categoryCount,
-                maxDepth,
-                usedLlm: classifications.some(c => c.usedLlm),
-                categories: summarizeTree(plan.tree),
-                amendments: reconciled.amendments,
-                classificationRevision: revision,
-            };
-            await this.stateStore.save(state);
-            this.lastState = state;
-
-            return {
-                ran: true,
-                reason: 'completed',
-                sessionCount: sessions.length,
-                categoryCount: plan.tree.length,
-                folderCount: reconciled.folders.size,
-                usedLlm: state.usedLlm,
-                durationMs: Date.now() - startedAt,
-            };
         } catch (err) {
             this.log.warn(`Automatic classification failed: ${err}`);
             return {

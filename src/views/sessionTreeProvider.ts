@@ -37,6 +37,48 @@ function shortDate(iso: string): string {
     return `${day}-${month}-${year}`;
 }
 
+/**
+ * Formats an ISO timestamp as "DD-Mon-YY HH:mm" in the user's **local** time
+ * (e.g. "16-Jul-26 14:32").
+ *
+ * Session rows need minute precision, not just the day: two chats routinely
+ * carry the same title (`Refactor auth flow`, `Untitled Session`) and the date
+ * alone cannot tell them apart. Returns `''` for a missing or unparseable
+ * timestamp so the row omits the segment instead of printing `Invalid Date`.
+ */
+export function shortDateTime(iso: string | undefined): string {
+    if (!iso) { return ''; }
+    const ms = Date.parse(iso);
+    if (isNaN(ms)) { return ''; }
+    const d = new Date(ms);
+    const hh = String(d.getHours()).padStart(2, '0');
+    const mm = String(d.getMinutes()).padStart(2, '0');
+    return `${shortDate(iso)} ${hh}:${mm}`;
+}
+
+/**
+ * How fresh the last chat turn is — "just now", "5 min ago", "3 h ago",
+ * "2 d ago". Empty once the turn is a week or more old (the absolute date is
+ * then the useful number) or when the timestamp cannot be parsed.
+ *
+ * `now` is injectable so the value is testable without freezing the clock.
+ */
+export function lastTurnAge(iso: string | undefined, now: number = Date.now()): string {
+    if (!iso) { return ''; }
+    const ms = Date.parse(iso);
+    if (isNaN(ms)) { return ''; }
+    const diff = now - ms;
+    // A future timestamp means clock skew, not a turn from the future.
+    if (diff < 60_000) { return 'just now'; }
+    const minutes = Math.floor(diff / 60_000);
+    if (minutes < 60) { return `${minutes} min ago`; }
+    const hours = Math.floor(minutes / 60);
+    if (hours < 24) { return `${hours} h ago`; }
+    const days = Math.floor(hours / 24);
+    if (days < 7) { return `${days} d ago`; }
+    return '';
+}
+
 /** Builds a date range string from a set of session summaries. */
 function dateRangeLabel(summaries: SessionSummary[]): string | undefined {
     let min: string | undefined;
@@ -64,7 +106,11 @@ export class SessionTreeItem extends vscode.TreeItem {
         this.pinned  = pinned;
 
         const workspaceName = path.basename(summary.workspacePath ?? summary.workspaceId);
-        const date = summary.updatedAt.slice(0, 10);
+        // Date **and** local time of the last chat turn — the only thing that
+        // separates two chats sharing a title. Omitted when the source did not
+        // record a usable timestamp.
+        const lastTurn = shortDateTime(summary.updatedAt);
+        const lastTurnAgeLabel = lastTurnAge(summary.updatedAt);
         const msgCount = summary.messageCount;
         const sizeKb = summary.fileSizeBytes !== undefined
             ? `${(summary.fileSizeBytes / 1024).toFixed(1)} KB`
@@ -76,13 +122,21 @@ export class SessionTreeItem extends vscode.TreeItem {
                 ? '📦 archived (auto)  ·  '
                 : '';
         const tagsSuffix = tags && tags.length > 0 ? `  ·  ${tags.map(t => `${tagColorEmoji(t)} #${t}`).join(' ')}` : '';
-        this.description = sizeKb
-            ? `${archivedPrefix}${workspaceName} · ${date} · ${msgCount} msgs · ${sizeKb}${tagsSuffix}`
-            : `${archivedPrefix}${workspaceName} · ${date} · ${msgCount} msgs${tagsSuffix}`;
+        const metaParts = lastTurn
+            ? [workspaceName, lastTurn, `${msgCount} msgs`]
+            : [workspaceName, `${msgCount} msgs`];
+        if (sizeKb) { metaParts.push(sizeKb); }
+        this.description = `${archivedPrefix}${metaParts.join(' · ')}${tagsSuffix}`;
 
         const sourceName = friendlySourceName(summary.source);
         const modelLine = summary.model ? `\n\n**Model:** ${summary.model}` : '';
         const sizeLine = sizeKb ? `\n\n**Size:** ${msgCount} messages · ${sizeKb}` : `\n\n**Size:** ${msgCount} messages`;
+        // "16-Jul-26 14:32 · 5 min ago" — the row already shows the timestamp;
+        // the tooltip adds how fresh it is. Falls back to the raw ISO value when
+        // the timestamp cannot be parsed, so no information is ever lost.
+        const lastTurnText = lastTurn
+            ? (lastTurnAgeLabel ? `${lastTurn} · ${lastTurnAgeLabel}` : lastTurn)
+            : summary.updatedAt;
         const pinnedLine = pinned ? `\n\n📌 *Pinned*` : '';
         const archivedLine = summary.userArchived
             ? `\n\n🧊 *Archived by you — original source file deleted, ChatWizard copy retained*`
@@ -106,7 +160,7 @@ export class SessionTreeItem extends vscode.TreeItem {
                 `${lbl('Source:')} ${sourceName}` +
                 (summary.model ? `\n\n${lbl('Model:')} ${summary.model}` : '') +
                 `\n\n${lbl('Workspace:')} ${workspaceName}` +
-                `\n\n${lbl('Updated:')} ${summary.updatedAt.slice(0, 16).replace('T', ' ')}` +
+                `\n\n${lbl('Last turn:')} ${lastTurnText}` +
                 `\n\n${lbl('Size:')} ${sizeText}` +
                 `\n\n${summary.userMessageCount} prompts · ${summary.assistantMessageCount} responses` +
                 pinnedLine + archivedLine + tagsLine + summaryLine + interruptedLine + parseErrorsLine
@@ -118,7 +172,7 @@ export class SessionTreeItem extends vscode.TreeItem {
                 `**Title:** ${summary.title || 'Untitled Session'}\n\n` +
                 `**Source:** ${sourceName}${modelLine}\n\n` +
                 `**Workspace:** ${workspaceName}\n\n` +
-                `**Updated:** ${summary.updatedAt.slice(0, 16).replace('T', ' ')}` +
+                `**Last turn:** ${lastTurnText}` +
                 sizeLine + `\n\n` +
                 `${summary.userMessageCount} prompts · ${summary.assistantMessageCount} responses` +
                 pinnedLine + archivedLine + tagsLine + summaryLine + interruptedLine + parseErrorsLine
@@ -171,6 +225,34 @@ export class LoadingTreeItem extends vscode.TreeItem {
         super('Indexing sessions…', vscode.TreeItemCollapsibleState.None);
         this.iconPath = new vscode.ThemeIcon('loading~spin');
         this.contextValue = 'loading';
+    }
+}
+
+/**
+ * The single row **Group by Context** shows while an automatic classification
+ * run is in flight.
+ *
+ * The topic folders are not rendered at all during a run: the classification is
+ * written progressively, so a tree built mid-run lists a partial (often
+ * single-category) structure that has nothing to do with the result. The row
+ * carries the animated `loading~spin` codicon, which is visible from a glance —
+ * unlike a title-bar description, which is easy to miss.
+ */
+export class ClassifyingTreeItem extends vscode.TreeItem {
+    constructor(label?: string) {
+        super('Classifying your chat history…', vscode.TreeItemCollapsibleState.None);
+        this.id = 'autoFolder:__classifying__';
+        this.iconPath = new vscode.ThemeIcon('loading~spin');
+        this.description = label ?? 'auto-classification running';
+        this.contextValue = 'autoFolderClassifying';
+        const tooltip = new vscode.MarkdownString(
+            '**Auto-classification is running**\n\n' +
+            (label ? `_${label}_\n\n` : '') +
+            'The topic folders are hidden until the run completes, because the ' +
+            'categories produced so far are not the final classification.',
+        );
+        tooltip.isTrusted = true;
+        this.tooltip = tooltip;
     }
 }
 
@@ -494,7 +576,7 @@ export class SessionParseWarningDecorationProvider implements vscode.FileDecorat
 // Provider
 // ---------------------------------------------------------------------------
 
-export type SessionTreeNode = SessionTreeItem | DateGroupTreeItem | ContextGroupTreeItem | FolderGroupTreeItem | LoadMoreTreeItem | LoadingTreeItem | vscode.TreeItem;
+export type SessionTreeNode = SessionTreeItem | DateGroupTreeItem | ContextGroupTreeItem | FolderGroupTreeItem | LoadMoreTreeItem | LoadingTreeItem | ClassifyingTreeItem | vscode.TreeItem;
 
 export class SessionTreeProvider implements vscode.TreeDataProvider<SessionTreeNode> {
     private _onDidChangeTreeData = new vscode.EventEmitter<SessionTreeNode | undefined | void>();
@@ -545,6 +627,18 @@ export class SessionTreeProvider implements vscode.TreeDataProvider<SessionTreeN
      * Reset together with the filtered-list cache.
      */
     private _folderFilterIdsCache: ReadonlySet<string> | null | undefined = undefined;
+    /**
+     * True while a shared classification run is in flight.
+     *
+     * Drives **Group by Context**: no topic folder is rendered while it is set —
+     * the classification is written progressively, so a tree built mid-run is a
+     * partial (frequently one-category) structure that is not the result. The
+     * view shows a single animated spinner row instead, and the spinner goes
+     * away exactly when the run reports it is done.
+     */
+    private _classificationBusy = false;
+    /** Human-readable reason of the in-flight classification (e.g. "Classifying 12 chats…"). */
+    private _classificationBusyLabel: string | undefined;
 
     constructor(private readonly index: SessionIndex, private readonly extensionUri?: vscode.Uri) {
         // If the index already has data (e.g. in tests where sessions are upserted
@@ -637,6 +731,33 @@ export class SessionTreeProvider implements vscode.TreeDataProvider<SessionTreeN
     }
 
     // ------------------------------------------------------------------
+    // Classification in flight (Group by Context spinner)
+    // ------------------------------------------------------------------
+
+    /**
+     * Tells the view whether a shared classification run is in flight.
+     *
+     * While it is, **Group by Context** renders nothing but a spinner row: the
+     * classification store is written progressively, so any tree built from it
+     * mid-run is a partial structure (the reported symptom: a single category
+     * while the run was still going). The spinner disappears only when the run
+     * reports it is done, which is what `busy = false` means.
+     */
+    setClassificationBusy(busy: boolean, label?: string): void {
+        const nextLabel = busy ? label : undefined;
+        if (this._classificationBusy === busy && this._classificationBusyLabel === nextLabel) { return; }
+        this._classificationBusy = busy;
+        this._classificationBusyLabel = nextLabel;
+        this._onDidChangeTreeData.fire();
+    }
+
+    /** True while a classification run is in flight (the Context tree shows a spinner). */
+    isClassificationBusy(): boolean { return this._classificationBusy; }
+
+    /** Why the classification is running, when known ("Classifying 12 chats…"). */
+    getClassificationBusyLabel(): string | undefined { return this._classificationBusyLabel; }
+
+    // ------------------------------------------------------------------
     // Folder rows as checkboxes (Filter by Folder — manual selection)
     // ------------------------------------------------------------------
 
@@ -649,11 +770,81 @@ export class SessionTreeProvider implements vscode.TreeDataProvider<SessionTreeN
     /**
      * Turns the checkbox affordance on folder rows on/off. When off, folder rows
      * carry no checkbox at all (the plain tree the view always had).
+     *
+     * Leaving the mode **drops the folder selection** the checkboxes made. The
+     * checkboxes *are* the selection UI: without this, unticking every row is the
+     * only way back, and a forgotten tick keeps hiding nearly every chat with no
+     * checkbox left to untick — the tree then looks broken (no `(uncategorized)`,
+     * a single date bucket) instead of filtered.
+     *
+     * The selection is `SessionFilter.folderIds` — the same criterion
+     * *Filter Sessions… → Folders… → Select folders…* writes, and the same one the
+     * tick boxes render — so that criterion goes with the mode. A **name** filter
+     * (`folderName`) is not the checkboxes' and is left alone.
      */
     setFolderCheckboxMode(on: boolean): void {
         if (this._folderCheckboxMode === on) { return; }
         this._folderCheckboxMode = on;
+        if (!on) { this._dropFolderIdFilter(); }
         this._onDidChangeTreeData.fire();
+    }
+
+    /** Removes the checkbox-driven folder selection from the filter (no event fired). */
+    private _dropFolderIdFilter(): void {
+        if (!this._filter.folderIds || this._filter.folderIds.length === 0) { return; }
+        const rest: SessionFilter = { ...this._filter };
+        delete rest.folderIds;
+        this._filter = rest;
+        this._invalidateFilterAndSort();
+    }
+
+    /**
+     * True while a folder criterion (`folderIds` or `folderName`) narrows the view.
+     *
+     * A folder filter can hide *every* chat outside the chosen folders — including
+     * the whole `(uncategorized)` bucket and every other date group — so the view
+     * must be able to say so and offer a one-click way out
+     * ({@link clearFolderFilter}).
+     */
+    hasFolderFilter(): boolean {
+        const f = this._filter;
+        return (f.folderIds !== undefined && f.folderIds.length > 0) ||
+               (f.folderName !== undefined && f.folderName !== '');
+    }
+
+    /**
+     * Human-readable summary of the active folder criteria — folder paths for a
+     * selection (`"Git/Branching, Docs"`, first three then `+N`), the term for a
+     * name filter (`name contains "git"`) — or `null` when none is set.
+     */
+    getFolderFilterSummary(): string | null {
+        const f = this._filter;
+        const parts: string[] = [];
+        if (f.folderName) { parts.push(`name contains "${f.folderName}"`); }
+        if (f.folderIds && f.folderIds.length > 0) {
+            const names = f.folderIds.map(id => this._folderPathById(id) ?? id);
+            const shown = names.slice(0, 3).join(', ');
+            parts.push(names.length > 3 ? `${shown} +${names.length - 3}` : shown);
+        }
+        return parts.length > 0 ? parts.join(' · ') : null;
+    }
+
+    /**
+     * Drops both folder criteria and leaves the checkbox selection mode. Every
+     * other filter criterion (title, date, tags, …) is kept.
+     *
+     * @returns `true` when a folder criterion was actually removed.
+     */
+    clearFolderFilter(): boolean {
+        const hadFilter = this.hasFolderFilter();
+        const rest: SessionFilter = { ...this._filter };
+        delete rest.folderIds;
+        delete rest.folderName;
+        this._filter = rest;
+        this._folderCheckboxMode = false;
+        this._invalidateFilterAndSort();
+        this._onDidChangeTreeData.fire();
+        return hadFilter;
     }
 
     /** Checkbox state for a folder row, or `undefined` when checkboxes are off. */
@@ -669,23 +860,33 @@ export class SessionTreeProvider implements vscode.TreeDataProvider<SessionTreeN
     // ------------------------------------------------------------------
 
     /**
-     * Header metadata for **Group by Context**: how many categories (top-level
-     * topic folders) the shared classification currently has, and how many
-     * folders the user created/amended in it with **Create Folder**.
+     * Header metadata for **Group by Context**.
      *
-     * Returns `null` while the auto-classified tree does not exist yet, so the
-     * view description simply does not mention it.
+     * - **categories** are the topics the classifier computed — top-level folders
+     *   of the shared structure that the user did **not** create. A folder you
+     *   created is not a category, however high it sits in the tree.
+     * - **user folders** are the folders **you** own: every folder of your own
+     *   folder tree (both views render it) plus the folders you created/kept
+     *   by hand inside the classification tree.
+     *
+     * Returns `null` while neither tree exists yet, so the view description
+     * simply does not mention it.
      */
     getContextTreeStats(): { categories: number; userFolders: number } | null {
         const folders = this._autoFolderStore?.getCached();
-        if (!folders || folders.size === 0) { return null; }
+        const userTree = this._folderStore?.getCached();
+        const userTreeSize = userTree?.size ?? 0;
+        if ((folders?.size ?? 0) + userTreeSize === 0) { return null; }
+
         let categories = 0;
-        let userFolders = 0;
-        for (const folder of folders.values()) {
+        let userFolders = userTreeSize;
+        for (const folder of folders?.values() ?? []) {
+            if (folder.manual) {
+                // Created/renamed/moved by hand inside the classification tree.
+                userFolders++;
+                continue;
+            }
             if (folder.parentId === null) { categories++; }
-            // `manual` is set by the Create Folder / Create Subfolder / Rename
-            // Folder commands when they act on the auto-classified tree.
-            if (folder.manual) { userFolders++; }
         }
         return { categories, userFolders };
     }
@@ -935,13 +1136,17 @@ export class SessionTreeProvider implements vscode.TreeDataProvider<SessionTreeN
         const filterPart = this._filterDescription();
         const modePart = this._groupMode === 'context' ? 'context (auto)' : '';
         const right = filterPart ? `${sortPart}  ·  ${filterPart}` : sortPart;
-        // Group by Context: how many categories (top-level topic folders) the
-        // shared classification has, and how many folders the user created in it.
-        const stats = this._groupMode === 'context' ? this.getContextTreeStats() : null;
-        const statsPart = stats
-            ? `${stats.categories} categor${stats.categories === 1 ? 'y' : 'ies'}  ·  ` +
-              `${stats.userFolders} user folder${stats.userFolders === 1 ? '' : 's'}`
-            : '';
+        // Group by Context: how many categories the classifier computed and how
+        // many folders are yours. While a run is in flight neither number means
+        // anything yet, so the title says what the view is doing instead.
+        const classifying = this._groupMode === 'context' && this._classificationBusy;
+        const stats = this._groupMode === 'context' && !classifying ? this.getContextTreeStats() : null;
+        const statsPart = classifying
+            ? 'classifying…'
+            : stats
+                ? `${stats.categories} categor${stats.categories === 1 ? 'y' : 'ies'}  ·  ` +
+                  `${stats.userFolders} user folder${stats.userFolders === 1 ? '' : 's'}`
+                : '';
         const tail = [modePart, statsPart].filter(Boolean).join('  ·  ');
         return tail ? `${countPart}  ·  ${right}  ·  ${tail}` : `${countPart}  ·  ${right}`;
     }
@@ -1074,12 +1279,18 @@ export class SessionTreeProvider implements vscode.TreeDataProvider<SessionTreeN
     /** Finds the auto-classified folder that directly contains a session. */
     private _getParentAutoFolderForSession(sessionId: string): FolderGroupTreeItem | vscode.TreeItem | undefined {
         const folders = this._autoFolderStore?.getCached();
-        if (!folders) { return undefined; }
-        for (const folder of folders.values()) {
-            if (folder.sessionIds.includes(sessionId)) {
-                return this._makeAutoFolderItem(folder, folders);
+        if (folders) {
+            for (const folder of folders.values()) {
+                if (folder.sessionIds.includes(sessionId)) {
+                    return this._makeAutoFolderItem(folder, folders);
+                }
             }
         }
+        // Group by Context also renders the user's own folders, so a chat filed
+        // there resolves to that folder row before the (unclassified) bucket.
+        const userParent = this._getParentFolderForSession(sessionId);
+        if (userParent) { return userParent; }
+        if (!folders) { return undefined; }
         // Session not placed in the auto tree (yet) → parent is the (unclassified) bucket
         return this._makeAutoUnclassifiedItem(this._buildOrderedSummaries());
     }
@@ -1106,30 +1317,75 @@ export class SessionTreeProvider implements vscode.TreeDataProvider<SessionTreeN
     }
 
     /**
-     * Root-level items for groupMode='context': the classifier's topic folders.
-     * When the classifier has not produced a tree yet, a placeholder item explains
-     * how to populate it.
+     * Root-level items for groupMode='context': the classifier's topic folders
+     * **plus the user's own folders**.
+     *
+     * A folder the user creates is theirs, not a classification category — but it
+     * must survive switching between **Group by Folder** and **Group by Context**:
+     * your folder tree is stored once (`chatwizard-folders.json`) and both views
+     * render it. That is why a folder created in either view shows up in both.
+     *
+     * When neither tree exists yet, a placeholder item explains how it fills up.
      */
     private _buildAutoFolderGroups(): SessionTreeNode[] {
         const folders = this._autoFolderStore?.getCached();
-        if (!folders || folders.size === 0) {
-            return [this._makeAutoClassifyPlaceholder()];
+        const userFolders = this._folderStore?.getCached();
+        const items: SessionTreeNode[] = [];
+
+        if (folders && folders.size > 0) {
+            const roots = Array.from(folders.values())
+                .filter(f => f.parentId === null)
+                .sort((a, b) => a.name.localeCompare(b.name));
+            for (const folder of roots) {
+                items.push(this._makeAutoFolderItem(folder, folders));
+            }
         }
 
-        const roots = Array.from(folders.values())
-            .filter(f => f.parentId === null)
-            .sort((a, b) => a.name.localeCompare(b.name));
-
-        const items: SessionTreeNode[] = roots.map(folder => this._makeAutoFolderItem(folder, folders));
-
-        // Sessions the classifier did not place (new since the last run, manually
-        // removed from a folder, or orphaned by a deleted folder) stay visible here.
-        const unclassified = this._autoUnclassifiedSummaries(this._buildOrderedSummaries(), folders);
-        if (unclassified.length > 0) {
-            items.push(this._makeAutoUnclassifiedItem(unclassified));
+        // Your own folders, rendered after the computed categories. `origin`
+        // 'user' makes every folder action edit your tree, exactly like in
+        // Group by Folder (create subfolder, rename, delete, move chats…).
+        if (userFolders && userFolders.size > 0) {
+            const userRoots = Array.from(userFolders.values())
+                .filter(f => f.parentId === null)
+                .sort((a, b) => a.name.localeCompare(b.name));
+            for (const folder of userRoots) {
+                items.push(this._makeUserFolderItem(folder, userFolders));
+            }
         }
 
-        return items;
+        if (folders && folders.size > 0) {
+            // Sessions that are in neither tree (new since the last run, released
+            // from a folder, or orphaned by a deleted one) stay visible here. A
+            // chat filed in one of *your* folders is not "unclassified" — it is
+            // listed under that folder above.
+            const unclassified = this._autoUnclassifiedSummaries(this._buildOrderedSummaries(), folders)
+                .filter(s => !this._isInUserFolder(s.id, userFolders));
+            if (unclassified.length > 0) {
+                items.push(this._makeAutoUnclassifiedItem(unclassified));
+            }
+        }
+
+        return items.length > 0 ? items : [this._makeAutoClassifyPlaceholder()];
+    }
+
+    /** True when `sessionId` sits in a folder of the user's own tree. */
+    private _isInUserFolder(sessionId: string, userFolders: Map<string, SessionFolder> | null | undefined): boolean {
+        if (!userFolders) { return false; }
+        for (const folder of userFolders.values()) {
+            if (folder.sessionIds.includes(sessionId)) { return true; }
+        }
+        return false;
+    }
+
+    /** A folder row of the user's own tree (used by Group by Context too). */
+    private _makeUserFolderItem(
+        folder: SessionFolder,
+        folders: Map<string, SessionFolder>,
+    ): FolderGroupTreeItem {
+        const all = this._buildOrderedSummaries();
+        const idSet = new Set(this._collectDescendantFolderSessionIds(folder.id, folders, new Set()));
+        const stats = this._computeFolderStats(all.filter(s => idSet.has(s.id)));
+        return new FolderGroupTreeItem(folder, stats, this.index, all, 'user', this._checkboxStateFor(folder.id));
     }
 
     /** Sessions not assigned to any folder of the auto tree. */
@@ -1622,6 +1878,13 @@ export class SessionTreeProvider implements vscode.TreeDataProvider<SessionTreeN
         }
 
         if (element) { return []; }
+
+        // A classification run is in flight: the structure it is writing is
+        // partial, so no topic folder is rendered — a single animated spinner row
+        // says what the view is doing, for as long as the run lasts.
+        if (this._groupMode === 'context' && this._classificationBusy) {
+            return [new ClassifyingTreeItem(this._classificationBusyLabel)];
+        }
 
         const pinnedSet = new Set(this._pinnedIds);
         const all = this._buildOrderedSummaries();

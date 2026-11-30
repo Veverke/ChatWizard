@@ -177,6 +177,12 @@
         "icon": "$(checklist)"
       },
       {
+        "command": "chatwizard.clearFolderFilter",
+        "title": "Clear Folder Filter",
+        "category": "Chat Wizard",
+        "icon": "$(close)"
+      },
+      {
         "command": "chatwizard.combineChats",
         "title": "Combine Chats…",
         "category": "Chat Wizard",
@@ -371,6 +377,12 @@
         "title": "Export Selected Sessions…",
         "category": "Chat Wizard",
         "icon": "$(checklist)"
+      },
+      {
+        "command": "chatwizard.exportFolder",
+        "title": "📁 Export Folder to Markdown…",
+        "category": "Chat Wizard",
+        "icon": "$(export)"
       },
       {
         "command": "chatwizard.exportExcerpt",
@@ -1021,6 +1033,11 @@
           "group": "navigation@0"
         },
         {
+          "command": "chatwizard.clearFolderFilter",
+          "when": "view == chatwizardSessions && chatwizard.folderFilterActive",
+          "group": "navigation@0"
+        },
+        {
           "command": "chatwizard.configureSortOrder",
           "when": "view == chatwizardSessions",
           "group": "navigation@0"
@@ -1378,6 +1395,11 @@
           "group": "1_folder@3"
         },
         {
+          "command": "chatwizard.exportFolder",
+          "when": "viewItem == sessionFolder || viewItem == autoFolder",
+          "group": "2_export@1"
+        },
+        {
           "command": "chatwizard.createFolder",
           "when": "viewItem == sessionFolder || viewItem == folderUncategorized || viewItem == autoFolder || viewItem == autoFolderUnclassified",
           "group": "0_new@1"
@@ -1477,6 +1499,10 @@
         },
         {
           "command": "chatwizard.selectFolderFilter",
+          "when": "false"
+        },
+        {
+          "command": "chatwizard.clearFolderFilter",
           "when": "false"
         },
         {
@@ -1601,6 +1627,10 @@
         },
         {
           "command": "chatwizard.exportFromTreeSelection",
+          "when": "false"
+        },
+        {
+          "command": "chatwizard.exportFolder",
           "when": "false"
         },
         {

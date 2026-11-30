@@ -96,3 +96,52 @@ export function serializeSessions(sessions: Session[], _mode: 'combined', saniti
 
     return parts.join('\n');
 }
+
+// ---------------------------------------------------------------------------
+// Folder export (a whole folder of chats in one document)
+// ---------------------------------------------------------------------------
+
+/**
+ * Rule written **between** the chats of a folder export.
+ *
+ * Longer than the `---` a session already uses between its own turns, so the
+ * boundary between two exported chats is visible at a glance (and cannot be
+ * confused with a YAML front-matter / Markdown horizontal rule inside a chat).
+ */
+export const FOLDER_EXPORT_SEPARATOR = '---------------------------------------';
+
+/**
+ * Serialize every chat of a session folder as **one** Markdown document.
+ *
+ * The result is a short header naming the folder and how many chats it holds,
+ * followed by each chat in the given order and separated by
+ * {@link FOLDER_EXPORT_SEPARATOR}. Chats keep their own `#` title heading, so
+ * the document stays navigable in any Markdown viewer.
+ *
+ * @param folderName Full folder path (`"Git/Branching"`); omit for a plain list.
+ * @param sanitize   When true (default), unsafe Markdown link URLs are stripped. SEC-9.
+ */
+export function serializeFolderExport(
+    sessions: Session[],
+    folderName?: string,
+    sanitize = true,
+): string {
+    const parts: string[] = [];
+    // SEC-9: preamble warns renderers that content is AI-generated
+    parts.push(EXPORT_HEADER);
+    parts.push(folderName ? `# 📁 ${folderName}` : '# Chat Wizard Export');
+    parts.push('');
+    parts.push(`- **Chats:** ${sessions.length}`);
+    if (folderName) { parts.push(`- **Folder:** ${folderName}`); }
+    parts.push(`- **Exported:** ${new Date().toISOString().slice(0, 16).replace('T', ' ')}`);
+    parts.push('');
+
+    const bodies = sessions.map(session => serializeSession(session, sanitize).trimEnd());
+    parts.push(bodies.join(`\n\n${FOLDER_EXPORT_SEPARATOR}\n\n`));
+    parts.push('');
+    parts.push(FOLDER_EXPORT_SEPARATOR);
+    parts.push('');
+
+    return parts.join('\n');
+}
+

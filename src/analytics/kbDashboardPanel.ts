@@ -155,10 +155,11 @@ export class KbDashboardPanel {
     }
 
     /**
-     * Toggles the non-blocking "classifying" badge in the panel header.
+     * Toggles the blocking "classifying" overlay in the panel.
      *
-     * Unlike the generating overlay it never covers the content: the pie chart
-     * stays readable and clickable, it just says that the numbers may still move.
+     * It stays up for as long as a background classification runs, because the
+     * categories shown mid-run are partial: the chart is covered until the run
+     * completes, then the final payload is rendered.
      */
     static showClassifying(active: boolean, label?: string): void {
         if (KbDashboardPanel._panel) {
@@ -252,7 +253,23 @@ export class KbDashboardPanel {
             };
         });
 
-        return { slices, total: result.total, topLevelData, usedLlm: result.usedLlm, mode, lastUpdated: lastUpdated ?? '', categoryCount: allTypes.length };
+        // Header metadata: **categories** are the topics the classifier computed
+        // (plus the Unclassified bucket the chart shows). A top-level folder the
+        // user created renders as a slice too, but it is a *user folder* and is
+        // reported separately — counting it as a category was the bug.
+        const userCategories = new Set(result.userCategories ?? []);
+        const categoryCount = allTypes.filter(t => !userCategories.has(t)).length;
+
+        return {
+            slices,
+            total: result.total,
+            topLevelData,
+            usedLlm: result.usedLlm,
+            mode,
+            lastUpdated: lastUpdated ?? '',
+            categoryCount,
+            userFolderCount: result.userFolderCount ?? 0,
+        };
     }
 
     // ── Shell HTML ──────────────────────────────────────────────────────────
@@ -578,28 +595,32 @@ export class KbDashboardPanel {
       justify-content: center;
     }
 
-    /* ── "Classifying…" badge (never blocks the chart) ── */
-    #classifying-chip {
+    /* ── "Classifying…" overlay (covers the chart until the run completes) ── */
+    #classifying-overlay {
       display: none;
+      position: absolute;
+      inset: 0;
+      z-index: 90;
+      /*
+       * Opaque enough that no half-computed chart shows through: while a
+       * classification is running the pie chart is not the truth yet, so the
+       * user must not read it. The alpha keeps a hint of the view underneath.
+       */
+      background: color-mix(in srgb, var(--vscode-editor-background, #1e1e1e) 96%, transparent);
       align-items: center;
-      gap: 6px;
-      font-size: 0.72em;
-      opacity: 0.75;
-      padding: 2px 8px;
-      border-radius: 10px;
-      border: 1px solid var(--cw-border, rgba(255,255,255,0.14));
-      white-space: nowrap;
+      justify-content: center;
     }
-    #classifying-chip.visible { display: inline-flex; }
-    #classifying-chip .chip-spinner {
-      width: 10px;
-      height: 10px;
-      border: 2px solid var(--cw-border, rgba(255,255,255,0.18));
+    #classifying-overlay.visible { display: flex; }
+    #classifying-overlay .spinner {
+      width: 44px;
+      height: 44px;
+      border: 4px solid var(--cw-border, rgba(255,255,255,0.14));
       border-top-color: var(--cw-accent, #5B8AF5);
       border-radius: 50%;
       animation: spin 0.8s linear infinite;
-      flex: 0 0 auto;
     }
+    #classifying-overlay .state-title { font-size: 1.15em; opacity: 1; }
+    #classifying-overlay .state-desc { font-size: 0.9em; opacity: 0.65; }
     </style>
 </head>
 <body>
@@ -610,6 +631,19 @@ export class KbDashboardPanel {
         <div class="spinner"></div>
         <p class="state-title">Generating knowledge base…</p>
         <p class="state-desc">Classifying sessions by topic. This may take a moment.</p>
+      </div>
+    </div>
+
+    <!--
+      Classifying overlay: shown for as long as a background classification is
+      running. It covers the whole view (chart included) — the topics shown
+      mid-run are not the result yet, so nothing but the spinner is readable.
+    -->
+    <div id="classifying-overlay">
+      <div class="state-card">
+        <div class="spinner"></div>
+        <p class="state-title">Classifying your chats…</p>
+        <p class="state-desc" id="classifying-label">The topic breakdown appears here as soon as the run completes.</p>
       </div>
     </div>
 
@@ -640,11 +674,7 @@ export class KbDashboardPanel {
       <!-- Toolbar row (right-aligned) -->
       <div class="toolbar-row">
         <span style="font-size:0.75em;opacity:0.6;margin-right:auto;">Mode: <span id="mode-badge" class="mode-badge"></span></span>
-        <span id="classifying-chip" title="A background classification is running. The chart updates when it finishes.">
-          <span class="chip-spinner"></span>
-          <span id="classifying-label">Classifying…</span>
-        </span>
-        <span id="category-count-label" title="Categories in the knowledge base (top-level topics)" style="font-size:0.72em;opacity:0.55;margin-right:8px;"></span>
+        <span id="category-count-label" title="Categories come from the classifier (top-level topics). Folders you created are listed separately." style="font-size:0.72em;opacity:0.55;margin-right:8px;"></span>
         <span id="last-updated-label" style="font-size:0.72em;opacity:0.5;margin-right:8px;"></span>
         <button class="action-btn" id="exportBtn">📤 Export to Markdown</button>
       </div>
@@ -676,6 +706,8 @@ export class KbDashboardPanel {
     (function() {
       var vscode = acquireVsCodeApi();
       var kbChart = null;
+      /** True while a background classification run is in flight (overlay is up). */
+      var _classifying = false;
 
       function escHtml(s) {
         return String(s)
@@ -766,18 +798,28 @@ export class KbDashboardPanel {
       }
 
       /**
-       * Non-blocking "a classification is running" badge. The chart stays
-       * visible and interactive; the badge just explains why it may change.
+       * Background classification indicator.
+       *
+       * While a run is in flight the whole view is covered by an opaque overlay
+       * with a large spinner: the topics/chart shown mid-run are *not* the
+       * result (the classification store is written progressively), so nothing
+       * but the spinner may be readable. When the run completes the overlay is
+       * removed and the chart is rendered from the latest payload.
        */
       function setClassifying(active, label) {
-        var chip = document.getElementById('classifying-chip');
-        if (!chip) return;
-        if (active) {
-          var text = document.getElementById('classifying-label');
-          if (text) { text.textContent = label || 'Classifying…'; }
-          chip.classList.add('visible');
-        } else {
-          chip.classList.remove('visible');
+        _classifying = active === true;
+        var overlay = document.getElementById('classifying-overlay');
+        if (overlay) { overlay.classList.toggle('visible', _classifying); }
+        var text = document.getElementById('classifying-label');
+        if (text) {
+          text.textContent = _classifying && label
+            ? label
+            : 'The topic breakdown appears here as soon as the run completes.';
+        }
+        if (!_classifying) {
+          // The run may have produced a new payload while the overlay was up.
+          var st = vscode.getState && vscode.getState() || {};
+          if (st.lastPayload) { renderDashboard(st.lastPayload); }
         }
       }
 
@@ -902,14 +944,26 @@ export class KbDashboardPanel {
         }
 
         // Update category count (header metadata): how many top-level topics the
-        // knowledge base currently has — including folders you created that hold
-        // no chats yet.
+        // *classifier* produced, and separately how many folders you created.
+        // User folders are never counted as categories — they have their own
+        // number (and the chart renders them like any other slice).
         var categoryCountEl = document.getElementById('category-count-label');
         if (categoryCountEl) {
-          var categoryCount = payload.categoryCount || 0;
-          categoryCountEl.textContent = total > 0
-            ? categoryCount + (categoryCount === 1 ? ' category' : ' categories')
-            : '';
+          if (_classifying) {
+            // Mid-run numbers are not the result yet; the count comes back when
+            // the run completes (setClassifying(false) re-renders the payload).
+            categoryCountEl.textContent = '';
+          } else if (total > 0) {
+            var categoryCount = payload.categoryCount || 0;
+            var userFolderCount = payload.userFolderCount || 0;
+            var parts = [categoryCount + (categoryCount === 1 ? ' category' : ' categories')];
+            if (userFolderCount > 0) {
+              parts.push(userFolderCount + (userFolderCount === 1 ? ' user folder' : ' user folders'));
+            }
+            categoryCountEl.textContent = parts.join('  ·  ');
+          } else {
+            categoryCountEl.textContent = '';
+          }
         }
 
         document.getElementById('loading-state').style.display = 'none';

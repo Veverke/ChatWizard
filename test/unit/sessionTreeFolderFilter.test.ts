@@ -205,6 +205,151 @@ suite('SessionTreeProvider — Filter by Folder', () => {
     });
 });
 
+/**
+ * The Sessions view must never look *broken* because a folder filter is on.
+ *
+ * A folder filter hides every chat outside the chosen folders — in Group by
+ * Folder that removes the whole `(uncategorized)` bucket, and in Group by Date it
+ * leaves a single date group holding the one chat. Bug report: creating a folder
+ * and moving a chat into it made the `(uncategorized)` node disappear, and
+ * switching to Group by Date showed only that chat under one bucket.
+ *
+ * Covered here: the filter summary the view announces, the one-click
+ * `clearFolderFilter()`, and the checkbox selection mode giving its filter back
+ * when it is switched off (the tick that used to survive with no checkbox left).
+ */
+suite('SessionTreeProvider — folder filter is always visible and clearable', () => {
+    let dir: string;
+    let store: FolderStore;
+    let git: string;
+    let branching: string;
+    let docs: string;
+    let provider: SessionTreeProvider;
+
+    setup(async () => {
+        dir = tmpDir();
+        store = new FolderStore(dir);
+        const summaries = [
+            makeSummary('s1', 'Merge conflict', '2024-01-03T00:00:00Z'),
+            makeSummary('s2', 'Create branch', '2024-01-02T00:00:00Z'),
+            makeSummary('s3', 'Write docs', '2024-01-01T00:00:00Z'),
+            makeSummary('s4', 'Loose chat', '2024-01-01T00:00:00Z'),
+        ];
+        const gitFolder = await store.createFolder('Git');
+        const branchingFolder = await store.createFolder('Branching', gitFolder.id);
+        const docsFolder = await store.createFolder('Docs');
+        git = gitFolder.id;
+        branching = branchingFolder.id;
+        docs = docsFolder.id;
+        await store.moveSessionToFolder('s1', git);
+        await store.moveSessionToFolder('s2', branching);
+        await store.moveSessionToFolder('s3', docs);
+
+        provider = new SessionTreeProvider(makeIndex(summaries));
+        provider.setFolderStore(store);
+        provider.setGroupMode('folder');
+    });
+
+    teardown(() => {
+        try { fs.rmSync(dir, { recursive: true }); } catch { /* ignore */ }
+    });
+
+    test('no folder criteria → no summary, no folder filter', () => {
+        assert.strictEqual(provider.hasFolderFilter(), false);
+        assert.strictEqual(provider.getFolderFilterSummary(), null);
+
+        provider.setFilter({ title: 'docs' }); // an unrelated criterion does not count
+        assert.strictEqual(provider.hasFolderFilter(), false);
+        assert.strictEqual(provider.getFolderFilterSummary(), null);
+    });
+
+    test('the summary names the ticked folder paths and the name term', () => {
+        provider.setFilter({ folderIds: [branching] });
+        assert.strictEqual(provider.hasFolderFilter(), true);
+        assert.strictEqual(provider.getFolderFilterSummary(), 'Git/Branching');
+
+        provider.setFilter({ folderIds: [git, docs] });
+        assert.strictEqual(provider.getFolderFilterSummary(), 'Git, Docs');
+
+        provider.setFilter({ folderIds: [git, branching, docs] });
+        assert.strictEqual(provider.getFolderFilterSummary(), 'Git, Git/Branching, Docs');
+
+        provider.setFilter({ folderName: 'git' });
+        assert.strictEqual(provider.getFolderFilterSummary(), 'name contains "git"');
+
+        // The two ways of choosing folders are both named.
+        provider.setFilter({ folderName: 'git', folderIds: [docs] });
+        assert.strictEqual(provider.getFolderFilterSummary(), 'name contains "git" · Docs');
+    });
+
+    test('the summary truncates long selections with +N', async () => {
+        await store.createFolder('Alpha');
+        await store.createFolder('Beta');
+        const extra = await store.createFolder('Gamma');
+        provider.setFilter({ folderIds: [git, branching, docs, extra.id] });
+        const summary = provider.getFolderFilterSummary();
+        assert.ok(summary?.endsWith('+1'), `summary was: ${summary}`);
+    });
+
+    test('a ticked folder hides (uncategorized) — clearing brings every chat back', () => {
+        const idsOf = (items: readonly { id?: string }[]): string[] =>
+            items.map(item => item.id ?? '').filter(Boolean);
+
+        // Before: every chat is visible and the unfiled one sits in (uncategorized).
+        assert.deepStrictEqual(visibleIds(provider), ['s1', 's2', 's3', 's4']);
+        assert.ok(idsOf(provider.getChildren()).includes('folder:__uncategorized__'));
+
+        // Ticking a folder (what a checkbox click writes) hides everything else:
+        // (uncategorized) disappears entirely — the reported "broken tree".
+        provider.setFilter({ folderIds: [docs] });
+        assert.deepStrictEqual(visibleIds(provider), ['s3']);
+        assert.ok(!idsOf(provider.getChildren()).includes('folder:__uncategorized__'));
+
+        // The one-click way out restores the whole history.
+        assert.strictEqual(provider.clearFolderFilter(), true);
+        assert.deepStrictEqual(visibleIds(provider), ['s1', 's2', 's3', 's4']);
+        assert.ok(idsOf(provider.getChildren()).includes('folder:__uncategorized__'));
+        assert.strictEqual(provider.hasFolderFilter(), false);
+        assert.ok(!provider.getDescription().includes('⊘'));
+    });
+
+    test('switching the checkbox selection mode off drops the folders it ticked', () => {
+        provider.setFolderCheckboxMode(true);
+        provider.setFilter({ folderIds: [branching] });
+        assert.deepStrictEqual(visibleIds(provider), ['s2']);
+        assert.strictEqual(provider.isFolderCheckboxMode(), true);
+
+        // Turning the checkboxes off used to leave the filter behind with nothing
+        // left to untick — the tree stayed filtered (and looked broken) forever.
+        provider.setFolderCheckboxMode(false);
+        assert.strictEqual(provider.isFolderCheckboxMode(), false);
+        assert.strictEqual(provider.hasFolderFilter(), false);
+        assert.deepStrictEqual(visibleIds(provider), ['s1', 's2', 's3', 's4']);
+    });
+
+    test('the name filter survives leaving the checkbox mode (only ticks belong to it)', () => {
+        provider.setFolderCheckboxMode(true);
+        provider.setFilter({ folderName: 'docs' });
+        provider.setFolderCheckboxMode(false);
+        assert.strictEqual(provider.hasFolderFilter(), true);
+        assert.deepStrictEqual(visibleIds(provider), ['s3']);
+    });
+
+    test('clearFolderFilter keeps the other criteria and leaves the checkbox mode', () => {
+        provider.setFolderCheckboxMode(true);
+        provider.setFilter({ title: 'branch', folderIds: [git] });
+        assert.deepStrictEqual(visibleIds(provider), ['s2']);
+
+        assert.strictEqual(provider.clearFolderFilter(), true);
+        assert.strictEqual(provider.isFolderCheckboxMode(), false);
+        assert.deepStrictEqual(visibleIds(provider), ['s2'], 'the title criterion must survive');
+        assert.deepStrictEqual(provider.getFilter().title, 'branch');
+
+        // Nothing left to clear.
+        assert.strictEqual(provider.clearFolderFilter(), false);
+    });
+});
+
 suite('SessionTreeProvider — Group by Context header metadata', () => {
     let dir: string;
 
@@ -230,12 +375,34 @@ suite('SessionTreeProvider — Group by Context header metadata', () => {
         assert.ok(description.includes('2 categories'), `description was: ${description}`);
         assert.ok(description.includes('0 user folders'), `description was: ${description}`);
 
-        // A folder created with Create Folder in the context tree counts as yours.
+        // A folder created by hand inside the classification tree is **yours**:
+        // it must not inflate the category count (the reported bug).
         await autoStore.createFolder('Mine', undefined, { origin: 'auto', manual: true });
-        assert.deepStrictEqual(provider.getContextTreeStats(), { categories: 3, userFolders: 1 });
+        assert.deepStrictEqual(provider.getContextTreeStats(), { categories: 2, userFolders: 1 });
         const after = provider.getDescription();
-        assert.ok(after.includes('3 categories'), `description was: ${after}`);
+        assert.ok(after.includes('2 categories'), `description was: ${after}`);
         assert.ok(after.includes('1 user folder'), `description was: ${after}`);
+        assert.ok(!after.includes('3 categories'), `user folders must not count as categories: ${after}`);
+    });
+
+    test('folders of your own tree are user folders, never categories', async () => {
+        const summaries = [makeSummary('s1', 'Merge conflict')];
+        const autoStore = new FolderStore(dir, AUTO_FOLDER_FILE);
+        await autoStore.replaceTree([{ name: 'Git', sessionIds: ['s1'] }]);
+
+        const userStore = new FolderStore(dir);
+        const mine = await userStore.createFolder('My Project');
+        await userStore.createFolder('Sub', mine.id);
+
+        const provider = new SessionTreeProvider(makeIndex(summaries));
+        provider.setAutoFolderStore(autoStore);
+        provider.setFolderStore(userStore);
+        provider.setGroupMode('context');
+
+        assert.deepStrictEqual(provider.getContextTreeStats(), { categories: 1, userFolders: 2 });
+        const description = provider.getDescription();
+        assert.ok(description.includes('1 category'), `description was: ${description}`);
+        assert.ok(description.includes('2 user folders'), `description was: ${description}`);
     });
 
     test('no metadata before the tree exists', () => {
@@ -277,8 +444,66 @@ suite('KB dashboard — category count header metadata', () => {
         assert.strictEqual(payload.slices.length, 2);
     });
 
-    test('the shell renders the label that shows it', () => {
+    test('user folders are counted separately and never as categories', () => {
+        const entry = {
+            sessionId: 's1',
+            type: 'Git',
+            subtype: 'Branching',
+            title: 'Merge conflict',
+            summary: 'How to resolve merge conflicts',
+            tags: [],
+            createdAt: '2024-01-01T00:00:00Z',
+            usedLlm: true,
+        };
+        const result = {
+            entries: [entry],
+            grouped: new Map<string, unknown[]>([
+                ['Git', [entry]],
+                ['Docs', []],       // a folder the user created (empty, still rendered)
+                ['Mine', []],       // another one
+            ]),
+            total: 1,
+            usedLlm: true,
+            categoryOrder: ['Git', 'Docs', 'Mine'],
+            // The shared structure says Docs + Mine are *user* folders.
+            userCategories: ['Docs', 'Mine'],
+            userFolderCount: 2,
+        } as unknown as KbEngineResult;
+
+        const payload = KbDashboardPanel.buildPayload(result) as {
+            categoryCount: number;
+            userFolderCount: number;
+            slices: unknown[];
+        };
+        assert.strictEqual(payload.categoryCount, 1, 'only the computed category counts as a category');
+        assert.strictEqual(payload.userFolderCount, 2);
+        assert.strictEqual(payload.slices.length, 3, 'user folders still render as slices');
+    });
+
+    test('the shell renders the labels that show it', () => {
         const html = KbDashboardPanel.getShellHtml();
         assert.ok(html.includes('id="category-count-label"'), 'the KB header is missing the category-count label');
+    });
+});
+
+suite('KB dashboard — classifying overlay', () => {
+    test('the shell carries an overlay with a spinner and a label', () => {
+        const html = KbDashboardPanel.getShellHtml();
+        assert.ok(html.includes('id="classifying-overlay"'), 'the classifying overlay is missing');
+        assert.ok(html.includes('id="classifying-label"'), 'the classifying overlay has no label');
+        assert.ok(html.includes('.visible'), 'the overlay has no way to be shown/hidden');
+        assert.ok(!html.includes('classifying-chip'), 'the tiny header chip must be gone');
+    });
+
+    test('a "classifying" message shows/hides the overlay', () => {
+        const html = KbDashboardPanel.getShellHtml();
+        assert.ok(
+            /classifying-overlay[\s\S]*visible/.test(html),
+            'setClassifying() must toggle the overlay',
+        );
+        assert.ok(
+            html.includes("msg.type === 'classifying'"),
+            'the webview must handle the classifying message',
+        );
     });
 });
