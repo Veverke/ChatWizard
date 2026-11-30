@@ -184,14 +184,20 @@ export async function discoverCopilotWorkspacesAsync(): Promise<CopilotWorkspace
                 const workspacePath = await readWorkspaceJsonAsync(storageDir);
                 if (workspacePath === undefined) { return null; }
 
-                // Skip workspaces whose path no longer exists on disk (deleted / renamed folders).
+                // Older builds silently dropped workspaces whose folder no longer
+                // exists, which made every chat of a renamed repository invisible
+                // (and impossible to link back). Keep them: the session files are
+                // still readable, and the picker can offer to link them to the
+                // folder that replaced them.
+                let missing = false;
                 try {
                     await fs.promises.access(workspacePath);
                 } catch {
-                    return null;
+                    missing = true;
                 }
 
-                return { workspaceId: entry, workspacePath, storageDir } satisfies CopilotWorkspaceInfo;
+                const info: CopilotWorkspaceInfo = { workspaceId: entry, workspacePath, storageDir, missing };
+                return info;
             }));
 
             return items.filter((r): r is CopilotWorkspaceInfo => r !== null);

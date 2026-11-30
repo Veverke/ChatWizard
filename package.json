@@ -468,6 +468,18 @@
         "icon": "$(folder-library)"
       },
       {
+        "command": "chatwizard.linkPreviousLocation",
+        "title": "Link Previous Location…",
+        "category": "Chat Wizard",
+        "icon": "$(link)"
+      },
+      {
+        "command": "chatwizard.unlinkPreviousLocation",
+        "title": "Unlink Previous Location…",
+        "category": "Chat Wizard",
+        "icon": "$(debug-disconnect)"
+      },
+      {
         "command": "chatwizard.cbSortByDate",
         "title": "Sort by Date",
         "category": "Chat Wizard",
@@ -2045,6 +2057,21 @@
             "type": "string",
             "default": "",
             "description": "Custom directory for the shared SQLite cache (chatwizard-cache.db). When empty, uses a cross-IDE default: Windows → %LOCALAPPDATA%\\ChatWizard, macOS → ~/Library/Application Support/ChatWizard, Linux → ~/.local/share/chatwizard. All ChatWizard instances on the same machine converge on this location, so bookmarks, tags, notes, ratings, and parse state are shared across IDEs. Set this to a network or RAM-disk path for advanced scenarios."
+          },
+          "chatwizard.followRenames": {
+            "type": "string",
+            "default": "auto",
+            "enum": [
+              "auto",
+              "ask",
+              "off"
+            ],
+            "enumDescriptions": [
+              "Link automatically when a previous folder provably belongs to the same repository (same root commit and remote) and no longer exists; ask when the match is weaker.",
+              "Always ask before linking a previous folder to the current one.",
+              "Never link previous folders. Chats recorded under an old folder name stay hidden (they can still be adopted with the \"Link Previous Location\" command)."
+            ],
+            "description": "How Chat Wizard handles renamed or moved repositories. A VS Code workspace is identified by its folder path, so renaming a repository orphans every chat that was stored under the old name (GitHub Copilot behaves the same way). Chat Wizard fingerprints each workspace (git root commit + remote) and can adopt the old folder, so those chats become visible again."
           },
           "chatwizard.logLevel": {
             "type": "string",

@@ -354,6 +354,13 @@ export interface CopilotWorkspaceInfo {
     workspaceId: string;
     workspacePath: string;
     storageDir: string;
+    /**
+     * True when `workspacePath` no longer exists on disk (renamed, moved or
+     * deleted folder). Such a workspace is still surfaced — its chats are
+     * readable — instead of being silently dropped, so it can be linked to the
+     * folder that replaced it (see `src/workspace/workspaceLinks.ts`).
+     */
+    missing?: boolean;
 }
 
 /** A unified descriptor covering both Copilot and Claude workspace origins */
@@ -366,6 +373,8 @@ export interface ScopedWorkspace {
     workspacePath: string;
     /** Physical directory containing the session files */
     storageDir: string;
+    /** True when `workspacePath` is gone — the chats are still readable. */
+    missing?: boolean;
 }
 
 /** Descriptor for a discovered Antigravity conversation */

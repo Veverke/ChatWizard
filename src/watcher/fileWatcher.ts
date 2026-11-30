@@ -67,6 +67,14 @@ export class ChatWizardWatcher implements vscode.Disposable {
     private _cacheManager: ICacheManager | undefined;
     /** Feature 25: Cached git context reader — avoids repeated subprocess calls. */
     private _gitContextCache: GitContextCache;
+    /**
+     * Warm-start reconciliation: session files already represented in the index.
+     * While non-null, collectors skip these files, so only never-parsed files are
+     * read. Set for the duration of `reconcileMissingSessionsAsync()`.
+     */
+    private _skipKnownFiles: Set<string> | null = null;
+    /** Guards against two concurrent reconciliation passes (restart while running). */
+    private _reconciling = false;
 
     constructor(index: SessionIndex, channel: vscode.OutputChannel, scopeManager: WorkspaceScopeManager) {
         this.index = index;
@@ -141,6 +149,11 @@ export class ChatWizardWatcher implements vscode.Disposable {
             void (async () => {
                 if (indexCopilot && indexChronicle) { await this.mergeChronicleDataAsync(); }
                 await this.backfillGitContextAsync();
+                // A warm start skips `buildInitialIndex()`, so a session file that was
+                // never cached (created while its workspace was out of scope, or older
+                // than the cache) would stay invisible forever: no watcher event fires
+                // for an existing file. Reconcile disk against the index afterwards.
+                await this.reconcileMissingSessionsAsync();
             })();
         } else {
             this.channel.appendLine('[Chat Wizard] No cached sessions found — performing full re-parse of source files.');
@@ -195,7 +208,9 @@ export class ChatWizardWatcher implements vscode.Disposable {
             let copilotWorkspaces: ReturnType<typeof discoverCopilotWorkspaces> = [];
             try {
                 const all = discoverCopilotWorkspaces();
-                const selectedIds = this.scopeManager.getSelectedIds();
+                // Effective ids = the user's selection *plus* workspaces that are a
+                // previous location of the open folder (rename tracking).
+                const selectedIds = this.scopeManager.getEffectiveIds();
                 // Empty selectedIds means no workspace in scope — watch nothing.
                 copilotWorkspaces = all.filter(ws => selectedIds.includes(ws.workspaceId));
             } catch (err) {
@@ -515,6 +530,118 @@ this.index.remove(taskId);
         }
     }
 
+    /**
+     * True when `filePath` is already represented in the index, i.e. the warm
+     * start restored it from the cache and the file does not need re-parsing.
+     *
+     * Always `false` outside a reconciliation pass, so normal (live) ingestion is
+     * unaffected.
+     */
+    private _isKnownFile(filePath: string | undefined): boolean {
+        if (!this._skipKnownFiles || !filePath) { return false; }
+        try {
+            return this._skipKnownFiles.has(path.resolve(filePath));
+        } catch {
+            return false;
+        }
+    }
+
+    /**
+     * Warm-start reconciliation — the fix for "the chat exists but Chat Wizard
+     * never shows it".
+     *
+     * `start()` skips `buildInitialIndex()` whenever the cache restored at least
+     * one session (`indexAlreadyPopulated`), on the assumption that the cache is
+     * complete. It is not: a session file that was created while its workspace
+     * was out of scope — or that simply predates the cache — is not in the
+     * database, and no watcher event ever fires for a file that just sits there.
+     * The chat then stays invisible forever, surviving restarts and even the
+     * "Rescan" command (which only suggests reloading the window, and a reload is
+     * another warm start).
+     *
+     * This pass closes the gap: it enumerates the same sources as a full scan but
+     * parses only files the index does not know (see `_isKnownFile`). Enumeration
+     * is `readdir`-cheap, so startup stays fast; the results are indexed and —
+     * via the index's `batch` event — persisted to the cache.
+     */
+    async reconcileMissingSessionsAsync(): Promise<void> {
+        if (this._reconciling) { return; }
+        const cfg = vscode.workspace.getConfiguration('chatwizard');
+        if (!cfg.get<boolean>('enabled', true)) { return; }
+
+        this._reconciling = true;
+        const started = Date.now();
+        const known = new Set<string>();
+        for (const filePath of this.index.getAllFilePaths()) {
+            try { known.add(path.resolve(filePath)); } catch { /* ignore */ }
+        }
+        this._skipKnownFiles = known;
+
+        try {
+            const ids = this.scopeManager.getEffectiveIds();
+            if (ids.length === 0) {
+                this.channel.appendLine('[reconcile] Scope is empty — nothing to reconcile.');
+                return;
+            }
+            const enabled = (key: string) => cfg.get<boolean>(key, true);
+
+            const [
+                claudeSessions, copilotSessions, clineSessions, rooCodeSessions,
+                cursorSessions, windsurfSessions, aiderSessions, antigravitySessions,
+                antigravityJsonSessions, continueSessions, amazonQSessions,
+                geminiSessions, tabnineSessions,
+            ] = await Promise.all([
+                enabled('indexClaude')      ? this.collectClaudeSessionsAsync(undefined, ids) : Promise.resolve([]),
+                enabled('indexCopilot')     ? this.collectAllCopilotSessionsAsync(undefined, ids) : Promise.resolve([]),
+                enabled('indexCline')       ? this.collectClineSessionsAsync() : Promise.resolve([]),
+                enabled('indexRooCode')     ? this.collectRooCodeTasksAsync() : Promise.resolve([]),
+                enabled('indexCursor')      ? this.collectCursorSessionsAsync(undefined, undefined, undefined, ids) : Promise.resolve([]),
+                enabled('indexWindsurf')    ? this.collectWindsurfSessionsAsync(undefined, undefined, ids) : Promise.resolve([]),
+                enabled('indexAider')       ? this.collectAiderSessionsAsync() : Promise.resolve([]),
+                enabled('indexAntigravity') ? this.collectAntigravitySessionsAsync() : Promise.resolve([]),
+                enabled('indexAntigravity') ? this.collectAntigravityJsonSessionsAsync() : Promise.resolve([]),
+                enabled('indexContinue')    ? this.collectContinueSessionsAsync() : Promise.resolve([]),
+                enabled('indexAmazonQ')     ? this.collectAmazonQSessionsAsync() : Promise.resolve([]),
+                enabled('indexGeminiCodeAssist') ? this.collectGeminiSessionsAsync() : Promise.resolve([]),
+                enabled('indexTabnine')     ? this.collectTabnineSessionsAsync() : Promise.resolve([]),
+            ]);
+
+            const brainIds = new Set(antigravitySessions.map(s => s.id));
+            const deduplicatedJson = antigravityJsonSessions.filter(s => !brainIds.has(s.id));
+
+            const collected = [
+                ...claudeSessions, ...copilotSessions, ...clineSessions, ...rooCodeSessions,
+                ...cursorSessions, ...windsurfSessions, ...aiderSessions, ...antigravitySessions,
+                ...deduplicatedJson, ...continueSessions, ...amazonQSessions,
+                ...geminiSessions, ...tabnineSessions,
+            ];
+            const scoped = filterSessionsByWorkspaceScope(
+                applySessionFilters(collected, cfg, this.channel),
+                ids,
+                this.scopeManager.getEffectivePaths(),
+            );
+            // Belt and braces: collectors already skip known files, but a parser may
+            // report several sessions per file (Cursor/Windsurf DBs) — keep only ids
+            // the index has never seen.
+            const fresh = scoped.filter(s => !this.index.get(s.id));
+
+            if (fresh.length > 0) {
+                this.index.batchUpsert(fresh);
+                this.channel.appendLine(
+                    `[reconcile] Indexed ${fresh.length} session(s) that were on disk but not in the cache ` +
+                    `(${Date.now() - started}ms).`
+                );
+            } else {
+                this.channel.appendLine(`[reconcile] Nothing missing (${Date.now() - started}ms).`);
+            }
+        } catch (err) {
+            this.channel.appendLine(`[reconcile] failed: ${err}`);
+        } finally {
+            this._skipKnownFiles = null;
+            this._reconciling = false;
+        }
+    }
+
     private async buildInitialIndex(indexClaude: boolean, indexCopilot: boolean, indexCline: boolean, indexRooCode: boolean = true, indexCursor: boolean = true, indexWindsurf: boolean = true, indexAider: boolean = true, indexAntigravity: boolean = true, indexChronicle: boolean = true, indexContinue: boolean = true, indexAmazonQ: boolean = true, indexGemini: boolean = true, indexTabnine: boolean = true): Promise<void> {
         const startTime = Date.now();
         this.channel.appendLine('[Chat Wizard] buildInitialIndex() started');
@@ -550,7 +677,9 @@ this.index.remove(taskId);
                     if (gTotal > 0) { progress.report({ message: `${gCurrent}/${gTotal}` }); }
                 };
 
-                const selectedIds = this.scopeManager.getSelectedIds();
+                // Effective scope: the user's selection plus the workspaces that are a
+                // previous location of an open folder (rename tracking).
+                const selectedIds = this.scopeManager.getEffectiveIds();
                 if (selectedIds.length === 0) {
                     this.channel.appendLine('[Chat Wizard] Scope is empty — no sessions will be indexed.');
                 } else {
@@ -585,7 +714,9 @@ this.index.remove(taskId);
                 // are already filtered upstream via `selectedIds`. Sources that surface no
                 // workspace path (Antigravity, Continue, Amazon Q, Gemini, Tabnine) cannot
                 // be scoped by path and are kept as-is.
-                const openFolderPaths = this.scopeManager.getOpenFolderPaths();
+                // `getEffectivePaths()` = open folders + their aliased previous
+                // locations, so chats recorded before a folder rename stay in scope.
+                const openFolderPaths = this.scopeManager.getEffectivePaths();
                 const allScoped = filterSessionsByWorkspaceScope(
                     all,
                     selectedIds,
@@ -679,6 +810,11 @@ this.index.remove(taskId);
                         onProgress?.(current, total);
                         continue;
                     }
+                    if (this._isKnownFile(filePath)) {
+                        current++;
+                        onProgress?.(current, total);
+                        continue;
+                    }
                     const session = this.parseFile(filePath, 'claude');
                     if (session) { dirSessions.push(session); }
                     current++;
@@ -742,6 +878,11 @@ this.index.remove(taskId);
                         onProgress?.(current, total);
                         continue;
                     }
+                    if (this._isKnownFile(filePath)) {
+                        current++;
+                        onProgress?.(current, total);
+                        continue;
+                    }
                     const session = this.parseFile(filePath, 'copilot', workspace.workspaceId, workspace.workspacePath);
                     if (session) { wsSessions.push(session); }
                     current++;
@@ -801,6 +942,11 @@ this.index.remove(taskId);
             let current = 0;
 
             const results = await Promise.all(infos.map(async (info) => {
+                if (this._isKnownFile(info.eventsFile)) {
+                    current++;
+                    onProgress?.(current, total);
+                    return null;
+                }
                 const result = parseCopilotAgentSession(info.sessionDir);
                 current++;
                 onProgress?.(current, total);
@@ -833,6 +979,11 @@ this.index.remove(taskId);
             let current = 0;
 
             const results = await Promise.all(tasks.map(async (task) => {
+                if (this._isKnownFile(path.join(task.storageDir, 'api_conversation_history.json'))) {
+                    current++;
+                    onProgress?.(current, total);
+                    return null;
+                }
                 const result = await parseClineTask(task.storageDir);
                 current++;
                 onProgress?.(current, total);
@@ -885,6 +1036,11 @@ this.index.remove(taskId);
             let current = 0;
 
             const results = await Promise.all(sessions.map(async (info) => {
+                if (this._isKnownFile(info.storageDir)) {
+                    current++;
+                    onProgress?.(current, total);
+                    return null;
+                }
                 const result = await parseClineV4Session(info.storageDir);
                 current++;
                 onProgress?.(current, total);
@@ -917,6 +1073,11 @@ this.index.remove(taskId);
             let current = 0;
 
             const results = await Promise.all(tasks.map(async (task) => {
+                if (this._isKnownFile(path.join(task.storageDir, 'api_conversation_history.json'))) {
+                    current++;
+                    onProgress?.(current, total);
+                    return null;
+                }
                 const result = await parseClineTask(task.storageDir, undefined, 'roocode');
                 current++;
                 onProgress?.(current, total);
@@ -961,6 +1122,11 @@ this.index.remove(taskId);
 
             const wsResults = await Promise.all(workspaces.map(async (ws) => {
                 const vscdbPath = require('path').join(ws.storageDir, 'state.vscdb');
+                if (this._isKnownFile(vscdbPath)) {
+                    current++;
+                    onProgress?.(current, total);
+                    return [] as Session[];
+                }
                 const parseResults = await parseCursorWorkspace(vscdbPath, ws.id, ws.workspacePath);
                 current++;
                 onProgress?.(current, total);
@@ -1061,6 +1227,11 @@ this.index.remove(taskId);
 
             const wsResults = await Promise.all(workspaces.map(async (ws) => {
                 const vscdbPath = require('path').join(ws.storageDir, 'state.vscdb');
+                if (this._isKnownFile(vscdbPath)) {
+                    current++;
+                    onProgress?.(current, total);
+                    return [] as Session[];
+                }
                 const parseResults = await parseWindsurfWorkspace(vscdbPath, ws.id, ws.workspacePath);
                 current++;
                 onProgress?.(current, total);
@@ -1109,6 +1280,11 @@ this.index.remove(taskId);
             let current = 0;
 
             const results = await Promise.all(infos.map(async (info) => {
+                if (this._isKnownFile(info.historyFile)) {
+                    current++;
+                    onProgress?.(current, total);
+                    return null;
+                }
                 const result = parseAiderHistory(info);
                 current++;
                 onProgress?.(current, total);
@@ -1141,6 +1317,11 @@ this.index.remove(taskId);
             let current = 0;
 
             const results = await Promise.all(infos.map(async (info) => {
+                if (this._isKnownFile(info.overviewFile)) {
+                    current++;
+                    onProgress?.(current, total);
+                    return null;
+                }
                 const result = parseAntigravityConversation(info);
                 current++;
                 onProgress?.(current, total);
@@ -1168,14 +1349,15 @@ this.index.remove(taskId);
     async collectAntigravityJsonSessionsAsync(): Promise<Session[]> {
         try {
             const infos = await discoverAntigravityJsonConversationsAsync();
-            const results = await Promise.all(infos.map(async info => {
+            const results = await Promise.all(infos.map(async (info): Promise<Session | null> => {
+                if (this._isKnownFile(info.jsonFile)) { return null; }
                 const result = parseAntigravityJsonConversation(info);
                 if (result.errors.length > 0) {
                     this.channel.appendLine(`[antigravity-json] Parse errors for ${info.jsonFile}: ${result.errors.join('; ')}`);
                 }
                 return result.session;
             }));
-            return results;
+            return results.filter((s): s is Session => s !== null);
         } catch (err) {
             this.channel.appendLine(`[error] Failed to collect Antigravity JSON sessions: ${err}`);
             return [];
@@ -1187,6 +1369,7 @@ this.index.remove(taskId);
             const files = await discoverContinueSessionFilesAsync();
             const sessions: Session[] = [];
             for (const filePath of files) {
+                if (this._isKnownFile(filePath)) { continue; }
                 try {
                     const result = parseContinueSession(filePath);
                     if (result.errors.length > 0) {
@@ -1210,6 +1393,7 @@ this.index.remove(taskId);
             const files = await discoverAmazonQSessionFilesAsync();
             const sessions: Session[] = [];
             for (const filePath of files) {
+                if (this._isKnownFile(filePath)) { continue; }
                 try {
                     const result = parseAmazonQSession(filePath);
                     if (result.errors.length > 0) {
@@ -1233,6 +1417,7 @@ this.index.remove(taskId);
             const files = await discoverTabnineConversationsAsync();
             const sessions: Session[] = [];
             for (const filePath of files) {
+                if (this._isKnownFile(filePath)) { continue; }
                 try {
                     const result = parseTabnineConversation(filePath);
                     if (result.errors.length > 0) {
@@ -1256,6 +1441,7 @@ this.index.remove(taskId);
             const files = await discoverGeminiCodeAssistSessionFilesAsync();
             const sessions: Session[] = [];
             for (const filePath of files) {
+                if (this._isKnownFile(filePath)) { continue; }
                 try {
                     const result = parseGeminiCodeAssistSession(filePath);
                     if (result.errors.length > 0) {
@@ -1631,8 +1817,8 @@ this.index.remove(taskId);
     private _isInScope(session: Session): boolean {
         return isSessionInScope(
             session,
-            this.scopeManager.getSelectedIds(),
-            this.scopeManager.getOpenFolderPaths()
+            this.scopeManager.getEffectiveIds(),
+            this.scopeManager.getEffectivePaths()
         );
     }
 

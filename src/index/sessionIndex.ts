@@ -90,6 +90,8 @@ export class SessionIndex {
     private _codeBlockCache: IndexedCodeBlock[] | null = null;
     private _promptCache: Prompt[] | null = null;
     private _summaryCache: SessionSummary[] | null = null;
+    /** Session file paths, built on demand by `getAllFilePaths()`. */
+    private _filePathCache: Set<string> | null = null;
     /** Preloaded sidecar metadata — set by `setSidecarCache()` after async load */
     private _sidecarCache: Map<string, SessionMetadata> | null = null;
     private _sidecarStore: SidecarMetadataStore | null = null;
@@ -211,6 +213,7 @@ export class SessionIndex {
         this._codeBlockCache = null;
         this._promptCache = null;
         this._summaryCache = null;
+        this._filePathCache = null;
     }
 
     /** Add or replace a session by id. */
@@ -406,6 +409,26 @@ export class SessionIndex {
     /** Number of sessions currently held in the index. */
     get size(): number {
         return this.sessions.size;
+    }
+
+    /**
+     * Absolute session **file** paths currently represented in the index.
+     *
+     * Used by the warm-start reconciliation pass: a file on disk that is not in
+     * this set was never parsed (it was created or loaded while the workspace was
+     * out of scope, or it predates the cache), so it must be read even though the
+     * index is already populated.
+     *
+     * Cached and invalidated with the other derived caches.
+     */
+    getAllFilePaths(): Set<string> {
+        if (this._filePathCache !== null) { return this._filePathCache; }
+        const paths = new Set<string>();
+        for (const session of this.sessions.values()) {
+            if (session.filePath) { paths.add(session.filePath); }
+        }
+        this._filePathCache = paths;
+        return paths;
     }
 
     /** Remove all sessions from the index. Fires a typed 'clear' event and a plain change notification. */

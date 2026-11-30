@@ -14,7 +14,10 @@
  *   2 — Feature 51: `removed_turns` table. The upgrade is purely additive —
  *       `_ensureSchema()` re-runs the `CREATE TABLE IF NOT EXISTS` script, so no
  *       cached session data is lost.
+ *   3 — Rename tracking: `workspace_identity` (folder → repository fingerprint)
+ *       and `workspace_alias` (previous folder → current folder). Additive as
+ *       well — existing caches are upgraded in place on activation.
  */
 
 /** Current schema version. */
-export const CACHE_SCHEMA_VERSION = 2;
+export const CACHE_SCHEMA_VERSION = 3;

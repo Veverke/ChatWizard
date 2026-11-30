@@ -25,6 +25,7 @@ import { Session, Message, SessionSource, RemovedTurn } from '../types/index';
 import type { SessionIndex } from '../index/sessionIndex';
 import { CACHE_SCHEMA_VERSION } from './schemaVersion';
 import { GLOBAL_WORKSPACE_IDS, PATH_SCOPED_SOURCES, filterSessionsByWorkspaceScope } from '../watcher/sessionScopeFilter';
+import type { WorkspaceAlias, WorkspaceIdentityRecord } from '../workspace/workspaceLinks';
 
 // ── Public Types ─────────────────────────────────────────────────────────────
 
@@ -118,6 +119,23 @@ export interface DbRemovedTurnRow {
     removed_at: string;
 }
 
+/** Row shape of the `workspace_identity` table (rename tracking). */
+export interface DbWorkspaceIdentityRow {
+    path: string;
+    repo_key: string | null;
+    remote: string | null;
+    root_commit: string | null;
+    last_seen: string;
+}
+
+/** Row shape of the `workspace_alias` table (rename tracking). */
+export interface DbWorkspaceAliasRow {
+    old_path: string;
+    new_path: string;
+    status: string;
+    created_at: string;
+}
+
 export interface ICacheManager {
     open(): void;
     loadAll(index: SessionIndex, workspaceIds?: string[], openFolderPaths?: string[]): Promise<void>;
@@ -140,6 +158,19 @@ export interface ICacheManager {
     /** Cached chat title for a session id (works without the session being indexed). */
     getSessionTitle(sessionId: string): string | undefined;
     setParseState(filePath: string, state: ParseState): void;
+
+    // ── Rename tracking (schema v3) ──────────────────────────────────────────
+    /** Records (or refreshes) the repository fingerprint of a workspace folder. */
+    upsertWorkspaceIdentity(record: WorkspaceIdentityRecord): void;
+    /** Every folder Chat Wizard has fingerprinted, including folders that are gone. */
+    getWorkspaceIdentities(): WorkspaceIdentityRecord[];
+    /** Records an accepted (`auto` / `user`) or refused (`rejected`) folder link. */
+    upsertWorkspaceAlias(alias: WorkspaceAlias): void;
+    /** Removes a link (the "Unlink previous location" command). */
+    deleteWorkspaceAlias(oldPath: string): void;
+    /** Every folder link, including refusals. */
+    getWorkspaceAliases(): WorkspaceAlias[];
+
     searchFts(query: string, limit?: number): FtsResult[];
     addTag(sessionId: string, label: string): void;
     removeTag(sessionId: string, label: string): void;
@@ -197,6 +228,12 @@ export class CacheManager implements ICacheManager {
         deleteRemovedTurnsForSession: BetterSqlite3.Statement;
         deleteCodeBlocksForMessage: BetterSqlite3.Statement;
         deleteFtsForMessage: BetterSqlite3.Statement;
+        // Rename tracking (schema v3)
+        upsertWorkspaceIdentity: BetterSqlite3.Statement;
+        getAllWorkspaceIdentities: BetterSqlite3.Statement;
+        upsertWorkspaceAlias: BetterSqlite3.Statement;
+        deleteWorkspaceAlias: BetterSqlite3.Statement;
+        getAllWorkspaceAliases: BetterSqlite3.Statement;
     } | null = null;
 
     constructor(storageDir: string) {
@@ -376,6 +413,32 @@ export class CacheManager implements ICacheManager {
             deleteRemovedTurnsForSession: this.db.prepare('DELETE FROM removed_turns WHERE session_id = ?'),
             deleteCodeBlocksForMessage: this.db.prepare('DELETE FROM code_blocks WHERE session_id = ? AND message_id = ?'),
             deleteFtsForMessage: this.db.prepare('DELETE FROM messages_fts WHERE session_id = ? AND message_id = ?'),
+
+            // ── Rename tracking (schema v3) ──────────────────────────────────
+            upsertWorkspaceIdentity: this.db.prepare(`
+                INSERT INTO workspace_identity (path, repo_key, remote, root_commit, last_seen)
+                VALUES (@path, @repoKey, @remote, @rootCommit, @lastSeen)
+                ON CONFLICT(path) DO UPDATE SET
+                    repo_key = excluded.repo_key,
+                    remote = excluded.remote,
+                    root_commit = excluded.root_commit,
+                    last_seen = excluded.last_seen
+            `),
+            getAllWorkspaceIdentities: this.db.prepare(
+                'SELECT * FROM workspace_identity ORDER BY last_seen DESC'
+            ),
+            upsertWorkspaceAlias: this.db.prepare(`
+                INSERT INTO workspace_alias (old_path, new_path, status, created_at)
+                VALUES (@oldPath, @newPath, @status, @createdAt)
+                ON CONFLICT(old_path) DO UPDATE SET
+                    new_path = excluded.new_path,
+                    status = excluded.status,
+                    created_at = excluded.created_at
+            `),
+            deleteWorkspaceAlias: this.db.prepare('DELETE FROM workspace_alias WHERE old_path = ?'),
+            getAllWorkspaceAliases: this.db.prepare(
+                'SELECT * FROM workspace_alias ORDER BY created_at DESC'
+            ),
         };
     }
 
@@ -714,6 +777,74 @@ export class CacheManager implements ICacheManager {
             lastSize: state.lastSize,
             lastOffset: state.lastOffset,
         });
+    }
+
+    // ── Rename tracking (schema v3) ───────────────────────────────────────────
+
+    /**
+     * Records (or refreshes) the repository fingerprint of a workspace folder.
+     *
+     * Rows are never deleted on purpose: once a folder disappears, the row is the
+     * only way to recognise that the *new* folder is the same repository.
+     */
+    upsertWorkspaceIdentity(record: WorkspaceIdentityRecord): void {
+        if (!this.db || !this.stmt) { this.open(); }
+        if (!this.db || !this.stmt) { return; }
+        this.stmt.upsertWorkspaceIdentity.run({
+            path: record.path,
+            repoKey: record.repoKey ?? null,
+            remote: record.remote ?? null,
+            rootCommit: record.rootCommit ?? null,
+            lastSeen: record.lastSeen,
+        });
+    }
+
+    /** Every folder Chat Wizard has fingerprinted, including folders that are gone. */
+    getWorkspaceIdentities(): WorkspaceIdentityRecord[] {
+        if (!this.db || !this.stmt) { this.open(); }
+        if (!this.db || !this.stmt) { return []; }
+        const rows = this.stmt.getAllWorkspaceIdentities.all() as DbWorkspaceIdentityRow[];
+        return rows.map(row => ({
+            path: row.path,
+            repoKey: row.repo_key ?? undefined,
+            remote: row.remote ?? undefined,
+            rootCommit: row.root_commit ?? undefined,
+            lastSeen: row.last_seen,
+        }));
+    }
+
+    /** Records an accepted (`auto` / `user`) or refused (`rejected`) folder link. */
+    upsertWorkspaceAlias(alias: WorkspaceAlias): void {
+        if (!this.db || !this.stmt) { this.open(); }
+        if (!this.db || !this.stmt) { return; }
+        this.stmt.upsertWorkspaceAlias.run({
+            oldPath: alias.oldPath,
+            newPath: alias.newPath,
+            status: alias.status,
+            createdAt: alias.createdAt,
+        });
+    }
+
+    /** Removes a link (the "Unlink previous location" command). */
+    deleteWorkspaceAlias(oldPath: string): void {
+        if (!this.db || !this.stmt) { this.open(); }
+        if (!this.db || !this.stmt) { return; }
+        this.stmt.deleteWorkspaceAlias.run(oldPath);
+    }
+
+    /** Every folder link, including refusals. */
+    getWorkspaceAliases(): WorkspaceAlias[] {
+        if (!this.db || !this.stmt) { this.open(); }
+        if (!this.db || !this.stmt) { return []; }
+        const rows = this.stmt.getAllWorkspaceAliases.all() as DbWorkspaceAliasRow[];
+        return rows.map(row => ({
+            oldPath: row.old_path,
+            newPath: row.new_path,
+            status: (row.status === 'auto' || row.status === 'user' || row.status === 'rejected')
+                ? row.status
+                : 'user',
+            createdAt: row.created_at,
+        }));
     }
 
     /**
@@ -1084,6 +1215,26 @@ CREATE TABLE IF NOT EXISTS removed_turns (
     timestamp     TEXT,
     removed_at    TEXT NOT NULL,
     PRIMARY KEY (session_id, message_id)
+);
+
+-- Rename tracking (schema v3) — see src/workspace/workspaceLinks.ts
+-- A workspace folder's identity in VS Code is the hash of its URI, so renaming
+-- a folder orphans every chat stored under the old hash. These two tables let
+-- Chat Wizard remember what a folder *was* (repository fingerprint) and what it
+-- *became* (alias), so old chats stay reachable after a rename.
+CREATE TABLE IF NOT EXISTS workspace_identity (
+    path        TEXT PRIMARY KEY,   -- normalised, lower-case absolute folder path
+    repo_key    TEXT,               -- 'r1:<sha1(remote + rootCommit)>' when it is a repo
+    remote      TEXT,               -- normalised origin URL
+    root_commit TEXT,               -- root commit(s), '|'-joined
+    last_seen   TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS workspace_alias (
+    old_path   TEXT PRIMARY KEY,    -- previous folder (normalised)
+    new_path   TEXT NOT NULL,       -- current folder (normalised)
+    status     TEXT NOT NULL CHECK(status IN ('auto','user','rejected')),
+    created_at TEXT NOT NULL
 );
 
 -- Indices

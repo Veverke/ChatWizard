@@ -3,6 +3,7 @@ import { SessionIndex } from './index/sessionIndex';
 import { Session, ScopedWorkspace, SessionSource, ChronicleData } from './types/index';
 import { ChatWizardWatcher, startWatcher } from './watcher/fileWatcher';
 import { WorkspaceScopeManager, workspacePathsForIds } from './watcher/workspaceScope';
+import { WorkspaceLinker, readFollowRenamesMode } from './workspace/workspaceLinker';
 import { isSessionInScope } from './watcher/sessionScopeFilter';
 import { discoverCopilotWorkspacesAsync } from './readers/copilotWorkspace';
 import { discoverClaudeWorkspacesAsync } from './readers/claudeWorkspace';
@@ -233,6 +234,14 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     // Feature 51 — turn removal is persisted in the chat DB, so the reader only
     // offers it when the cache is available.
     SessionWebviewPanel._cacheStore = cacheIntegration?.cacheManager;
+
+    // ── Rename tracking (workspace identity + folder links) ────────────────
+    // The cache also stores repository fingerprints and accepted folder links, so
+    // the linker needs it. Without a cache the feature degrades to "off": nothing
+    // is fingerprinted and nothing is linked.
+    const workspaceLinker = cacheIntegration
+        ? new WorkspaceLinker(cacheIntegration.cacheManager, channel)
+        : undefined;
 
     // ── Commands view workspace scope (structural) ──────────────────────────
     // The agent-log store is shared by every workspace on the machine (it lives
@@ -2950,16 +2959,24 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     );
 
     context.subscriptions.push(
-        vscode.commands.registerCommand('chatwizard.rescan', () => {
+        vscode.commands.registerCommand('chatwizard.rescan', async () => {
+            // A "reload the window" hint used to live here, but a reload is exactly the
+            // warm start that skips the full parse — so it could not recover a session
+            // file that was never cached. Restart the watcher instead: it clears the
+            // index, which makes `start()` fall through to `buildInitialIndex()`.
+            if (!watcher) {
+                void vscode.window.showInformationMessage(
+                    'Chat Wizard is still starting up — try again in a moment.'
+                );
+                return;
+            }
+            await vscode.window.withProgress(
+                { location: vscode.ProgressLocation.Notification, title: 'Chat Wizard: rescanning session files…', cancellable: false },
+                async () => { await watcher?.restart(); }
+            );
             void vscode.window.showInformationMessage(
-                'Chat Wizard indexes sessions automatically via file system events. ' +
-                'If sessions are missing, reload the window to trigger a fresh scan.',
-                'Reload Window'
-            ).then(action => {
-                if (action === 'Reload Window') {
-                    void vscode.commands.executeCommand('workbench.action.reloadWindow');
-                }
-            });
+                `Chat Wizard: rescan complete — ${index.size} session(s) indexed.`
+            );
         })
     );
 
@@ -3532,6 +3549,94 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     );
     registerPaletteCommands(context);
 
+    // ── Rename tracking commands ───────────────────────────────────────────
+    // `Link Previous Location…` covers the case the automatic matcher cannot: no
+    // repository fingerprint (folder never seen by Chat Wizard, or no git) and no
+    // obvious name similarity. `Unlink` restores the previous view.
+    if (workspaceLinker) {
+        const scopedFromDiscovery = async (): Promise<ScopedWorkspace[]> => {
+            const list = await discoverCopilotWorkspacesAsync().catch(() => []);
+            return list.map(ws => ({
+                id: ws.workspaceId,
+                source: 'copilot' as const,
+                workspacePath: ws.workspacePath,
+                storageDir: ws.storageDir,
+                missing: ws.missing,
+            }));
+        };
+        const refreshScopeAndWatcher = async (): Promise<void> => {
+            const available = await scopedFromDiscovery();
+            scopeManager.setWorkspaceAliases(workspaceLinker.activeAliases());
+            scopeManager.recomputeEffective(available);
+            await watcher?.restart();
+        };
+
+        context.subscriptions.push(
+            vscode.commands.registerCommand('chatwizard.linkPreviousLocation', async () => {
+                const openFolders = scopeManager.getOpenFolderPaths();
+                if (openFolders.length === 0) {
+                    void vscode.window.showInformationMessage(
+                        'Chat Wizard: open the folder the repository lives in before linking a previous location.'
+                    );
+                    return;
+                }
+                const available = await scopedFromDiscovery();
+                const linked = new Set(workspaceLinker.activeAliases().map(a => a.oldPath.toLowerCase()));
+                const knownPaths = new Set<string>();
+                for (const ws of available) { knownPaths.add(ws.workspacePath); }
+                for (const identity of cacheIntegration?.cacheManager.getWorkspaceIdentities() ?? []) {
+                    knownPaths.add(identity.path);
+                }
+                const candidates = [...knownPaths]
+                    .filter(p => !linked.has(p.toLowerCase()))
+                    .filter(p => !openFolders.some(open => p.toLowerCase() === open))
+                    .sort();
+                if (candidates.length === 0) {
+                    void vscode.window.showInformationMessage(
+                        'Chat Wizard: no other workspace folders are known — nothing to link.'
+                    );
+                    return;
+                }
+                const picked = await vscode.window.showQuickPick(
+                    candidates.map(p => ({
+                        label: p,
+                        description: available.some(ws => ws.workspacePath === p) ? 'has Copilot chats' : '',
+                    })),
+                    { placeHolder: 'Previous location of this repository (chats recorded under the old folder)' }
+                );
+                if (!picked) { return; }
+                let target = openFolders[0];
+                if (openFolders.length > 1) {
+                    const folder = await vscode.window.showQuickPick(openFolders, { placeHolder: 'Link it to which open folder?' });
+                    if (!folder) { return; }
+                    target = folder;
+                }
+                workspaceLinker.link(picked.label, target);
+                await refreshScopeAndWatcher();
+                void vscode.window.showInformationMessage(
+                    `Chat Wizard: linked "${picked.label}" — its chats are now part of this workspace.`
+                );
+            })
+        );
+
+        context.subscriptions.push(
+            vscode.commands.registerCommand('chatwizard.unlinkPreviousLocation', async () => {
+                const aliases = workspaceLinker.activeAliases();
+                if (aliases.length === 0) {
+                    void vscode.window.showInformationMessage('Chat Wizard: there are no linked previous locations.');
+                    return;
+                }
+                const picked = await vscode.window.showQuickPick(
+                    aliases.map(a => ({ label: a.oldPath, description: `→ ${a.newPath} (${a.status})` })),
+                    { placeHolder: 'Previous location to unlink (its chats will stop being shown)' }
+                );
+                if (!picked) { return; }
+                workspaceLinker.unlink(picked.label);
+                await refreshScopeAndWatcher();
+            })
+        );
+    }
+
     // Yield for webview IPC round-trips, then start the file watcher in the background.
     // activate() returns immediately so VS Code is never blocked — the tree view is already
     // registered (empty) and will populate when batchUpsert() fires the change listeners.
@@ -3560,10 +3665,59 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
             `[Chat Wizard] Discovered ${allAvailable.length} workspace(s) for scope detection: ` +
             allAvailable.map(ws => `${ws.source}:${ws.id} (${ws.workspacePath})`).join(', ')
         );
-        await scopeManager.initDefault(allAvailable);
 
-        const selectedIds = scopeManager.getSelectedIds();
-        const openFolderPaths = scopeManager.getOpenFolderPaths();
+        // ── Rename tracking ───────────────────────────────────────────────
+        // 1. Fingerprint every folder we can still see (repo root commit + remote).
+        // 2. Match previously seen folders against the open one(s).
+        // 3. Adopt the confident matches (or ask, per `chatwizard.followRenames`).
+        // 4. Widen the effective scope with the adopted previous locations, so the
+        //    chats recorded under the old folder name are loaded/parsed again.
+        const scopeRecompute = () => {
+            scopeManager.setWorkspaceAliases(workspaceLinker?.activeAliases() ?? []);
+            scopeManager.recomputeEffective(allAvailable);
+        };
+        if (workspaceLinker) {
+            const openFolders = scopeManager.getOpenFolderPaths();
+            const foldersToFingerprint = [
+                ...openFolders,
+                ...allAvailable.filter(ws => !ws.missing).map(ws => ws.workspacePath),
+            ];
+            try {
+                workspaceLinker.refreshIdentities(foldersToFingerprint);
+            } catch (err) {
+                channel.appendLine(`[identity] fingerprinting failed: ${err}`);
+            }
+            // Renames are matched against the open folder; with no folder open there
+            // is no "current location" to link to, so nothing is proposed.
+            if (openFolders.length > 0) {
+                try {
+                    const candidates = workspaceLinker.candidates(openFolders);
+                    const linkedNow = workspaceLinker.applyCandidates(
+                        candidates,
+                        readFollowRenamesMode(),
+                        // An accepted question arrives after activation: restart the
+                        // watcher so the newly linked chats are loaded right away.
+                        () => {
+                            scopeRecompute();
+                            void watcher?.restart();
+                        },
+                    );
+                    if (linkedNow > 0) {
+                        channel.appendLine(`[identity] ${linkedNow} previous location(s) adopted automatically.`);
+                    }
+                } catch (err) {
+                    channel.appendLine(`[identity] link matching failed: ${err}`);
+                }
+            }
+        }
+
+        await scopeManager.initDefault(allAvailable);
+        scopeRecompute();
+
+        // Effective ids/paths include adopted previous locations, so both the cache
+        // restore and the initial parse see the chats stored under the old name.
+        const selectedIds = scopeManager.getEffectiveIds();
+        const openFolderPaths = scopeManager.getEffectivePaths();
         channel.appendLine(
             `[Chat Wizard] Workspace scope initialised — ${selectedIds.length} workspace(s) selected: ${selectedIds.join(', ')}`
         );
