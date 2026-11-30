@@ -1,7 +1,8 @@
 // src/export/markdownSerializer.ts
 
-import { Session } from '../types/index';
+import { Session, MessageBlock } from '../types/index';
 import { friendlySourceName } from '../ui/sourceUi';
+import { formatBlockDuration, hasVisibleBlocks } from '../utils/messageBlocks';
 
 /** Truncate text to at most maxLen chars, appending '…' if cut. */
 function truncate(text: string, maxLen: number): string {
@@ -30,6 +31,67 @@ function sanitizeForExport(text: string): string {
 const EXPORT_HEADER = '<!-- Chat Wizard export — AI-generated content. ' +
     'Render in a trusted environment only. -->\n\n';
 
+/**
+ * Fence-wrapper that stays intact when the payload itself contains backticks.
+ */
+function fenced(text: string, lang = ''): string {
+    const fence = text.includes('```') ? '````' : '```';
+    return `${fence}${lang}\n${text}\n${fence}`;
+}
+
+/**
+ * Serialize an assistant turn's ordered blocks to Markdown.
+ *
+ * Reasoning and tool activity become collapsed `<details>` blocks, so an exported
+ * conversation can be pasted straight into a new chat ("continue from where you
+ * stopped") without losing what the agent already worked out. Exported for tests.
+ */
+export function serializeBlocksToMarkdown(blocks: MessageBlock[], sanitize = true): string {
+    const clean = (text: string): string => (sanitize ? sanitizeForExport(text) : text);
+    const out: string[] = [];
+    let textRun: string[] = [];
+
+    const flushText = (): void => {
+        if (textRun.length === 0) { return; }
+        const markdown = textRun.join('\n').trim();
+        textRun = [];
+        if (markdown.length > 0) { out.push(clean(markdown)); }
+    };
+
+    for (const block of blocks) {
+        if (block.kind === 'text') {
+            textRun.push(block.text);
+            continue;
+        }
+        flushText();
+
+        if (block.kind === 'thinking') {
+            const duration = block.durationMs !== undefined ? formatBlockDuration(block.durationMs) : '';
+            const summary = ['💭', duration ? `Thought for ${duration}` : 'Thought', block.title]
+                .filter((part): part is string => !!part && part.length > 0)
+                .join(' — ');
+            const body = block.text ? clean(block.text) : '_(no reasoning text captured)_';
+            out.push(`<details><summary>${summary}</summary>\n\n${body}\n\n</details>`);
+            continue;
+        }
+
+        if (block.kind === 'tool') {
+            const body: string[] = [`**Tool:** \`${block.toolId}\``];
+            if (block.input) { body.push(`**Arguments**\n\n${fenced(block.input, 'json')}`); }
+            if (block.result) { body.push(`**Result**\n\n${fenced(block.result)}`); }
+            if (block.error) { body.push(`**Error**\n\n${fenced(block.error)}`); }
+            out.push(`<details><summary>⚙ ${block.label} — \`${block.toolId}\`</summary>\n\n${body.join('\n\n')}\n\n</details>`);
+            continue;
+        }
+
+        const label = block.title ?? block.variant;
+        out.push(`> ⚠ **${label}** — ${block.text.replace(/\r?\n/g, ' ')}`);
+    }
+
+    flushText();
+    return out.join('\n\n');
+}
+
 /** Serialize a single session to a Markdown string.
  *
  * @param sanitize When true (default), unsafe Markdown link URLs are stripped. SEC-9.
@@ -43,11 +105,17 @@ export function serializeSession(session: Session, sanitize = true): string {
     lines.push(`- **Updated:** ${session.updatedAt.slice(0, 16).replace('T', ' ')}`);
     lines.push('');
 
-    const visible = session.messages.filter(m => m.content.trim() !== '');
+    // Turns with chips but no prose (aborted runs) must survive the export.
+    const visible = session.messages.filter(
+        m => m.content.trim() !== '' || hasVisibleBlocks(m.blocks)
+    );
     let first = true;
     for (const msg of visible) {
         // SEC-9: sanitize message content to strip unsafe Markdown links
         const content = sanitize ? sanitizeForExport(msg.content) : msg.content;
+        const blocksMarkdown = hasVisibleBlocks(msg.blocks)
+            ? serializeBlocksToMarkdown(msg.blocks as MessageBlock[], sanitize)
+            : '';
         if (msg.role === 'user') {
             const firstLine = content.split('\n')[0].trim();
             const heading = truncate(firstLine || 'Prompt', 120);
@@ -61,7 +129,8 @@ export function serializeSession(session: Session, sanitize = true): string {
         } else {
             lines.push('### Response');
             lines.push('');
-            lines.push(content);
+            const body = [content, blocksMarkdown].filter(part => part.trim() !== '').join('\n\n');
+            lines.push(body);
             lines.push('');
         }
     }

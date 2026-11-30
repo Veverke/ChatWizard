@@ -20,6 +20,98 @@ export interface CodeBlock {
     blockIndexInMessage?: number;
 }
 
+/**
+ * One ordered content block inside a message.
+ *
+ * Sources persist far more than the assistant's prose: reasoning summaries
+ * ("Thought for 12s"), tool invocations ("Created src/app/container.ts"),
+ * confirmations, progress tasks and request-level failures. ChatWizard kept only
+ * `Message.content` and silently dropped the rest — which is why an aborted
+ * conversation (reasoning + 55 tool calls, 103 chars of prose) exported as a
+ * nearly empty transcript.
+ *
+ * `blocks` preserves the original order so the reader can render the same
+ * collapsed chips the source chat shows: prose inline, everything else as a
+ * collapsed `<details>` chip the user expands on demand.
+ */
+export type MessageBlock =
+    | MessageTextBlock
+    | MessageThinkingBlock
+    | MessageToolBlock
+    | MessageNoticeBlock;
+
+/** A run of assistant prose. Consecutive text blocks are one Markdown document. */
+export interface MessageTextBlock {
+    kind: 'text';
+    text: string;
+}
+
+/** Model reasoning ("Thinking…" / "Thought for 22s"). Never part of `content`. */
+export interface MessageThinkingBlock {
+    kind: 'thinking';
+    /** The reasoning text as persisted by the source tool (may be a summary). */
+    text: string;
+    /** Short title the tool generated for the block (the "Analyzed …" pill). */
+    title?: string;
+    /** ISO timestamp when reasoning started, when logged. */
+    startedAt?: string;
+    /** Reasoning duration in milliseconds, when logged. */
+    durationMs?: number;
+}
+
+/** Status of a tool invocation at the time the session was persisted. */
+export type MessageToolStatus = 'ok' | 'error' | 'running';
+
+/** A structured tool / command invocation the agent performed. */
+export interface MessageToolBlock {
+    kind: 'tool';
+    /** Tool id, e.g. `run_in_terminal`, `copilot_createFile`, `manage_todo_list`. */
+    toolId: string;
+    /** One-line label shown on the collapsed chip (past tense when available). */
+    label: string;
+    /** Present-continuous label the tool showed while running, when logged. */
+    invocationLabel?: string;
+    /** Terminal state of the call, when known. */
+    status?: MessageToolStatus;
+    /** Pretty-printed tool arguments (truncated), when logged. */
+    input?: string;
+    /** Result summary / command output / todo list mutation, when logged. */
+    result?: string;
+    /** Error text when the call failed, when logged. */
+    error?: string;
+    /** Icon id the source tool used (codicon name), when logged. */
+    icon?: string;
+    /** ISO timestamp the call started, when logged. */
+    startedAt?: string;
+    /** ISO timestamp the call completed, when logged. */
+    completedAt?: string;
+    /** True when the source tool attached this call to the preceding thinking block. */
+    attachedToThinking?: boolean;
+}
+
+/** Kinds of non-prose notices a chat source persists alongside the answer. */
+export type MessageNoticeVariant =
+    | 'confirmation'
+    | 'progress'
+    | 'mcp'
+    | 'error'
+    | 'limit'
+    | 'reference'
+    | 'other';
+
+/**
+ * A notice that is neither prose nor a tool call: request failures ("Timed out
+ * reading request body", 408), agent-loop limits, confirmations, progress tasks
+ * and MCP server startup. Rendered as a collapsed chip.
+ */
+export interface MessageNoticeBlock {
+    kind: 'notice';
+    variant: MessageNoticeVariant;
+    /** Short heading, when the source provided one. */
+    title?: string;
+    text: string;
+}
+
 /** A single turn in a conversation */
 export interface Message {
     /** Unique identifier for this message (UUID or derived) */
@@ -30,6 +122,13 @@ export interface Message {
     content: string;
     /** Code blocks extracted from this message */
     codeBlocks: CodeBlock[];
+    /**
+     * Ordered non-flattened content (prose, thinking, tool calls, notices).
+     * When present the reader renders these instead of `content`, so reasoning
+     * and tool activity appear as collapsed chips exactly like the source chat.
+     * Opaque to search/analytics: those keep reading `content`.
+     */
+    blocks?: MessageBlock[];
     /** ISO timestamp string, or undefined if not recorded */
     timestamp?: string;
     /** True when the source JSONL line was skipped due to exceeding the configured size limit */

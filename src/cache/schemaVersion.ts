@@ -17,7 +17,11 @@
  *   3 — Rename tracking: `workspace_identity` (folder → repository fingerprint)
  *       and `workspace_alias` (previous folder → current folder). Additive as
  *       well — existing caches are upgraded in place on activation.
- */
+ *   4 — Message content blocks: `messages.blocks` (JSON). Reasoning, tool calls
+ *       and notices are preserved instead of being flattened away. The column is
+ *       added in place by `_ensureSchema()`'s column migration, so tags,
+ *       bookmarks, notes and folders survive the upgrade.
+ * */
 
 /** Current schema version. */
-export const CACHE_SCHEMA_VERSION = 3;
+export const CACHE_SCHEMA_VERSION = 4;

@@ -2,8 +2,19 @@
 
 import * as fs from 'fs';
 import * as path from 'path';
-import { Session, Message, CodeBlock, ParseResult, MessageRole } from '../types/index';
+import { Session, Message, CodeBlock, ParseResult, MessageRole, MessageBlock } from '../types/index';
 import { normalizeLanguage } from './claude';
+import {
+    confirmationPartToBlock,
+    mcpPartToBlock,
+    progressPartToBlock,
+    requestReferencesToBlock,
+    requestResultToNotices,
+    textEditGroupContent,
+    thinkingPartToBlock,
+    toolPartToBlock,
+    turnProducesMessage,
+} from './copilotBlocks';
 
 // ---------------------------------------------------------------------------
 // Security constants (SEC-7)
@@ -37,6 +48,14 @@ interface RequestTurn {
     message?: { text?: string };
     response?: Array<Record<string, unknown>>;
     kind?: string; // null/undefined = actual conversation turn; other values = tool/thinking/etc.
+    /**
+     * Request-level result payload. Carries `errorDetails` (the real network /
+     * upstream failure) and `metadata.maxToolCallsExceeded` — data that no
+     * response part can express.
+     */
+    result?: unknown;
+    /** Context the prompt carried (attached files / instruction files / symbols). */
+    contentReferences?: unknown;
 }
 
 // ---------------------------------------------------------------------------
@@ -242,42 +261,28 @@ export function parseCopilotSession(
         // The pattern is: (null)" ``` " → undoStop → codeblockUri → textEditGroup → (null)" ``` "
         // We detect textEditGroup and splice in the real code, replacing the empty fence pair.
         const responseItems = turn.response ?? [];
-        const aiTextParts: string[] = [];
+        // Ordered content blocks: prose, reasoning, tool calls and notices, kept in
+        // the exact order the source chat rendered them. `content` stays prose-only
+        // so search, analytics and code-block extraction keep their semantics.
+        const blocks: MessageBlock[] = [];
+        const pushText = (text: string): void => { blocks.push({ kind: 'text', text }); };
         for (let ri = 0; ri < responseItems.length; ri++) {
             const item = responseItems[ri];
             if (typeof item.value === 'string' && !item.kind) {
-                aiTextParts.push(item.value as string);
+                pushText(item.value as string);
                 continue;
             }
             if (item.kind === 'textEditGroup') {
-                // Extract code content from edits.
-                // edits is Array<Array<Edit>> — each group is itself an array of edit objects.
-                const tegItem = item as Record<string, unknown>;
-                const editsRaw = (tegItem.edits as Array<unknown> | undefined) ?? [];
-                const edits = editsRaw.flatMap(g => Array.isArray(g) ? g : [g]) as Array<Record<string, unknown>>;
-                const content = edits
-                    .map(e => (typeof e.text === 'string' ? e.text : ''))
-                    .join('')
-                    .trim();
-                if (content) {
-                    // Determine language from the textEditGroup's uri (file extension).
-                    const uriObj = tegItem.uri as Record<string, unknown> | undefined;
-                    const fsPath = (uriObj?.fsPath as string | undefined) ?? (uriObj?.path as string | undefined) ?? '';
-                    const ext = fsPath.split('.').pop()?.toLowerCase() ?? '';
-                    const LANG: Record<string, string> = {
-                        ts: 'typescript', js: 'javascript', tsx: 'typescript',
-                        jsx: 'javascript', py: 'python', rs: 'rust', go: 'go',
-                        java: 'java', cs: 'csharp', cpp: 'cpp', c: 'c',
-                        md: 'markdown', json: 'json', yaml: 'yaml', yml: 'yaml',
-                        html: 'html', css: 'css', sh: 'bash', ps1: 'powershell',
-                        mjs: 'javascript', cjs: 'javascript',
-                    };
-                    const lang = LANG[ext] ?? ext;
+                // Extract code content from edits (shared with the turn predicate).
+                const editGroup = textEditGroupContent(item as Record<string, unknown>);
+                if (editGroup) {
+                    const { lang, content } = editGroup;
                     // Pop the preceding empty fence placeholder (if present).
-                    if (aiTextParts.length > 0 && /^\s*```\s*$/.test(aiTextParts[aiTextParts.length - 1])) {
-                        aiTextParts.pop();
+                    const lastBlock = blocks[blocks.length - 1];
+                    if (lastBlock && lastBlock.kind === 'text' && /^\s*```\s*$/.test(lastBlock.text)) {
+                        blocks.pop();
                     }
-                    aiTextParts.push(`\`\`\`${lang}\n${content}\n\`\`\``);
+                    pushText(`\`\`\`${lang}\n${content}\n\`\`\``);
                     // Skip the following closing fence placeholder.
                     if (ri + 1 < responseItems.length) {
                         const next = responseItems[ri + 1];
@@ -309,13 +314,56 @@ export function parseCopilotSession(
                     }
                 }
                 if (displayName) {
-                    aiTextParts.push(`\`${displayName}\``);
+                    pushText(`\`${displayName}\``);
                 }
                 continue;
             }
-            // All other non-text items (thinking, toolInvocationSerialized, etc.) are skipped.
+            if (item.kind === 'thinking') {
+                const block = thinkingPartToBlock(item);
+                if (block) { blocks.push(block); }
+                continue;
+            }
+            if (item.kind === 'toolInvocationSerialized') {
+                const block = toolPartToBlock(item);
+                if (block) { blocks.push(block); }
+                continue;
+            }
+            if (item.kind === 'confirmation') {
+                const block = confirmationPartToBlock(item);
+                if (block) { blocks.push(block); }
+                continue;
+            }
+            if (item.kind === 'progressTaskSerialized') {
+                const block = progressPartToBlock(item);
+                if (block) { blocks.push(block); }
+                continue;
+            }
+            if (item.kind === 'mcpServersStarting') {
+                const block = mcpPartToBlock(item);
+                if (block) { blocks.push(block); }
+                continue;
+            }
+            // Remaining kinds (`textEditGroup` handled above, plus `codeblockUri`,
+            // `undoStop`, …) are structural markers with no user-visible payload.
         }
-        const aiText = aiTextParts.join('\n').trim();
+
+        // Request-level payload no response part carries: the real upstream
+        // failure ("Timed out reading request body", 408) and the agent-loop limit.
+        for (const notice of requestResultToNotices(turn.result)) {
+            blocks.push(notice);
+        }
+
+        // Context the prompt carried (attached files / instruction files / symbols).
+        const referencesNotice = requestReferencesToBlock(turn);
+        if (referencesNotice) {
+            blocks.unshift(referencesNotice);
+        }
+
+        const aiText = blocks
+            .filter((block) => block.kind === 'text')
+            .map((block) => (block as { text: string }).text)
+            .join('\n')
+            .trim();
 
         // If AI produced no text but was using tools, the user likely sent this prompt while
         // the AI was still processing a prior request.  Flag the preceding user message so
@@ -327,12 +375,16 @@ export function parseCopilotSession(
             }
         }
 
-        if (aiText) {
+        // Emit the assistant turn whenever there is anything to show — prose *or*
+        // chips. The rule lives in `turnProducesMessage` so the Commands view's log
+        // adapter numbers messages identically (it stamps `LogEvent.messageIndex`).
+        if (turnProducesMessage(responseItems, turn.result, turn.contentReferences)) {
             const asstMsgIndex = messages.length;
             messages.push({
                 id: `${requestId ?? sessionId}-response`,
                 role: 'assistant' as MessageRole,
                 content: aiText,
+                blocks,
                 codeBlocks: extractCodeBlocks(aiText, sessionId, asstMsgIndex),
                 timestamp: timestampIso,
             });

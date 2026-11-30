@@ -3,7 +3,8 @@
 
 import * as fs from 'fs';
 import * as path from 'path';
-import type { Session, MessageAnnotation } from '../types/index';
+import type { Session, MessageAnnotation, MessageBlock } from '../types/index';
+import { formatBlockDuration, hasVisibleBlocks } from '../utils/messageBlocks';
 
 export interface SessionHtmlExportOptions {
     /** Whether to include inline annotation blocks. Default: false */
@@ -49,6 +50,48 @@ function contentToHtml(content: string, redact: boolean): string {
     // Split into paragraphs by double newlines, or by single newlines for line breaks
     return escapeHtml(processed).replace(/\n\n+/g, '</p><p>').replace(/\n/g, '<br>');
 }
+
+/**
+ * Render an assistant turn's ordered blocks as collapsed `<details>` chips.
+ *
+ * Mirrors the reader (and the source chat): reasoning and tool activity stay
+ * folded away until the reader expands them, but nothing is discarded.
+ */
+function blocksToHtml(blocks: MessageBlock[], redact: boolean): string {
+    const html: string[] = [];
+    const clean = (text: string): string => escapeHtml(redact ? redactFencedCodeBlocks(text) : text);
+
+    for (const block of blocks) {
+        if (block.kind === 'text') {
+            // Prose keeps the surrounding message's paragraph flow.
+            html.push(`<p>${clean(block.text).replace(/\n/g, '<br>')}</p>`);
+            continue;
+        }
+        if (block.kind === 'thinking') {
+            const duration = block.durationMs !== undefined ? formatBlockDuration(block.durationMs) : '';
+            const summary = ['💭', duration ? `Thought for ${duration}` : 'Thought', block.title]
+                .filter((part): part is string => !!part && part.length > 0)
+                .join(' — ');
+            const body = block.text ? clean(block.text) : '_(no reasoning text captured)_';
+            html.push(`<details class="cw-block-chip"><summary>${escapeHtml(summary)}</summary>`
+                + `<div class="cw-block-body cw-block-thinking">${body}</div></details>`);
+            continue;
+        }
+        if (block.kind === 'tool') {
+            const body: string[] = [`<div class="cw-block-label">Tool: ${escapeHtml(block.toolId)}</div>`];
+            if (block.input) { body.push(`<pre class="cw-block-pre">${clean(block.input)}</pre>`); }
+            if (block.result) { body.push(`<pre class="cw-block-pre">${clean(block.result)}</pre>`); }
+            if (block.error) { body.push(`<pre class="cw-block-pre cw-block-error">${clean(block.error)}</pre>`); }
+            html.push(`<details class="cw-block-chip"><summary>⚙ ${escapeHtml(block.label)}</summary>`
+                + `<div class="cw-block-body">${body.join('')}</div></details>`);
+            continue;
+        }
+        const label = block.title ?? block.variant;
+        html.push(`<div class="cw-block-notice"><strong>${escapeHtml(label)}</strong> — ${clean(block.text)}</div>`);
+    }
+    return html.join('');
+}
+
 
 /**
  * Generate the inline CSS for the HTML export.
@@ -112,6 +155,16 @@ function buildCss(theme: 'light' | 'dark' | 'auto'): string {
         .cw-message-body { padding: 12px 14px; white-space: pre-wrap; word-break: break-word; }
         .cw-annotation { background: var(--annotation-bg); border-left: 3px solid var(--annotation-border); padding: 8px 12px; margin: 8px 14px 12px; border-radius: 4px; font-size: 13px; }
         .cw-annotation-label { font-weight: 600; font-size: 12px; opacity: 0.7; margin-bottom: 4px; }
+        /* Collapsed chips for reasoning / tool calls / notices. */
+        .cw-block-chip { margin: 6px 0; }
+        .cw-block-chip > summary { cursor: pointer; font-size: 13px; opacity: 0.85; padding: 2px 8px; border: 1px solid var(--border); border-radius: 999px; display: inline-block; }
+        .cw-block-chip[open] > summary { border-radius: 8px 8px 0 0; }
+        .cw-block-body { border: 1px solid var(--border); border-left: 2px solid var(--assistant-accent); border-radius: 0 0 6px 6px; padding: 8px 12px; margin-left: 10px; font-size: 13px; white-space: pre-wrap; word-break: break-word; }
+        .cw-block-body.cw-block-thinking { font-style: italic; opacity: 0.9; }
+        .cw-block-label { font-size: 12px; text-transform: uppercase; letter-spacing: 0.04em; opacity: 0.65; }
+        .cw-block-pre { margin: 4px 0 8px; padding: 6px 8px; background: var(--surface); border-radius: 4px; white-space: pre-wrap; word-break: break-word; max-height: 320px; overflow: auto; }
+        .cw-block-pre.cw-block-error { color: #c62828; }
+        .cw-block-notice { border-left: 3px solid #c62828; padding: 6px 10px; margin: 6px 0; font-size: 13px; background: var(--surface); white-space: pre-wrap; }
     `;
 }
 
@@ -167,7 +220,10 @@ export async function exportSessionAsHtml(
         const roleLabel = msg.role === 'user' ? 'User' : 'Assistant';
         const roleClass = msg.role === 'user' ? 'user' : 'assistant';
         const ts = msg.timestamp ? ` · ${escapeHtml(msg.timestamp.slice(0, 19).replace('T', ' '))}` : '';
-        const bodyHtml = contentToHtml(msg.content, opts.redactCodeBlocks);
+        const useBlocks = hasVisibleBlocks(msg.blocks);
+        const bodyHtml = useBlocks
+            ? blocksToHtml(msg.blocks as MessageBlock[], opts.redactCodeBlocks)
+            : `<p>${contentToHtml(msg.content, opts.redactCodeBlocks)}</p>`;
 
         let annotationHtml = '';
         if (opts.includeAnnotations) {
@@ -185,7 +241,7 @@ export async function exportSessionAsHtml(
         messageParts.push(`
             <div class="cw-message ${roleClass}">
                 <div class="cw-message-header">${roleLabel}${ts}</div>
-                <div class="cw-message-body"><p>${bodyHtml}</p></div>
+                <div class="cw-message-body">${bodyHtml}</div>
                 ${annotationHtml}
             </div>
         `);

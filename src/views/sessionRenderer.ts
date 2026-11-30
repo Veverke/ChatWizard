@@ -3,7 +3,8 @@
 // Pure rendering helpers for the session webview panel.
 // No VS Code dependency — safe to import in unit tests.
 
-import { Message } from '../types/index';
+import { Message, MessageBlock } from '../types/index';
+import { blocksToPlainText, formatBlockDuration, hasVisibleBlocks } from '../utils/messageBlocks';
 
 export interface VisibleMessage {
     msg:     Message;
@@ -167,6 +168,141 @@ export function renderChunk(
     return parts.join('\n');
 }
 
+// ── Message content blocks (reasoning / tools / notices) ──────────────────────
+//
+// Sources persist far more than prose. Chips mirror how GitHub Copilot and Cline
+// render that data: a one-line summary, **collapsed by default**, expanded on
+// click. `<details>` gives us that behaviour without any webview scripting.
+
+/** Unicode markers for chip summaries (no icon-font dependency). */
+const BLOCK_ICONS: Record<string, string> = {
+    thinking: '&#128161;',    // 💡
+    tool: '&#9881;',          // ⚙
+    confirmation: '&#10067;', // ❔
+    progress: '&#8230;',      // …
+    mcp: '&#128268;',         // 🔌
+    error: '&#9888;',         // ⚠
+    limit: '&#9209;',         // ⏹
+    reference: '&#128279;',   // 🔗
+    other: '&#8226;',         // •
+};
+
+// Copilot's past-tense tool labels embed markdown file links with an empty label:
+// `Created [](file:///c%3A/src/app/container.ts)` → `Created container.ts`.
+const RE_EMPTY_LINK = /\[\]\(([^)]+)\)/g;
+const RE_FILE_SCHEME = /^file:\/\/\/?/;
+
+/** Replace `[](file:///…)` tool-label links with the bare file name. */
+export function humanizeToolLabel(label: string): string {
+    return label.replace(RE_EMPTY_LINK, (_match, uri: string) => {
+        let decoded = uri;
+        try {
+            decoded = decodeURIComponent(uri);
+        } catch {
+            // Keep the raw URI when it is not valid percent-encoding.
+        }
+        decoded = decoded.replace(RE_FILE_SCHEME, '');
+        const base = decoded.split(/[\\/]/).pop();
+        return base && base.length > 0 ? base : decoded;
+    });
+}
+
+/** Build a collapsed chip shell. `extraClass` adds the per-variant styling hook. */
+function renderChip(
+    extraClass: string,
+    icon: string,
+    titleHtml: string,
+    detailHtml: string,
+    bodyHtml: string
+): string {
+    return `<details class="cw-block-chip ${extraClass}">
+  <summary class="cw-block-chip-summary"><span class="cw-block-chip-icon">${icon}</span><span class="cw-block-chip-title">${titleHtml}</span>${detailHtml}</summary>
+  <div class="cw-block-chip-body">${bodyHtml}</div>
+</details>`;
+}
+
+/** Chip summary detail span (secondary, dimmed text). */
+function chipDetail(text: string): string {
+    return `<span class="cw-block-chip-detail">${escapeHtml(text)}</span>`;
+}
+
+/** One non-prose block → one collapsed chip. */
+function renderBlockChip(
+    block: Exclude<MessageBlock, { kind: 'text' }>
+): string {
+    if (block.kind === 'thinking') {
+        const duration = block.durationMs !== undefined ? formatBlockDuration(block.durationMs) : '';
+        const title = duration ? `Thought for ${duration}` : 'Thought';
+        const detail = block.title ? chipDetail(block.title) : '';
+        const body = block.text ? markdownToHtml(block.text) : '';
+        return renderChip('cw-block-chip-thinking', BLOCK_ICONS.thinking, escapeHtml(title), detail, body);
+    }
+
+    if (block.kind === 'tool') {
+        const statusClass = block.status === 'error' ? ' cw-block-chip-error'
+            : block.status === 'running' ? ' cw-block-chip-running'
+            : '';
+        const title = escapeHtml(humanizeToolLabel(block.label));
+        const detail = chipDetail(block.toolId);
+        let body = '';
+        if (block.input) {
+            body += `<div class="cw-block-label">Arguments</div><pre class="cw-block-pre">${escapeHtml(block.input)}</pre>`;
+        }
+        if (block.result) {
+            body += `<div class="cw-block-label">Result</div><pre class="cw-block-pre">${escapeHtml(block.result)}</pre>`;
+        }
+        if (block.error) {
+            body += `<div class="cw-block-label">Error</div><pre class="cw-block-pre cw-block-pre-error">${escapeHtml(block.error)}</pre>`;
+        }
+        return renderChip(`cw-block-chip-tool${statusClass}`, BLOCK_ICONS.tool, title, detail, body);
+    }
+
+    // notice
+    const icon = BLOCK_ICONS[block.variant] ?? BLOCK_ICONS.other;
+    const title = block.title ? escapeHtml(block.title) : escapeHtml(block.variant);
+    const isError = block.variant === 'error';
+    const body = `<div class="cw-block-notice">${escapeHtml(block.text).replace(/\r?\n/g, '<br>')}</div>`;
+    return renderChip(
+        `cw-block-chip-notice cw-block-chip-${block.variant}${isError ? ' cw-block-chip-error' : ''}`,
+        icon,
+        title,
+        '',
+        body
+    );
+}
+
+/**
+ * Render an ordered block list to HTML.
+ *
+ * Consecutive `text` blocks form a single Markdown run (sources stream prose in
+ * arbitrary chunks, so rendering each chunk separately would break fences and
+ * lists). Everything else becomes a collapsed chip.
+ */
+export function renderMessageBlocks(blocks: MessageBlock[]): string {
+    const parts: string[] = [];
+    let textRun: string[] = [];
+
+    const flushText = (): void => {
+        if (textRun.length === 0) { return; }
+        const markdown = textRun.join('\n').trim();
+        textRun = [];
+        if (markdown.length === 0) { return; }
+        parts.push(`<div class="cw-block-text">${markdownToHtml(markdown)}</div>`);
+    };
+
+    for (const block of blocks) {
+        if (block.kind === 'text') {
+            textRun.push(block.text);
+            continue;
+        }
+        flushText();
+        parts.push(renderBlockChip(block));
+    }
+    flushText();
+
+    return parts.join('\n');
+}
+
 /**
  * Render a single message to an HTML string.
  * `fadeIdx` < 16 injects a `--cw-i` CSS variable for the entry-animation.
@@ -210,7 +346,18 @@ export function renderMessage(
 </div>`;
     }
 
-    const renderedContent = markdownToHtml(msg.content);
+    // Prefer the ordered block list (prose + reasoning/tool/notice chips) when the
+    // source persisted one; fall back to the flattened content otherwise.
+    const useBlocks = hasVisibleBlocks(msg.blocks);
+    const renderedContent = useBlocks
+        ? renderMessageBlocks(msg.blocks as MessageBlock[])
+        : markdownToHtml(msg.content);
+    // `data-raw` feeds "copy as reference"/quoting: when the turn has no prose of
+    // its own (aborted runs), fall back to the plain-text rendering of its chips so
+    // the reasoning and tool trail travel with the copy.
+    const rawForCopy = msg.content.trim() !== '' || !useBlocks
+        ? msg.content
+        : blocksToPlainText(msg.blocks as MessageBlock[]);
 
     const bookmarkBtn = `<button class="cw-bookmark-btn" data-msg-orig-idx="${origIdx}" title="Bookmark this message">&#9733;</button>`;
     const annotationBtn = `<button class="cw-annotation-btn" data-msg-orig-idx="${origIdx}" title="Add note">&#128221;</button>`;
@@ -221,7 +368,7 @@ export function renderMessage(
   <div class="message-header">
     <span class="role-label">${label}</span><span class="cw-turn-label">${turnLabel}</span>${timestamp}${bookmarkBtn}${annotationBtn}<button class="cw-copy-ref-btn" data-turn="${turnLabel}" title="Copy as reference (${turnLabel})">&#10697;</button>${removeBtn}
   </div>
-  <div class="message-body" data-raw="${escapeHtml(msg.content)}">${renderedContent}</div>
+  <div class="message-body" data-raw="${escapeHtml(rawForCopy)}">${renderedContent}</div>
 </div>`;
 
     // Response placeholder after each user message that has no following assistant reply.

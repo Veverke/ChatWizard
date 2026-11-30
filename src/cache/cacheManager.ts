@@ -21,7 +21,7 @@
 import BetterSqlite3 from 'better-sqlite3';
 import * as path from 'path';
 import * as fs from 'fs';
-import { Session, Message, SessionSource, RemovedTurn } from '../types/index';
+import { Session, Message, SessionSource, RemovedTurn, MessageBlock } from '../types/index';
 import type { SessionIndex } from '../index/sessionIndex';
 import { CACHE_SCHEMA_VERSION } from './schemaVersion';
 import { GLOBAL_WORKSPACE_IDS, PATH_SCOPED_SOURCES, filterSessionsByWorkspaceScope } from '../watcher/sessionScopeFilter';
@@ -82,6 +82,8 @@ export interface DbMessageRow {
     message_index: number;
     skipped: number;
     interrupted: number;
+    /** JSON array of `MessageBlock`s (schema v4). Null for pre-v4 rows. */
+    blocks: string | null;
 }
 
 export interface DbCodeBlockRow {
@@ -297,9 +299,41 @@ export class CacheManager implements ICacheManager {
         if (userVersion < CACHE_SCHEMA_VERSION) {
             // Build schema from scratch
             this.db.exec(SCHEMA_SQL);
+            this._migrateColumns();
             this.db.pragma(`user_version = ${CACHE_SCHEMA_VERSION}`);
         }
         // If userVersion === CACHE_SCHEMA_VERSION, schema is already up-to-date
+    }
+
+    /**
+     * Additive column migrations.
+     *
+     * `CREATE TABLE IF NOT EXISTS` cannot add a column to a table that already
+     * exists, so a schema bump alone would leave an older cache without
+     * `messages.blocks`. Adding the column in place keeps every user artefact
+     * (tags, bookmarks, notes, folders, removed turns) instead of forcing a
+     * rebuild of the whole database.
+     */
+    private _migrateColumns(): void {
+        if (!this.db) { return; }
+
+        const columns = this.db.prepare('PRAGMA table_info(messages)').all() as { name: string }[];
+        if (!columns.some((column) => column.name === 'blocks')) {
+            try {
+                this.db.exec('ALTER TABLE messages ADD COLUMN blocks TEXT');
+            } catch {
+                // Column already added by a concurrent IDE sharing the cache — safe to ignore.
+            }
+            // Every cached session predates block capture. Drop the parse-state
+            // bookkeeping so they are re-parsed once (and their reasoning /
+            // tool-call blocks materialize) instead of loading `blocks = NULL`
+            // forever because the source file has not changed.
+            try {
+                this.db.exec('DELETE FROM parse_state');
+            } catch {
+                // `parse_state` may not exist yet on a partially built DB.
+            }
+        }
     }
 
     private _prepareStatements(): void {
@@ -333,15 +367,16 @@ export class CacheManager implements ICacheManager {
             `),
 
             upsertMessage: this.db.prepare(`
-                INSERT INTO messages (id, session_id, role, content, timestamp, message_index, skipped, interrupted)
-                VALUES (@id, @sessionId, @role, @content, @timestamp, @messageIndex, @skipped, @interrupted)
+                INSERT INTO messages (id, session_id, role, content, timestamp, message_index, skipped, interrupted, blocks)
+                VALUES (@id, @sessionId, @role, @content, @timestamp, @messageIndex, @skipped, @interrupted, @blocks)
                 ON CONFLICT(id) DO UPDATE SET
                     role = excluded.role,
                     content = excluded.content,
                     timestamp = excluded.timestamp,
                     message_index = excluded.message_index,
                     skipped = excluded.skipped,
-                    interrupted = excluded.interrupted
+                    interrupted = excluded.interrupted,
+                    blocks = excluded.blocks
             `),
 
             upsertCodeBlock: this.db.prepare(`
@@ -1014,6 +1049,7 @@ export class CacheManager implements ICacheManager {
                 messageIndex: i,
                 skipped: msg.skipped ? 1 : 0,
                 interrupted: msg.interrupted ? 1 : 0,
+                blocks: msg.blocks && msg.blocks.length > 0 ? JSON.stringify(msg.blocks) : null,
             });
 
             // Code blocks of a removed turn must not resurface in the
@@ -1066,6 +1102,27 @@ export class CacheManager implements ICacheManager {
         };
     }
 
+    /**
+     * Decode the `messages.blocks` JSON column.
+     *
+     * Defensive: a malformed / hand-edited payload must never break session
+     * loading — the reader simply falls back to prose (`Message.content`).
+     */
+    private _parseBlocks(raw: string | null): MessageBlock[] | undefined {
+        if (!raw) { return undefined; }
+        try {
+            const parsed = JSON.parse(raw) as unknown;
+            if (!Array.isArray(parsed)) { return undefined; }
+            const blocks = parsed.filter(
+                (block): block is MessageBlock =>
+                    !!block && typeof block === 'object' && typeof (block as { kind?: unknown }).kind === 'string'
+            );
+            return blocks.length > 0 ? blocks : undefined;
+        } catch {
+            return undefined;
+        }
+    }
+
     private _rowToSession(row: DbSessionRow, msgRows: DbMessageRow[], removedIds?: Set<string>): Session {
         const messages: Message[] = msgRows.map((m, idx) => ({
             id: m.id,
@@ -1076,6 +1133,7 @@ export class CacheManager implements ICacheManager {
             skipped: m.skipped === 1,
             interrupted: m.interrupted === 1,
             removed: removedIds?.has(m.id) || undefined,
+            blocks: this._parseBlocks(m.blocks),
         }));
 
         // Load code blocks for this session
@@ -1156,7 +1214,8 @@ CREATE TABLE IF NOT EXISTS messages (
     timestamp     TEXT,
     message_index INTEGER NOT NULL,
     skipped       INTEGER NOT NULL DEFAULT 0,
-    interrupted   INTEGER NOT NULL DEFAULT 0
+    interrupted   INTEGER NOT NULL DEFAULT 0,
+    blocks        TEXT
 );
 
 CREATE TABLE IF NOT EXISTS code_blocks (

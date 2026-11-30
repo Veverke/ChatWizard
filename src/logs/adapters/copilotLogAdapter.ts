@@ -32,6 +32,7 @@ import {
     LogEvent,
     ToolCallEvent,
 } from '../types';
+import { turnProducesMessage } from '../../parsers/copilotBlocks';
 
 // ---------------------------------------------------------------------------
 // Security limits (mirror src/parsers/copilot.ts — SEC-7)
@@ -67,6 +68,16 @@ interface ResponseItem {
     uri?: { fsPath?: string; path?: string };
     /** `textEditGroup` payload: array of edit groups (line-range + replacement). */
     edits?: unknown;
+    /** Tool invocation metadata (current Copilot format — no `value` payload). */
+    toolId?: unknown;
+    toolCallId?: unknown;
+    invocationMessage?: unknown;
+    pastTenseMessage?: unknown;
+    toolSpecificData?: unknown;
+    resultError?: unknown;
+    summary?: unknown;
+    isComplete?: unknown;
+    presentation?: unknown;
 }
 
 interface RequestTurn {
@@ -75,6 +86,10 @@ interface RequestTurn {
     message?: { text?: string };
     response?: ResponseItem[];
     kind?: string; // null/undefined = actual conversation turn; other values = tool/thinking/etc.
+    /** Request-level payload (upstream failures, agent-loop limit). */
+    result?: unknown;
+    /** Context the prompt carried — part of the reader's message numbering. */
+    contentReferences?: unknown;
 }
 
 // ---------------------------------------------------------------------------
@@ -106,15 +121,22 @@ const COMMAND_TOOLS = new Set([
 /**
  * Tool names whose invocation means "a file-system mutation was applied".
  * Mapped to the unified `FileOperationType` used by `FileOperationEvent`.
+ *
+ * The `copilot_*` ids are what Copilot Chat ≥ 0.7x persists: the invocation no
+ * longer carries a `{ tool, arguments }` JSON string, only the id, its UI
+ * messages and — for terminals — `toolSpecificData`.
  */
 const FILE_OP_TOOLS = new Map<string, 'create' | 'delete' | 'move' | 'rename' | 'mkdir' | 'patch'>([
     ['create_file', 'create'],
     ['new_file', 'create'],
     ['createFile', 'create'],
     ['add_file', 'create'],
+    ['copilot_createFile', 'create'],
+    ['copilot_createDirectory', 'mkdir'],
     ['delete_file', 'delete'],
     ['remove_file', 'delete'],
     ['destroy_file', 'delete'],
+    ['copilot_deleteFile', 'delete'],
     ['move_file', 'move'],
     ['rename_file', 'rename'],
     ['moveFile', 'move'],
@@ -127,6 +149,9 @@ const FILE_OP_TOOLS = new Map<string, 'create' | 'delete' | 'move' | 'rename' | 
     ['edit_file', 'patch'],
     ['write_to_file', 'patch'],
     ['apply_patch', 'patch'],
+    ['copilot_replaceString', 'patch'],
+    ['copilot_multiReplaceString', 'patch'],
+    ['copilot_insertEdit', 'patch'],
 ]);
 
 /**
@@ -149,6 +174,189 @@ const RE_UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
 function msToIso(ms: number): string {
     return new Date(ms).toISOString();
 }
+
+// ---------------------------------------------------------------------------
+// Tool-invocation parsing (both payload generations)
+// ---------------------------------------------------------------------------
+
+/** `{ value: string }` (VS Code MarkdownString) or a bare string. */
+function uiString(value: unknown): string | undefined {
+    if (typeof value === 'string') {
+        return value.trim().length > 0 ? value.trim() : undefined;
+    }
+    if (value && typeof value === 'object') {
+        const inner = (value as { value?: unknown }).value;
+        return typeof inner === 'string' && inner.trim().length > 0 ? inner.trim() : undefined;
+    }
+    return undefined;
+}
+
+/** `[](file:///c%3A/src/a.ts)` links embedded in a tool's UI message. */
+const RE_EMPTY_FILE_LINK = /\[\]\((file:[^)]+)\)/g;
+/** `file:///c%3A/…` keys of a message's `uris` map. */
+const RE_FILE_SCHEME = /^file:\/\//i;
+
+/** Decode a `file://` URI into a filesystem path. */
+function fileUriToPath(uri: string): string | undefined {
+    let decoded = uri;
+    try {
+        decoded = decodeURIComponent(uri);
+    } catch {
+        // Keep the raw form when it is not valid percent-encoding.
+    }
+    const withoutScheme = decoded.replace(RE_FILE_SCHEME, '');
+    if (withoutScheme.length === 0) { return undefined; }
+    // `/c:/src/a.ts` → `c:/src/a.ts`
+    return /^\/[a-zA-Z]:/.test(withoutScheme) ? withoutScheme.slice(1) : withoutScheme;
+}
+
+/** Collect file paths from a UI message's `uris` map and its inline links. */
+function filePathsFromUiMessage(message: unknown): string[] {
+    if (!message || typeof message !== 'object') { return []; }
+    const paths: string[] = [];
+
+    const uris = (message as { uris?: unknown }).uris;
+    if (uris && typeof uris === 'object') {
+        for (const key of Object.keys(uris as Record<string, unknown>)) {
+            if (RE_FILE_SCHEME.test(key)) {
+                const path = fileUriToPath(key);
+                if (path && !paths.includes(path)) { paths.push(path); }
+            }
+        }
+    }
+
+    const text = uiString(message);
+    if (text) {
+        let match: RegExpExecArray | null;
+        RE_EMPTY_FILE_LINK.lastIndex = 0;
+        while ((match = RE_EMPTY_FILE_LINK.exec(text)) !== null) {
+            const path = fileUriToPath(match[1]);
+            if (path && !paths.includes(path)) { paths.push(path); }
+        }
+    }
+
+    return paths;
+}
+
+/** Normalized view of a `toolInvocationSerialized` part. */
+export interface ParsedToolInvocation {
+    /** Tool id (`run_in_terminal`, `copilot_createFile`, `write_to_file`, …). */
+    toolName: string;
+    /** Arguments — from the legacy `value` JSON, or synthesized from `toolSpecificData`. */
+    args: Record<string, unknown>;
+    /** File paths the invocation touched (new format carries them only in UI messages). */
+    filePaths: string[];
+    /** Command text carried by `toolSpecificData.kind === 'terminal'`. */
+    commandText?: string;
+    /** Terminal/session id the later `[Terminal … notification]` turn refers to. */
+    correlationId?: string;
+}
+
+/**
+ * True when a legacy `value` payload exists but is not a JSON object.
+ *
+ * Kept separate from {@link parseToolInvocationPart} so the caller can still
+ * report the malformed line while parsing the (valid) metadata around it.
+ */
+export function hasInvalidInvocationPayload(item: ResponseItem): boolean {
+    if (typeof item.value !== 'string') { return false; }
+    try {
+        const parsed = JSON.parse(item.value) as unknown;
+        return !(parsed !== null && typeof parsed === 'object');
+    } catch {
+        return true;
+    }
+}
+
+/**
+ * Parse a `toolInvocationSerialized` response part into normalized pieces.
+ *
+ * Two on-disk generations exist and both must be supported:
+ *
+ *   legacy:  { kind, value: '{"tool":"run_in_terminal","arguments":{…}}' }
+ *   current: { kind, toolId, invocationMessage, pastTenseMessage, toolSpecificData,
+ *              resultError, isComplete, … }        ← no `value` at all
+ *
+ * Reading only `value` (the historical behaviour) silently dropped **every**
+ * tool call of every session written by current Copilot builds — which is why
+ * Commands → Tool Calls stayed empty for them.
+ */
+export function parseToolInvocationPart(item: ResponseItem): ParsedToolInvocation | undefined {
+    let call: { tool?: unknown; name?: unknown; arguments?: unknown } | undefined;
+    if (typeof item.value === 'string') {
+        try {
+            const parsed = JSON.parse(item.value) as unknown;
+            if (parsed && typeof parsed === 'object') {
+                call = parsed as { tool?: unknown; name?: unknown; arguments?: unknown };
+            }
+        } catch {
+            call = undefined;
+        }
+    }
+
+    const legacyTool = typeof call?.tool === 'string' && call.tool.length > 0 ? call.tool : undefined;
+    const legacyName = typeof call?.name === 'string' && call.name.length > 0 ? call.name : undefined;
+    const toolId = typeof item.toolId === 'string' && item.toolId.trim().length > 0
+        ? item.toolId.trim()
+        : undefined;
+    const toolName = toolId ?? legacyTool ?? legacyName ?? '(unknown tool)';
+
+    const args: Record<string, unknown> = (
+        call?.arguments !== undefined && typeof call.arguments === 'object' && !Array.isArray(call.arguments)
+    ) ? { ...(call.arguments as Record<string, unknown>) } : {};
+
+    let commandText: string | undefined;
+    let correlationId: string | undefined;
+
+    const specific = item.toolSpecificData;
+    if (specific && typeof specific === 'object') {
+        const data = specific as Record<string, unknown>;
+        if (data['kind'] === 'terminal') {
+            const commandLine = data['commandLine'];
+            if (commandLine && typeof commandLine === 'object') {
+                const line = commandLine as { original?: unknown; toolEdited?: unknown };
+                const original = typeof line.original === 'string' && line.original.trim().length > 0
+                    ? line.original : undefined;
+                const edited = typeof line.toolEdited === 'string' && line.toolEdited.trim().length > 0
+                    ? line.toolEdited : undefined;
+                const command = original ?? edited;
+                if (command) {
+                    commandText = command;
+                    if (typeof args['command'] !== 'string') { args['command'] = command; }
+                }
+            }
+            const terminalSessionId = data['terminalToolSessionId'];
+            if (typeof terminalSessionId === 'string' && RE_UUID.test(terminalSessionId)) {
+                correlationId = terminalSessionId;
+            }
+        } else if (data['kind'] === 'todoList' && Array.isArray(data['todoList']) && args['todos'] === undefined) {
+            args['todos'] = data['todoList'];
+        }
+    }
+
+    const filePaths = [
+        ...filePathsFromUiMessage(item.invocationMessage),
+        ...filePathsFromUiMessage(item.pastTenseMessage),
+    ].filter((path, index, all) => all.indexOf(path) === index);
+
+    // Emit when the part carries any usable signal: a current-format `toolId`,
+    // a well-formed legacy payload (even with no tool name — the caller renders
+    // `(unknown tool)`), synthesized args, or file URIs. A malformed legacy
+    // payload with nothing else stays silent (the caller reports the error).
+    const hasValidLegacyPayload = typeof item.value === 'string' && call !== undefined;
+    const hasSignal = toolId !== undefined
+        || hasValidLegacyPayload
+        || Object.keys(args).length > 0
+        || filePaths.length > 0;
+    if (!hasSignal) { return undefined; }
+
+    const result: ParsedToolInvocation = { toolName, args, filePaths };
+    if (commandText) { result.commandText = commandText; }
+    if (correlationId) { result.correlationId = correlationId; }
+    return result;
+}
+
+
 // ---------------------------------------------------------------------------
 // Terminal notification parsing (pure, unit-tested)
 // ---------------------------------------------------------------------------
@@ -731,72 +939,80 @@ export function parseCopilotLogEvents(
             const rawShort = rawSnippet.length > MAX_RAW_CHARS ? rawSnippet.slice(0, MAX_RAW_CHARS) : rawSnippet;
 
             if (item.kind === 'toolInvocationSerialized') {
-                const serialized = typeof item.value === 'string' ? item.value : undefined;
-                if (serialized) {
-                    try {
-                        const call = JSON.parse(serialized) as { tool?: unknown; name?: unknown; arguments?: unknown };
-                        const toolName = typeof call.tool === 'string' && call.tool
-                            ? call.tool
-                            : typeof call.name === 'string' && call.name ? call.name
-                            : '(unknown tool)';
-                        const args = (call.arguments !== undefined && typeof call.arguments === 'object' && !Array.isArray(call.arguments))
-                            ? (call.arguments as Record<string, unknown>)
-                            : {};
+                // Malformed legacy payloads are reported (and the call skipped) —
+                // same contract as before, now independent of the format in use.
+                if (hasInvalidInvocationPayload(item)) {
+                    errors.push(`Turn ${requestIndex + 1} item ${itemIndex + 1}: invalid toolInvocationSerialized JSON`);
+                }
+                const invocation = parseToolInvocationPart(item);
+                if (invocation) {
+                    const toolName = invocation.toolName;
+                    const args = invocation.args;
 
-                        events.push(newToolCallEvent(ctx, itemIndex, toolName, args, rawShort));
+                    events.push(newToolCallEvent(ctx, itemIndex, toolName, args, rawShort));
 
-                        if (COMMAND_TOOLS.has(toolName)) {
-                            const command = newCommandEvent(ctx, itemIndex, toolName, args, rawShort);
-                            events.push(command);
-                            const corrId = extractCorrelationId(args);
-                            if (corrId) {
-                                pendingByTerminal.set(corrId, command);
-                            }
+                    if (COMMAND_TOOLS.has(toolName)) {
+                        const command = newCommandEvent(ctx, itemIndex, toolName, args, rawShort);
+                        events.push(command);
+                        const corrId = extractCorrelationId(args) ?? invocation.correlationId;
+                        if (corrId) {
+                            pendingByTerminal.set(corrId, command);
                         }
+                    }
 
-                        // File-system mutations invoked as tools (create/delete/
-                        // move/rename/mkdir/patch) become FileOperationEvents; the
-                        // patch-carrying tools also yield a DiffEvent.
-                        const fileOpType = FILE_OP_TOOLS.get(toolName);
-                        if (fileOpType) {
-                            const rawPath = extractFilePath(args);
-                            const oldPath = typeof args['oldPath'] === 'string' && args['oldPath'].length > 0
-                                ? args['oldPath']
-                                : typeof args['sourcePath'] === 'string' && args['sourcePath'].length > 0
-                                ? args['sourcePath']
-                                : undefined;
-                            const newPath = typeof args['newPath'] === 'string' && args['newPath'].length > 0
-                                ? args['newPath']
-                                : typeof args['destinationPath'] === 'string' && args['destinationPath'].length > 0
-                                ? args['destinationPath']
-                                : undefined;
-                            const isRenameOrMove = fileOpType === 'move' || fileOpType === 'rename';
-                            // For move/rename: `filePath` = destination when known,
-                            // `oldPath` = the previous path the event describes.
-                            const targetPath = isRenameOrMove ? (newPath ?? rawPath) : (rawPath ?? newPath);
-                            if (targetPath && targetPath.length > 0) {
-                                events.push(newFileOperationEvent(
-                                    ctx, itemIndex, fileOperationCounter++, targetPath, rawShort,
-                                    {
-                                        operationType: fileOpType,
-                                        detail: `tool: ${toolName}`,
-                                        oldPath: isRenameOrMove ? (oldPath ?? rawPath ?? newPath) : undefined,
-                                    }
-                                ));
+                    // File-system mutations invoked as tools (create/delete/
+                    // move/rename/mkdir/patch) become FileOperationEvents; the
+                    // patch-carrying tools also yield a DiffEvent.
+                    const fileOpType = FILE_OP_TOOLS.get(toolName);
+                    if (fileOpType) {
+                        const rawPath = extractFilePath(args);
+                        const oldPathArg = typeof args['oldPath'] === 'string' && args['oldPath'].length > 0
+                            ? args['oldPath']
+                            : typeof args['sourcePath'] === 'string' && args['sourcePath'].length > 0
+                            ? args['sourcePath']
+                            : undefined;
+                        const newPath = typeof args['newPath'] === 'string' && args['newPath'].length > 0
+                            ? args['newPath']
+                            : typeof args['destinationPath'] === 'string' && args['destinationPath'].length > 0
+                            ? args['destinationPath']
+                            : undefined;
+                        const isRenameOrMove = fileOpType === 'move' || fileOpType === 'rename';
+                        // For move/rename: `filePath` = destination when known,
+                        // `oldPath` = the previous path the event describes.
+                        // Current Copilot builds carry no `arguments`, so the paths
+                        // come from the invocation's file URIs instead.
+                        const targetPath = isRenameOrMove
+                            ? (newPath ?? rawPath ?? invocation.filePaths[invocation.filePaths.length - 1])
+                            : (rawPath ?? newPath);
+                        const targetPaths = targetPath && targetPath.length > 0
+                            ? [targetPath]
+                            : invocation.filePaths;
+                        const oldPath = isRenameOrMove
+                            ? (oldPathArg ?? (invocation.filePaths.length > 1
+                                ? invocation.filePaths[0]
+                                : rawPath ?? newPath))
+                            : undefined;
 
-                                const patchText = typeof args['patch'] === 'string' ? args['patch']
-                                    : typeof args['diff'] === 'string' ? args['diff']
-                                    : undefined;
-                                if (DIFF_TOOLS.has(toolName) && patchText && patchText.trim().length > 0) {
-                                    events.push(newDiffEvent(
-                                        ctx, itemIndex, fileOperationCounter++, targetPath, patchText, rawShort,
-                                        countPatchLines(patchText)
-                                    ));
+                        for (const path of targetPaths) {
+                            events.push(newFileOperationEvent(
+                                ctx, itemIndex, fileOperationCounter++, path, rawShort,
+                                {
+                                    operationType: fileOpType,
+                                    detail: `tool: ${toolName}`,
+                                    oldPath,
                                 }
-                            }
+                            ));
                         }
-                    } catch {
-                        errors.push(`Turn ${requestIndex + 1} item ${itemIndex + 1}: invalid toolInvocationSerialized JSON`);
+
+                        const patchText = typeof args['patch'] === 'string' ? args['patch']
+                            : typeof args['diff'] === 'string' ? args['diff']
+                            : undefined;
+                        if (DIFF_TOOLS.has(toolName) && patchText && patchText.trim().length > 0 && targetPaths.length > 0) {
+                            events.push(newDiffEvent(
+                                ctx, itemIndex, fileOperationCounter++, targetPaths[0], patchText, rawShort,
+                                countPatchLines(patchText)
+                            ));
+                        }
                     }
                 }
             } else if (item.kind === 'textEditGroup') {
@@ -839,15 +1055,13 @@ export function parseCopilotLogEvents(
             // execution signal and are ignored — consistent with the session parser.
         }
 
-        // Mirror the parser: an assistant message is appended when the turn's
-        // rendered AI text is non-empty. Approximate: any plain text value item.
-        // Response arrays can contain nulls/partial entries (same tolerance as the
-        // item loop above) — guard before touching `kind`.
-        const hasAssistantText = responseItems.some((it) => {
-            if (!it || typeof it !== 'object') { return false; }
-            return it.kind === undefined && typeof it.value === 'string' && (it.value as string).trim().length > 0;
-        });
-        if (hasAssistantText) {
+        // Mirror the reader's message numbering exactly: it counts a turn when the
+        // turn has prose *or* chips (reasoning, tool calls, notices). The rule is
+        // shared (`turnProducesMessage`) so the two pipelines cannot drift — a turn
+        // that only reasoned used to be counted here but not in the reader, which
+        // shifted `messageIndex` on every later event and misattached the reader's
+        // per-turn Commands chip.
+        if (turnProducesMessage(responseItems, turn.result, turn.contentReferences)) {
             nextMessageIndex++;
         }
     }

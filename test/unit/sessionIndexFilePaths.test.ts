@@ -26,7 +26,7 @@ function makeSession(id: string, filePath?: string): Session {
         workspaceId: 'ws-1',
         workspacePath: '/ws',
         messages: [],
-        filePath,
+        filePath: filePath ?? '',
         createdAt: '2026-11-30T00:00:00.000Z',
         updatedAt: '2026-11-30T00:00:00.000Z',
     };

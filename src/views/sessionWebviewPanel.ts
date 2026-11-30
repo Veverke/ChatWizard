@@ -16,6 +16,7 @@ import {
     markdownToHtml,
 } from './sessionRenderer';
 import { buildEntityTypeGroups } from './sessionEntities';
+import { hasVisibleBlocks } from '../utils/messageBlocks';
 import { buildCommandChipHtml } from './sessionCommandChips';
 import type { LogEvent, LogEventFilter } from '../logs/types';
 
@@ -170,13 +171,17 @@ export class SessionWebviewPanel {
         // Compute visible messages (non-empty content, minus turns the user
         // removed — Feature 51). `origIdx` keeps pointing at the original index
         // so bookmarks / annotations / code blocks stay aligned.
+        // A turn may have no prose but still carry reasoning / tool-call chips
+        // (aborted runs) — those must stay visible.
         const visibleMessages: VisibleMessage[] = session.messages
             .map((msg, origIdx) => ({
                 msg,
                 origIdx,
                 nextRemoved: session.messages[origIdx + 1]?.removed === true,
             }))
-            .filter(({ msg }) => !msg.removed && (msg.content.trim() !== '' || !!msg.skipped));
+            .filter(({ msg }) =>
+                !msg.removed &&
+                (msg.content.trim() !== '' || !!msg.skipped || hasVisibleBlocks(msg.blocks)));
 
         const total     = visibleMessages.length;
         const initialSz = INITIAL_WINDOW;
@@ -942,6 +947,77 @@ export class SessionWebviewPanel {
       background: var(--cw-surface);
       font-size: 0.8em;
     }
+    /* ── Message content blocks: reasoning / tool calls / notices ─────────────
+       Collapsed chips, mirroring how Copilot and Cline render them. */
+    .cw-block-text > p:first-child { margin-top: 0; }
+    .cw-block-chip { display: block; margin: 6px 0; }
+    .cw-block-chip > summary {
+      display: inline-flex;
+      align-items: baseline;
+      gap: 6px;
+      max-width: 100%;
+      padding: 2px 10px;
+      border: 1px solid var(--cw-border);
+      border-radius: 999px;
+      background: var(--cw-surface);
+      font-size: 0.82em;
+      line-height: 1.6;
+      list-style: none;
+      cursor: pointer;
+      user-select: none;
+      opacity: 0.9;
+    }
+    .cw-block-chip > summary::-webkit-details-marker { display: none; }
+    .cw-block-chip > summary::before { content: '\u25B8'; opacity: 0.7; }
+    .cw-block-chip[open] > summary::before { content: '\u25BE'; }
+    .cw-block-chip > summary:hover { border-color: var(--cw-accent, #5B8AF5); opacity: 1; }
+    .cw-block-chip[open] > summary {
+      border-bottom-left-radius: 0;
+      border-bottom-right-radius: 0;
+      border-color: var(--cw-accent, #5B8AF5);
+    }
+    .cw-block-chip-title { font-weight: 600; }
+    .cw-block-chip-detail {
+      opacity: 0.72;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      max-width: 42ch;
+    }
+    .cw-block-chip-body {
+      margin: 0 0 4px 12px;
+      padding: 4px 10px 6px;
+      border: 1px solid var(--cw-border);
+      border-left: 2px solid var(--cw-accent, #5B8AF5);
+      border-radius: 0 0 var(--cw-radius-sm) var(--cw-radius-sm);
+      background: var(--cw-surface);
+      font-size: 0.88em;
+    }
+    .cw-block-chip-thinking .cw-block-chip-body { font-style: italic; opacity: 0.92; }
+    .cw-block-chip-thinking .cw-block-chip-body p:first-child { margin-top: 0; }
+    .cw-block-chip-error > summary { border-color: var(--vscode-errorForeground, #f14c4c); color: var(--vscode-errorForeground, #f14c4c); }
+    .cw-block-chip-running > summary { border-style: dashed; }
+    .cw-block-label {
+      font-size: 0.82em;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      opacity: 0.65;
+      margin: 6px 0 2px;
+    }
+    .cw-block-pre {
+      margin: 0 0 6px;
+      padding: 6px 8px;
+      max-height: 320px;
+      overflow: auto;
+      white-space: pre-wrap;
+      word-break: break-word;
+      font-family: var(--vscode-editor-font-family, monospace);
+      font-size: 0.92em;
+      background: var(--vscode-textCodeBlock-background, rgba(127,127,127,0.12));
+      border-radius: var(--cw-radius-sm);
+    }
+    .cw-block-pre-error { color: var(--vscode-errorForeground, #f14c4c); }
+    .cw-block-notice { white-space: normal; }
     .cw-cmd-section { margin: 2px 0; }
     .cw-cmd-section > summary {
       display: flex;
