@@ -171,6 +171,12 @@
         "icon": "$(filter)"
       },
       {
+        "command": "chatwizard.selectFolderFilter",
+        "title": "Select Folders to Filter…",
+        "category": "Chat Wizard",
+        "icon": "$(checklist)"
+      },
+      {
         "command": "chatwizard.combineChats",
         "title": "Combine Chats…",
         "category": "Chat Wizard",
@@ -1010,6 +1016,11 @@
           "group": "navigation@0"
         },
         {
+          "command": "chatwizard.selectFolderFilter",
+          "when": "view == chatwizardSessions && (chatwizard.sessionGroupMode == 'folder' || chatwizard.sessionGroupMode == 'context')",
+          "group": "navigation@0"
+        },
+        {
           "command": "chatwizard.configureSortOrder",
           "when": "view == chatwizardSessions",
           "group": "navigation@0"
@@ -1462,6 +1473,10 @@
         },
         {
           "command": "chatwizard.filterSessions",
+          "when": "false"
+        },
+        {
+          "command": "chatwizard.selectFolderFilter",
           "when": "false"
         },
         {

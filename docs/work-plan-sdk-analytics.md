@@ -2,6 +2,15 @@
 
 _Created: May 2026_
 
+> **Status: superseded in part — see [work-plan-sdk-analytics-review.md](./work-plan-sdk-analytics-review.md) (28 Nov 2026).**
+> Phase 1's capture/privacy/debug layer is largely provided by VS Code's own `TelemetryLogger`;
+> Phase 2 (CLI transformer) and Phase 4 (Automatrics UX-shell extension) are superseded by a
+> codemod + agent skill and by extending the existing `Veverke.vscode-extension-analytics` dashboard.
+> Phase 3's transport changed to PostHog capture v1 without `posthog-node`. Two privacy defects in
+> the section below are corrected in the review (§3.2): `isTelemetryEnabled` is a hard gate, and the
+> generated setting must carry `"tags": ["telemetry", "usesOnlineServices"]`.
+
+
 ---
 
 ## Overview

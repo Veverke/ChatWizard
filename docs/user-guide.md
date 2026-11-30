@@ -16,6 +16,7 @@ This guide documents **every user-facing feature**, panel, setting and command i
    - [Sorting & Grouping](#sorting--grouping)
    - [Filtering Sessions](#filtering-sessions)
      - [Session contains…](#session-contains)
+     - [Filter by Folder](#filter-by-folder)
    - [Combining chats](#combining-chats)
    - [Pinning](#pinning)
    - [Session Folders](#session-folders)
@@ -301,6 +302,7 @@ The filter dialog supports:
 | Message count | minimum / maximum |
 | Status | Open / Resolved / Revisit |
 | Tags | one or more tags (OR match) |
+| Folder | sessions inside one or more folders — a folder **and its subfolders**; by name (`Git` also matches `Git/Branching`) or by ticking folders (see [Filter by Folder](#filter-by-folder)) |
 | Hide interrupted | drop sessions that were cut off mid-response |
 | Only with warnings | keep sessions that logged parse warnings |
 
@@ -325,6 +327,26 @@ Type a query and the QuickPick lists the matching sessions with the matching sni
 Clearing the query and clicking **✓ OK** removes this filter; **Clear all filters** in the Filter Sessions menu removes it together with the others. Because it is a normal filter, it composes with every other criterion (date range, source, tags, …). Re-running the search picks up sessions indexed since the last run.
 
 > This is the one behavioural difference from **Chat Wizard: Search…** itself: there, the point of the list is to pick a session and jump to the matching message. In *Session contains…* the list is read-only and **✓ OK** is the only way to accept the search.
+
+### Filter by Folder
+
+Keep only the chats that live in the folders you care about — handy when the folder tree *is* your organisation and you want the view to follow it:
+
+```
+Ctrl+Shift+P → Chat Wizard: Filter & Sort… → Filter Sessions… → Folders…
+```
+
+There are two ways to choose the folders, and they write the same filter:
+
+- **Folder name contains…** — a term matched, case-insensitively, against every folder's **full path**. `git` keeps the chats of `Git` and of `Git/Branching`; `branch` keeps only the latter. An empty term removes it.
+- **Select folders…** — a tickable list of every folder of **both** trees (your own and the auto-classified one), each row showing its path and session count. Ticked folders are kept, the rest are hidden.
+
+Or skip the menu entirely: the **checklist** icon in the Sessions title bar runs **Select Folders to Filter…** (`chatwizard.selectFolderFilter`), which turns every folder row in the tree into a **checkbox** — tick a folder and the view immediately keeps just that folder's chats. Ticking more folders ORs them; unticking everything clears the filter. The toggle switches the grouping to **Folder** if it was off, and the folder action buttons behave as usual.
+
+- **A folder always means the folder and its subfolders** — the same set the tree shows when you expand it.
+- The filter composes with every other criterion (title, dates, source, tags, …) and both halves — name *and* ticks — narrow each other.
+- The view title names it: `⊘ folder:"git"` for the term, `⊘ folder:Git/Branching,Docs` for ticks (the first three, then `+N`).
+- **Clear all filters** removes it, as does *Folders… → Clear folder filter*; unticking every box does the same.
 
 ### Combining chats
 
@@ -355,6 +377,7 @@ Organize sessions into folders for project-level grouping:
 - **Rename / delete:** right-click a folder → **Rename Folder** / **Delete Folder** (sessions inside are unlinked, not deleted)
 - **Move a session:** right-click a session → **Move Session to Folder…**, or drag-and-drop it onto a folder
 - **Group by folder:** toolbar → **Group Sessions…** → **Folder**
+- **Filter by folder:** **Filter Sessions… → Folders…** keeps only the chats of the folders you name or tick — subfolders included — and the **checklist** title-bar button turns folder rows into checkboxes (see [Filter by Folder](#filter-by-folder))
 
 Folders are stored in `chatwizard-folders.json` in extension storage, so they survive reloads and are shared across IDEs that use the same storage.
 
@@ -368,6 +391,7 @@ ChatWizard can also organise the **whole chat history** into folders for you —
 - **When it runs:** in the background on a relaxed interval (10 minutes by default) and only when chats are new/edited or the shared classification changed — a single new message rarely changes the topic structure. There is no "classify now" button: the tree *is* the classification. While a run is in progress the Knowledge Base shows a small **Classifying…** badge in its toolbar; the chart stays readable and only changes if the structure actually changed.
 - **Amend it — in both views:** in this view the folder actions edit the *auto* tree — **Create Folder**, **Create Subfolder**, **Rename**, **Delete**, **Move Session to Folder…** and drag-and-drop. A renamed folder keeps its name, a folder you add stays, a folder you delete is not recreated, and a chat you move stays where you put it on the next classification run. **Release to auto-classification** (the *Remove from folder* entry of the move dialog, or dropping the chat on **(unclassified)**) undoes a manual placement. Because there is one classification, these edits also change the **Knowledge Base**: a folder you create appears as a category (even while it is still empty), a rename renames the slice, moving a folder re-parents the sub-topics, deleting one moves its chats to **Unclassified**, and a chat you move changes category in both views.
 - **Separate from your folders:** the auto tree lives in `chatwizard-auto-folders.json` and is independent of the folders you create yourself, so it never moves, renames or deletes them.
+- **Header metadata:** while this grouping is on, the view title reports the shape of the shared classification right after the grouping name — how many **categories** (top-level topic folders) it has and how many folders **you** created in it with **Create Folder** / **Create Subfolder**, e.g. `128 sessions · updated ↓ · context (auto) · 6 categories · 2 user folders`. Folders that are still empty count too, and the numbers follow every classification run and every folder edit.
 - **Settings:** `chatwizard.autoClassify.enabled`, `.intervalMinutes`, `.categoryCount` (`0` = the classifier's own granularity — the default; `1`–`10` folds the smallest topics into *Other*, which the KB shows too), `.maxDepth` (`1` = topics only, `2` = topic → sub-topic, the default). These shape the shared classification, exactly like a manual edit would; you can always re-organise by hand afterwards.
 
 ### Session Status Lifecycle
@@ -721,7 +745,7 @@ The Knowledge Base panel classifies your sessions into reusable knowledge — de
 
 1. Open the **Knowledge Base** panel in the sidebar.
 2. Click **⚡ Generate Knowledge Base** — sessions that are new or changed are classified with a progress notification (`N / M sessions classified`). Sessions another feature already classified (see below) are reused instead of being sent to the model again.
-3. The dashboard shows a doughnut chart of category distribution; click a slice to drill into the sessions behind it.
+3. The dashboard shows a doughnut chart of category distribution; click a slice to drill into the sessions behind it. The toolbar above the chart always says how many **categories** the knowledge base currently has (top-level topics — folders you created are counted even while they are still empty), next to the mode badge and the last-updated stamp.
 4. After the first run, **new and updated sessions are classified incrementally** (debounced per session), so you do not have to regenerate everything after each chat.
 
 The result is persisted in extension storage, so the dashboard survives reloads. When `chatwizard.kbRefineLabels` is enabled (default), a second LLM pass merges near-duplicate category labels and folds narrow ones into broader categories, which keeps the doughnut readable.

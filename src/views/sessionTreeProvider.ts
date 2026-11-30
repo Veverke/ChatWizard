@@ -281,6 +281,12 @@ export class FolderGroupTreeItem extends vscode.TreeItem {
         index: SessionIndex,
         allSummaries: SessionSummary[],
         origin: SessionFolderOrigin = 'user',
+        /**
+         * Checkbox state for "Select Folders to Filter…" — the folder rows turn
+         * into checkboxes that drive `SessionFilter.folderIds`. Left `undefined`
+         * (no checkbox at all) whenever that mode is off.
+         */
+        checkboxState?: vscode.TreeItemCheckboxState,
     ) {
         const childSessionCount = folder.sessionIds.length;
         const subfolderCount = folder.childFolderIds.length;
@@ -297,6 +303,7 @@ export class FolderGroupTreeItem extends vscode.TreeItem {
         this.index = index;
         this.origin = origin;
         this.id = origin === 'auto' ? `autoFolder:${folder.id}` : `folder:${folder.id}`;
+        if (checkboxState !== undefined) { this.checkboxState = checkboxState; }
 
         // Date range
         if (stats.minDate && stats.maxDate) {
@@ -414,6 +421,24 @@ export interface SessionFilter {
     tags?: string[];             // when set, show only sessions tagged with any of these tags (OR)
     archivedOnly?: boolean;      // when true, show only sessions served from the ChatWizard archive
     liveOnly?: boolean;          // when true, hide sessions served from the ChatWizard archive
+    /**
+     * Folder filter — show only the sessions that live in one of these folders.
+     *
+     * A folder always means the folder **and its subfolders** (what the tree shows
+     * when you expand it). IDs are resolved against *both* trees — the user's own
+     * folders and the auto-classified ones — so a folder picked in either grouping
+     * mode works.
+     */
+    folderIds?: string[];
+    /**
+     * Folder filter — case-insensitive substring matched against each folder's
+     * full path (`"Git/Branching"`). Sessions in a matching folder (or one of its
+     * subfolders) are the only ones shown.
+     *
+     * `folderName` and `folderIds` combine like every other criterion (AND), so
+     * the two ways of choosing folders can also narrow each other.
+     */
+    folderName?: string;
 }
 
 // ---------------------------------------------------------------------------
@@ -505,6 +530,21 @@ export class SessionTreeProvider implements vscode.TreeDataProvider<SessionTreeN
      * once the background classifier has loaded it. Used by groupMode='context'.
      */
     private _autoFolderStore: FolderStore | null = null;
+    /** Subscription to folder-tree edits of the user's own tree (invalidates the folder filter). */
+    private _folderStoreSub: { dispose: () => void } | null = null;
+    /** Subscription to folder-tree edits of the auto-classified tree. */
+    private _autoFolderStoreSub: { dispose: () => void } | null = null;
+    /**
+     * True while folder rows render as checkboxes ("Select Folders to Filter…").
+     * Ticking one adds the folder to `_filter.folderIds`.
+     */
+    private _folderCheckboxMode = false;
+    /**
+     * Lazily computed session IDs allowed by the folder criteria.
+     * `undefined` = not computed yet, `null` = no folder criterion set.
+     * Reset together with the filtered-list cache.
+     */
+    private _folderFilterIdsCache: ReadonlySet<string> | null | undefined = undefined;
 
     constructor(private readonly index: SessionIndex, private readonly extensionUri?: vscode.Uri) {
         // If the index already has data (e.g. in tests where sessions are upserted
@@ -568,6 +608,13 @@ export class SessionTreeProvider implements vscode.TreeDataProvider<SessionTreeN
     /** Attach a FolderStore to this provider. Must be called before groupMode='folder'. */
     setFolderStore(store: FolderStore): void {
         this._folderStore = store;
+        this._folderStoreSub?.dispose();
+        // Creating / renaming / moving / deleting a folder (or moving a chat into
+        // one) changes which sessions the folder filter matches — drop the cached
+        // filtered list so the next render re-evaluates it.
+        this._folderStoreSub = store.onDidChange(() => this._invalidateFilterAndSort());
+        // A filter evaluated before the store was attached saw no folders at all.
+        this._invalidateFilterAndSort();
     }
 
     getFolderStore(): FolderStore | null { return this._folderStore; }
@@ -575,6 +622,11 @@ export class SessionTreeProvider implements vscode.TreeDataProvider<SessionTreeN
     /** Attach the auto-classified folder store. Must be called before groupMode='context'. */
     setAutoFolderStore(store: FolderStore): void {
         this._autoFolderStore = store;
+        this._autoFolderStoreSub?.dispose();
+        this._autoFolderStoreSub = store.onDidChange(() => this._invalidateFilterAndSort());
+        // Same as above: folder-filter results and the Group-by-Context metadata
+        // are now stale (the tree this store holds just changed / appeared).
+        this._invalidateFilterAndSort();
     }
 
     getAutoFolderStore(): FolderStore | null { return this._autoFolderStore; }
@@ -582,6 +634,60 @@ export class SessionTreeProvider implements vscode.TreeDataProvider<SessionTreeN
     /** True when the automatic classifier has produced at least one folder. */
     hasAutoFolders(): boolean {
         return (this._autoFolderStore?.getCached()?.size ?? 0) > 0;
+    }
+
+    // ------------------------------------------------------------------
+    // Folder rows as checkboxes (Filter by Folder — manual selection)
+    // ------------------------------------------------------------------
+
+    /**
+     * True while folder rows render checkboxes that drive the folder filter.
+     * The view title bar toggles this through `chatwizard.selectFolderFilter`.
+     */
+    isFolderCheckboxMode(): boolean { return this._folderCheckboxMode; }
+
+    /**
+     * Turns the checkbox affordance on folder rows on/off. When off, folder rows
+     * carry no checkbox at all (the plain tree the view always had).
+     */
+    setFolderCheckboxMode(on: boolean): void {
+        if (this._folderCheckboxMode === on) { return; }
+        this._folderCheckboxMode = on;
+        this._onDidChangeTreeData.fire();
+    }
+
+    /** Checkbox state for a folder row, or `undefined` when checkboxes are off. */
+    private _checkboxStateFor(folderId: string): vscode.TreeItemCheckboxState | undefined {
+        if (!this._folderCheckboxMode) { return undefined; }
+        return (this._filter.folderIds ?? []).includes(folderId)
+            ? vscode.TreeItemCheckboxState.Checked
+            : vscode.TreeItemCheckboxState.Unchecked;
+    }
+
+    // ------------------------------------------------------------------
+    // Group-by-Context header metadata
+    // ------------------------------------------------------------------
+
+    /**
+     * Header metadata for **Group by Context**: how many categories (top-level
+     * topic folders) the shared classification currently has, and how many
+     * folders the user created/amended in it with **Create Folder**.
+     *
+     * Returns `null` while the auto-classified tree does not exist yet, so the
+     * view description simply does not mention it.
+     */
+    getContextTreeStats(): { categories: number; userFolders: number } | null {
+        const folders = this._autoFolderStore?.getCached();
+        if (!folders || folders.size === 0) { return null; }
+        let categories = 0;
+        let userFolders = 0;
+        for (const folder of folders.values()) {
+            if (folder.parentId === null) { categories++; }
+            // `manual` is set by the Create Folder / Create Subfolder / Rename
+            // Folder commands when they act on the auto-classified tree.
+            if (folder.manual) { userFolders++; }
+        }
+        return { categories, userFolders };
     }
 
     // ------------------------------------------------------------------
@@ -682,6 +788,7 @@ export class SessionTreeProvider implements vscode.TreeDataProvider<SessionTreeN
         return !!(f.title || f.content || f.dateFrom || f.dateTo || f.model || f.source || f.status ||
                   f.minMessages !== undefined || f.maxMessages !== undefined ||
                   f.hideInterrupted || f.onlyWithWarnings || (f.tags && f.tags.length > 0) ||
+                  (f.folderIds && f.folderIds.length > 0) || f.folderName ||
                   f.archivedOnly || f.liveOnly);
     }
 
@@ -705,9 +812,88 @@ export class SessionTreeProvider implements vscode.TreeDataProvider<SessionTreeN
             const sessionTags = this.index.getSidecarMeta(s.id)?.tags ?? [];
             if (!f.tags.some(t => sessionTags.includes(t))) { return false; }
         }
+        const folderAllowed = this._folderFilterSessionIds();
+        if (folderAllowed !== null && !folderAllowed.has(s.id)) { return false; }
         if (f.archivedOnly && !s.archived) { return false; }
         if (f.liveOnly && s.archived) { return false; }
         return true;
+    }
+
+    // ------------------------------------------------------------------
+    // Folder filter resolution
+    // ------------------------------------------------------------------
+
+    /**
+     * Session IDs allowed by the folder criteria, or `null` when no folder
+     * criterion is set. Computed once per filtered-list rebuild.
+     */
+    private _folderFilterSessionIds(): ReadonlySet<string> | null {
+        if (this._folderFilterIdsCache === undefined) {
+            this._folderFilterIdsCache = this._computeFolderFilterSessionIds();
+        }
+        return this._folderFilterIdsCache;
+    }
+
+    private _computeFolderFilterSessionIds(): ReadonlySet<string> | null {
+        const f = this._filter;
+        const byId = f.folderIds && f.folderIds.length > 0
+            ? this._sessionIdsInFolders(f.folderIds)
+            : null;
+        const byName = f.folderName ? this._sessionIdsInMatchingFolders(f.folderName) : null;
+        if (!byId) { return byName; }
+        if (!byName) { return byId; }
+        // Both ways of choosing folders set → the session must satisfy both.
+        const both = new Set<string>();
+        for (const id of byId) { if (byName.has(id)) { both.add(id); } }
+        return both;
+    }
+
+    /**
+     * Sessions inside any of `folderIds` — including their subfolders — looked up
+     * in both trees (folder IDs are unique across them).
+     */
+    private _sessionIdsInFolders(folderIds: readonly string[]): ReadonlySet<string> {
+        const ids = new Set<string>();
+        const wanted = new Set(folderIds);
+        for (const store of [this._folderStore, this._autoFolderStore]) {
+            const folders = store?.getCached();
+            if (!folders) { continue; }
+            for (const folderId of wanted) {
+                if (!folders.has(folderId)) { continue; }
+                for (const sid of this._collectDescendantFolderSessionIds(folderId, folders, new Set())) {
+                    ids.add(sid);
+                }
+            }
+        }
+        return ids;
+    }
+
+    /** Sessions inside every folder whose full path contains `term` (and their subfolders). */
+    private _sessionIdsInMatchingFolders(term: string): ReadonlySet<string> {
+        const needle = term.toLowerCase();
+        const ids = new Set<string>();
+        for (const store of [this._folderStore, this._autoFolderStore]) {
+            const folders = store?.getCached();
+            if (!store || !folders) { continue; }
+            for (const folder of folders.values()) {
+                const path = store.getPath(folder.id) || folder.name;
+                if (!path.toLowerCase().includes(needle)) { continue; }
+                for (const sid of this._collectDescendantFolderSessionIds(folder.id, folders, new Set())) {
+                    ids.add(sid);
+                }
+            }
+        }
+        return ids;
+    }
+
+    /** Full path of a folder in either tree (`"Git/Branching"`), or `undefined`. */
+    private _folderPathById(folderId: string): string | undefined {
+        for (const store of [this._folderStore, this._autoFolderStore]) {
+            const folder = store?.getCached()?.get(folderId);
+            if (!folder) { continue; }
+            return store!.getPath(folderId) || folder.name;
+        }
+        return undefined;
     }
 
     private _filterDescription(): string {
@@ -724,6 +910,13 @@ export class SessionTreeProvider implements vscode.TreeDataProvider<SessionTreeN
         if (f.hideInterrupted) { parts.push('hide:interrupted'); }
         if (f.onlyWithWarnings) { parts.push('warnings only'); }
         if (f.tags && f.tags.length > 0) { parts.push(`tags:${f.tags.map(t => `#${t}`).join(',')}`); }
+        if (f.folderName) { parts.push(`folder:"${f.folderName}"`); }
+        if (f.folderIds && f.folderIds.length > 0) {
+            const names = f.folderIds.map(id => this._folderPathById(id) ?? id);
+            const shown = names.slice(0, 3);
+            const more = names.length > shown.length ? `, +${names.length - shown.length}` : '';
+            parts.push(`folder:${shown.join(',')}${more}`);
+        }
         if (f.archivedOnly) { parts.push('archived only'); }
         if (f.liveOnly) { parts.push('live only'); }
         return parts.length > 0 ? `⊘ ${parts.join(' · ')}` : '';
@@ -742,7 +935,15 @@ export class SessionTreeProvider implements vscode.TreeDataProvider<SessionTreeN
         const filterPart = this._filterDescription();
         const modePart = this._groupMode === 'context' ? 'context (auto)' : '';
         const right = filterPart ? `${sortPart}  ·  ${filterPart}` : sortPart;
-        return modePart ? `${countPart}  ·  ${right}  ·  ${modePart}` : `${countPart}  ·  ${right}`;
+        // Group by Context: how many categories (top-level topic folders) the
+        // shared classification has, and how many folders the user created in it.
+        const stats = this._groupMode === 'context' ? this.getContextTreeStats() : null;
+        const statsPart = stats
+            ? `${stats.categories} categor${stats.categories === 1 ? 'y' : 'ies'}  ·  ` +
+              `${stats.userFolders} user folder${stats.userFolders === 1 ? '' : 's'}`
+            : '';
+        const tail = [modePart, statsPart].filter(Boolean).join('  ·  ');
+        return tail ? `${countPart}  ·  ${right}  ·  ${tail}` : `${countPart}  ·  ${right}`;
     }
 
     // ------------------------------------------------------------------
@@ -759,6 +960,7 @@ export class SessionTreeProvider implements vscode.TreeDataProvider<SessionTreeN
     private _invalidateFilterAndSort(): void {
         this._filteredCache = null;
         this._sortedCache = null;
+        this._folderFilterIdsCache = undefined;
         this._visibleCount = 200;
     }
 
@@ -845,7 +1047,7 @@ export class SessionTreeProvider implements vscode.TreeDataProvider<SessionTreeN
                 const idSet = new Set(descendantIds);
                 const relevant = all.filter(s => idSet.has(s.id));
                 const stats = this._computeFolderStats(relevant);
-                return new FolderGroupTreeItem(folder, stats, this.index, all);
+                return new FolderGroupTreeItem(folder, stats, this.index, all, 'user', this._checkboxStateFor(folder.id));
             }
         }
         return undefined;
@@ -862,7 +1064,7 @@ export class SessionTreeProvider implements vscode.TreeDataProvider<SessionTreeN
         const idSet = new Set(descendantIds);
         const relevant = all.filter(s => idSet.has(s.id));
         const stats = this._computeFolderStats(relevant);
-        return new FolderGroupTreeItem(folder, stats, this.index, all);
+        return new FolderGroupTreeItem(folder, stats, this.index, all, 'user', this._checkboxStateFor(folder.id));
     }
 
     // ------------------------------------------------------------------
@@ -900,7 +1102,7 @@ export class SessionTreeProvider implements vscode.TreeDataProvider<SessionTreeN
         const idSet = new Set(this._collectDescendantFolderSessionIds(folder.id, folders, new Set()));
         const relevant = all.filter(s => idSet.has(s.id));
         const stats = this._computeFolderStats(relevant);
-        return new FolderGroupTreeItem(folder, stats, this.index, all, 'auto');
+        return new FolderGroupTreeItem(folder, stats, this.index, all, 'auto', this._checkboxStateFor(folder.id));
     }
 
     /**
@@ -1165,7 +1367,7 @@ export class SessionTreeProvider implements vscode.TreeDataProvider<SessionTreeN
             const idSet = new Set(descendantIds);
             const relevant = summaries.filter(s => idSet.has(s.id));
             const stats = this._computeFolderStats(relevant);
-            return new FolderGroupTreeItem(f, stats, this.index, summaries);
+            return new FolderGroupTreeItem(f, stats, this.index, summaries, 'user', this._checkboxStateFor(f.id));
         });
 
         // Add uncategorized group at the end
@@ -1312,7 +1514,7 @@ export class SessionTreeProvider implements vscode.TreeDataProvider<SessionTreeN
             const idSet = new Set(descendantIds);
             const relevant = all.filter(s => idSet.has(s.id));
             const stats = this._computeFolderStats(relevant);
-            result.push(new FolderGroupTreeItem(sub, stats, this.index, all));
+            result.push(new FolderGroupTreeItem(sub, stats, this.index, all, 'user', this._checkboxStateFor(sub.id)));
         }
 
         // Add session items directly in this folder, sorted by date descending

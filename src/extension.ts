@@ -1182,6 +1182,57 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     }
 
     /**
+     * Folder quick pick used by **Filter Sessions… → Folders… → Select folders…**.
+     *
+     * Lists every folder of both trees — your own and the auto-classified one —
+     * with a checkbox each (VS Code renders a multi-select QuickPick as tick
+     * boxes), pre-ticked with the current selection. Returns the ticked folder
+     * IDs, or `undefined` when the picker was dismissed.
+     */
+    async function pickFolderIdsForFilter(selectedIds: string[] | undefined): Promise<string[] | undefined> {
+        const selected = new Set(selectedIds ?? []);
+        type FolderPick = vscode.QuickPickItem & { folderIds: string[] };
+        const picks: FolderPick[] = [];
+
+        const trees: Array<{ store: FolderStore; label: string }> = [
+            { store: folderStore, label: 'Your folders' },
+            { store: autoFolderStore, label: 'Auto-classified folders' },
+        ];
+        for (const { store, label } of trees) {
+            const folders = store.getCached() ?? await store.load();
+            const rows = Array.from(folders.values())
+                .map(folder => ({ folder, path: store.getPath(folder.id) || folder.name }))
+                .sort((a, b) => a.path.localeCompare(b.path));
+            if (rows.length === 0) { continue; }
+            picks.push({ label, kind: vscode.QuickPickItemKind.Separator, folderIds: [] });
+            for (const { folder, path } of rows) {
+                const count = folder.sessionIds.length;
+                picks.push({
+                    label: `${folder.origin === 'auto' ? '$(symbol-folder)' : '$(folder)'}  ${path}`,
+                    description: `${count} session${count === 1 ? '' : 's'}${folder.manual ? ' · yours' : ''}`,
+                    picked: selected.has(folder.id),
+                    folderIds: [folder.id],
+                });
+            }
+        }
+
+        if (picks.length === 0) {
+            void vscode.window.showInformationMessage(
+                'No folders exist yet. Create one with the new-folder button in the Sessions view.',
+            );
+            return undefined;
+        }
+
+        const chosen = await vscode.window.showQuickPick(picks, {
+            title: 'Filter by folder — tick the folders to keep',
+            placeHolder: 'Sessions in a ticked folder (and in its subfolders) stay visible',
+            canPickMany: true,
+        });
+        if (!chosen) { return undefined; }
+        return chosen.flatMap(c => c.folderIds);
+    }
+
+    /**
      * Moves a session into (or out of) a folder, recording the placement as a
      * user amendment when it happens inside the auto-classified tree.
      */
@@ -1341,9 +1392,52 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
         treeDataProvider: provider,
         dragAndDropController: dragDropController,
         canSelectMany: true,
+        // Folder checkboxes drive the folder filter; the extension owns the state
+        // (a ticked parent must not silently tick its children — a folder filter
+        // already includes subfolders).
+        manageCheckboxStateManually: true,
     });
     treeView.description = provider.getDescription();
     context.subscriptions.push(treeView);
+
+    // ── Filter by Folder — folder rows as checkboxes ──────────────────────
+    // "Select Folders to Filter…" turns every folder row into a checkbox;
+    // ticking one keeps only that folder's chats (subfolders included), which
+    // is exactly `SessionFilter.folderIds`.
+    context.subscriptions.push(
+        treeView.onDidChangeCheckboxState(event => {
+            const current = provider.getFilter();
+            const ids = new Set(current.folderIds ?? []);
+            for (const [item, state] of event.items) {
+                if (!(item instanceof FolderGroupTreeItem)) { continue; }
+                if (state === vscode.TreeItemCheckboxState.Checked) { ids.add(item.folder.id); }
+                else { ids.delete(item.folder.id); }
+            }
+            provider.setFilter({ ...current, folderIds: ids.size > 0 ? [...ids] : undefined });
+            treeView.description = provider.getDescription();
+            provider.refresh();
+            void vscode.commands.executeCommand('setContext', 'chatwizard.hasFilter', provider.hasActiveFilter());
+        }),
+    );
+
+    context.subscriptions.push(
+        vscode.commands.registerCommand('chatwizard.selectFolderFilter', () => {
+            const next = !provider.isFolderCheckboxMode();
+            // Checkboxes only exist on folder rows — make sure the view shows them.
+            if (next && provider.getGroupMode() !== 'folder' && provider.getGroupMode() !== 'context') {
+                provider.setGroupMode('folder');
+                saveUiStateNow();
+                syncContext();
+            }
+            provider.setFolderCheckboxMode(next);
+            treeView.description = provider.getDescription();
+            if (next) {
+                void vscode.window.showInformationMessage(
+                    'Chat Wizard: tick the folders in the view to filter by folder — untick all of them to clear it.',
+                );
+            }
+        }),
+    );
 
     // ── Register session lifecycle commands (Features 28-32, 35) ──────────
     registerSessionLifecycleCommands(context, sidecarStore, index, provider, treeView as vscode.TreeView<SessionTreeItem>);
@@ -1504,6 +1598,12 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
             const current = provider.getFilter();
 
             type FilterItem = vscode.QuickPickItem & { id: string };
+            const folderFilterSummary = [
+                current.folderName ? `"${current.folderName}"` : '',
+                current.folderIds && current.folderIds.length > 0
+                    ? `${current.folderIds.length} folder${current.folderIds.length === 1 ? '' : 's'} selected`
+                    : '',
+            ].filter(Boolean).join(' · ');
             const items: FilterItem[] = [
                 {
                     id: 'title',
@@ -1574,6 +1674,11 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
                     description: current.tags && current.tags.length > 0
                         ? `current: ${current.tags.map(t => `#${t}`).join(', ')}`
                         : undefined,
+                },
+                {
+                    id: 'folders',
+                    label: '$(folder)  Folders…',
+                    description: folderFilterSummary ? `current: ${folderFilterSummary}` : undefined,
                 },
                 {
                     id: '_clear',
@@ -1735,6 +1840,48 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
                 });
                 if (chosen === undefined) { return; }
                 newFilter.tags = chosen.length > 0 ? chosen.map(c => c.label.slice(1)) : undefined;
+
+            } else if (pick.id === 'folders') {
+                // Filter by Folder — either narrow the folders by name, or tick
+                // the folders you want in a checkable list. Both write the same
+                // criterion; the tree shows the folder subtree either way.
+                type FolderAction = vscode.QuickPickItem & { action: 'name' | 'pick' | 'clear' };
+                const action = await vscode.window.showQuickPick<FolderAction>([
+                    {
+                        action: 'name',
+                        label: '$(symbol-text)  Folder name contains…',
+                        description: current.folderName ? `current: "${current.folderName}"` : undefined,
+                    },
+                    {
+                        action: 'pick',
+                        label: '$(checklist)  Select folders…',
+                        description: current.folderIds && current.folderIds.length > 0
+                            ? `current: ${current.folderIds.length} selected`
+                            : undefined,
+                    },
+                    { action: 'clear', label: '$(close)  Clear folder filter' },
+                ], {
+                    title: 'Filter by Folder',
+                    placeHolder: 'Search folders by name, or pick them from a list',
+                });
+                if (!action) { return; }
+
+                if (action.action === 'clear') {
+                    newFilter.folderName = undefined;
+                    newFilter.folderIds = undefined;
+                } else if (action.action === 'name') {
+                    const val = await vscode.window.showInputBox({
+                        title: 'Filter by folder name (case-insensitive, matches the folder path)',
+                        value: current.folderName ?? '',
+                        placeHolder: 'e.g. Git  —  matches "Git" and "Git/Branching"  —  blank to remove',
+                    });
+                    if (val === undefined) { return; }
+                    newFilter.folderName = val.trim() || undefined;
+                } else {
+                    const picked = await pickFolderIdsForFilter(current.folderIds);
+                    if (picked === undefined) { return; }
+                    newFilter.folderIds = picked.length > 0 ? picked : undefined;
+                }
             }
 
             provider.setFilter(newFilter);

@@ -62,6 +62,7 @@ export const PALETTE_CATEGORIES: readonly PaletteCategory[] = [
         icon: '$(settings-gear)',
         items: [
             { commandId: 'chatwizard.filterSessions',     label: 'Filter Sessions…',      icon: '$(filter)'        },
+            { commandId: 'chatwizard.selectFolderFilter', label: 'Select Folders to Filter…', icon: '$(checklist)'  },
             { commandId: 'chatwizard.configureSortOrder', label: 'Configure Sort Order…', icon: '$(settings-gear)' },
             { commandId: 'chatwizard.filterCodeBlocks',   label: 'Filter Code Blocks…',   icon: '$(filter)'        },
         ],

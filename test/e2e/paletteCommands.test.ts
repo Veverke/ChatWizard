@@ -29,6 +29,7 @@ const EXPECTED_LEAF_COMMANDS: ReadonlySet<string> = new Set([
     'chatwizard.semanticSearch',
     // Organise
     'chatwizard.filterSessions',
+    'chatwizard.selectFolderFilter',
     'chatwizard.configureSortOrder',
     'chatwizard.filterCodeBlocks',
     // Session

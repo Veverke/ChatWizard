@@ -252,7 +252,7 @@ export class KbDashboardPanel {
             };
         });
 
-        return { slices, total: result.total, topLevelData, usedLlm: result.usedLlm, mode, lastUpdated: lastUpdated ?? '' };
+        return { slices, total: result.total, topLevelData, usedLlm: result.usedLlm, mode, lastUpdated: lastUpdated ?? '', categoryCount: allTypes.length };
     }
 
     // ── Shell HTML ──────────────────────────────────────────────────────────
@@ -644,6 +644,7 @@ export class KbDashboardPanel {
           <span class="chip-spinner"></span>
           <span id="classifying-label">Classifying…</span>
         </span>
+        <span id="category-count-label" title="Categories in the knowledge base (top-level topics)" style="font-size:0.72em;opacity:0.55;margin-right:8px;"></span>
         <span id="last-updated-label" style="font-size:0.72em;opacity:0.5;margin-right:8px;"></span>
         <button class="action-btn" id="exportBtn">📤 Export to Markdown</button>
       </div>
@@ -898,6 +899,17 @@ export class KbDashboardPanel {
           lastUpdatedEl.textContent = 'Last updated: ' + dateStr + ' ' + timeStr;
         } else {
           lastUpdatedEl.textContent = '';
+        }
+
+        // Update category count (header metadata): how many top-level topics the
+        // knowledge base currently has — including folders you created that hold
+        // no chats yet.
+        var categoryCountEl = document.getElementById('category-count-label');
+        if (categoryCountEl) {
+          var categoryCount = payload.categoryCount || 0;
+          categoryCountEl.textContent = total > 0
+            ? categoryCount + (categoryCount === 1 ? ' category' : ' categories')
+            : '';
         }
 
         document.getElementById('loading-state').style.display = 'none';
