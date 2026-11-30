@@ -318,6 +318,23 @@ function dateBucketOrder(label: string): number {
     return 9999;
 }
 
+/**
+ * Branch a session is grouped under in **Group by Branch**.
+ *
+ * Two independent recorders can know the branch:
+ *  - `gitContext` — ChatWizard's own snapshot (the only source for Cline, Roo,
+ *    Claude, … whose files carry no branch, read from the repository at index time);
+ *  - `chronicleData.branch` — Copilot's own Chronicle record.
+ *
+ * Reading them through one helper keeps group rows, their children and the
+ * exports in agreement: the tree used to *group* by `gitContext` but filter the
+ * children by `chronicleData` only, so every group with a real branch expanded
+ * to nothing.
+ */
+export function branchGroupKey(session: Session | undefined | null): string {
+    return session?.gitContext?.branch ?? session?.chronicleData?.branch ?? '[no branch recorded]';
+}
+
 export class DateGroupTreeItem extends vscode.TreeItem {
     readonly bucketLabel: string;
 
@@ -577,6 +594,13 @@ export class SessionParseWarningDecorationProvider implements vscode.FileDecorat
 // ---------------------------------------------------------------------------
 
 export type SessionTreeNode = SessionTreeItem | DateGroupTreeItem | ContextGroupTreeItem | FolderGroupTreeItem | LoadMoreTreeItem | LoadingTreeItem | ClassifyingTreeItem | vscode.TreeItem;
+
+/**
+ * Depth limit for walking a row's descendants (export, de-duplication).
+ * Real folder trees are a handful of levels deep; the cap only protects against
+ * a corrupt tree whose folders point back at each other.
+ */
+const MAX_NODE_WALK_DEPTH = 32;
 
 export class SessionTreeProvider implements vscode.TreeDataProvider<SessionTreeNode> {
     private _onDidChangeTreeData = new vscode.EventEmitter<SessionTreeNode | undefined | void>();
@@ -1209,8 +1233,7 @@ export class SessionTreeProvider implements vscode.TreeDataProvider<SessionTreeN
                 if (grp) { return new DateGroupTreeItem(grp.label, grp.items.length); }
             } else if (this._groupMode === 'branch') {
                 const session = this.index.get(element.summary.id);
-                const key = session?.gitContext?.branch ?? session?.chronicleData?.branch ?? '[no branch recorded]';
-                return new ContextGroupTreeItem(key, 0, 'branch');
+                return new ContextGroupTreeItem(branchGroupKey(session), 0, 'branch');
             } else if (this._groupMode === 'workItem') {
                 const session = this.index.get(element.summary.id);
                 if (!session) { return undefined; }
@@ -1537,8 +1560,7 @@ export class SessionTreeProvider implements vscode.TreeDataProvider<SessionTreeN
     private _buildBranchGroups(summaries: SessionSummary[]): ContextGroupTreeItem[] {
         const groupMap = new Map<string, number>();
         for (const s of summaries) {
-            const session = this.index.get(s.id);
-            const key = session?.gitContext?.branch ?? session?.chronicleData?.branch ?? '[no branch recorded]';
+            const key = branchGroupKey(this.index.get(s.id));
             groupMap.set(key, (groupMap.get(key) ?? 0) + 1);
         }
         return Array.from(groupMap.entries())
@@ -1816,8 +1838,7 @@ export class SessionTreeProvider implements vscode.TreeDataProvider<SessionTreeN
                 if (element.groupMode === 'branch') {
                     const session = this.index.get(s.id);
                     if (!session) { return false; }
-                    const branch = session.chronicleData?.branch ?? '[no branch recorded]';
-                    return branch === element.groupKey;
+                    return branchGroupKey(session) === element.groupKey;
                 } else if (element.groupMode === 'tag') {
                     const tags = this.index.getSidecarMeta(s.id)?.tags ?? [];
                     return tags.length === 0
@@ -1864,12 +1885,16 @@ export class SessionTreeProvider implements vscode.TreeDataProvider<SessionTreeN
         }
 
         // When the (unclassified) bucket is expanded, return sessions the auto
-        // classifier has not placed in any folder
+        // classifier has not placed in any folder — minus the ones filed in one of
+        // *your* folders: those are listed under that folder row, which is also
+        // how the bucket's own count and date range are computed.
         if (element instanceof vscode.TreeItem && element.id === 'autoFolder:__unclassified__') {
             const folders = this._autoFolderStore?.getCached();
             if (!folders) { return []; }
             const pinnedSet = new Set(this._pinnedIds);
+            const userFolders = this._folderStore?.getCached();
             const unclassified = this._autoUnclassifiedSummaries(this._buildOrderedSummaries(), folders)
+                .filter(s => !this._isInUserFolder(s.id, userFolders))
                 .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
             return unclassified.map(s => new SessionTreeItem(s, pinnedSet.has(s.id), this.extensionUri,
                 this.index.getSidecarMeta(s.id)?.tags,
@@ -1923,6 +1948,45 @@ export class SessionTreeProvider implements vscode.TreeDataProvider<SessionTreeN
     /** Returns sessions in the same order as the tree view (sort, pins, filters applied). */
     getSortedSummaries(): SessionSummary[] {
         return this._buildOrderedSummaries();
+    }
+
+    /**
+     * Every session under a tree row, in tree order and de-duplicated.
+     *
+     * **Export Group to Markdown…** uses this for rows that are not folders — a
+     * date bucket ("Last Week"), a branch / tag / work-item group, or the system
+     * `(uncategorized)` / `(unclassified)` buckets. Walking `getChildren` means
+     * the exported file holds exactly the chats the row expands to, using the
+     * view's own grouping rules instead of a second copy of them (which is how
+     * the branch groups once exported/expanded to nothing: the filter read
+     * `chronicleData` while the grouping read `gitContext`).
+     *
+     * Cycle-safe — a broken folder tree can point back at itself — and depth
+     * capped, so a corrupt tree can never hang the export.
+     */
+    getSessionsUnderNode(element: SessionTreeNode): SessionSummary[] {
+        const sessions: SessionSummary[] = [];
+        const seenSessions = new Set<string>();
+        const seenNodes = new Set<SessionTreeNode>();
+
+        const walk = (node: SessionTreeNode, depth: number): void => {
+            if (depth > MAX_NODE_WALK_DEPTH || seenNodes.has(node)) { return; }
+            seenNodes.add(node);
+            for (const child of this.getChildren(node)) {
+                if (child instanceof SessionTreeItem) {
+                    if (seenSessions.has(child.summary.id)) { continue; }
+                    seenSessions.add(child.summary.id);
+                    sessions.push(child.summary);
+                } else if (child instanceof LoadMoreTreeItem) {
+                    continue; // pagination row — not a group
+                } else {
+                    walk(child, depth + 1);
+                }
+            }
+        };
+
+        walk(element, 0);
+        return sessions;
     }
 
     /** Returns true when any non-flat grouping is active. */

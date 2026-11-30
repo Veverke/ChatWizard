@@ -385,6 +385,12 @@
         "icon": "$(export)"
       },
       {
+        "command": "chatwizard.exportGroup",
+        "title": "📤 Export Group to Markdown…",
+        "category": "Chat Wizard",
+        "icon": "$(export)"
+      },
+      {
         "command": "chatwizard.exportExcerpt",
         "title": "Export Session Excerpt…",
         "category": "Chat Wizard"
@@ -1400,6 +1406,11 @@
           "group": "2_export@1"
         },
         {
+          "command": "chatwizard.exportGroup",
+          "when": "viewItem == dateGroup || viewItem == contextGroup || viewItem == folderUncategorized || viewItem == autoFolderUnclassified",
+          "group": "2_export@1"
+        },
+        {
           "command": "chatwizard.createFolder",
           "when": "viewItem == sessionFolder || viewItem == folderUncategorized || viewItem == autoFolder || viewItem == autoFolderUnclassified",
           "group": "0_new@1"
@@ -1631,6 +1642,10 @@
         },
         {
           "command": "chatwizard.exportFolder",
+          "when": "false"
+        },
+        {
+          "command": "chatwizard.exportGroup",
           "when": "false"
         },
         {

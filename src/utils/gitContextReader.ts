@@ -58,6 +58,80 @@ export async function readGitContextAsync(workspacePath: string): Promise<GitCon
     }
 }
 
+// ─── Branch history (HEAD reflog) ────────────────────────────────────────────
+
+/** Field separator used in the reflog format string (`%x1f` = unit separator). */
+const REFLOG_FIELD_SEP = '\u001f';
+
+/** Newest reflog entries read per repository — enough to cover months of work. */
+const REFLOG_MAX_ENTRIES = 2000;
+
+/** `checkout: moving from <old> to <new>` — the only entry that changes the branch. */
+const CHECKOUT_SUBJECT = /^checkout: moving from .+ to (.+)$/;
+
+/** One point of a repository's HEAD timeline. */
+export interface ReflogCheckout {
+    /** When the reflog entry was written (epoch milliseconds). */
+    timestampMs: number;
+    /** Branch the checkout moved to. `undefined` for entries that are not checkouts. */
+    branch?: string;
+}
+
+/**
+ * Parse the output of
+ *   `git reflog --date=unix --format=%gd%x1f%gs`
+ * into a **chronological** list of HEAD movements (oldest first).
+ *
+ * Git prints the reflog newest first; the sort makes the walk in
+ * {@link resolveBranchAtTime} a simple forward scan. Unparseable lines are
+ * skipped rather than failing the whole read — a `%gs` subject may legitimately
+ * be anything the user wrote.
+ */
+export function parseReflogCheckouts(reflogOutput: string): ReflogCheckout[] {
+    const entries: ReflogCheckout[] = [];
+    for (const line of reflogOutput.split(/\r?\n/)) {
+        const sep = line.indexOf(REFLOG_FIELD_SEP);
+        if (sep <= 0) { continue; }
+        // HEAD@{1764506197} — with --date=unix the selector carries the entry time.
+        const selector = line.slice(0, sep);
+        const timeMatch = /@\{(\d+)\}/.exec(selector);
+        if (!timeMatch) { continue; }
+        const timestampMs = Number(timeMatch[1]) * 1000;
+        if (!Number.isFinite(timestampMs)) { continue; }
+
+        const subject = line.slice(sep + 1).trim();
+        const checkout = CHECKOUT_SUBJECT.exec(subject);
+        entries.push({ timestampMs, branch: checkout ? checkout[1].trim() : undefined });
+    }
+    return entries.sort((a, b) => a.timestampMs - b.timestampMs);
+}
+
+/**
+ * Which branch was checked out in a repository at `isoDate`, reconstructed from
+ * its HEAD reflog.
+ *
+ * Chat files do not record a branch (Cline, Roo, Claude, …), so the branch can
+ * only be inferred from the repository timeline: walk the reflog up to the
+ * session's last activity and remember the last `checkout:` target. A chat from
+ * three branches ago is attributed to the branch that was checked out *then*
+ * instead of today's HEAD.
+ *
+ * Returns `undefined` when the moment predates the reflog (fresh clone,
+ * truncated history) — callers fall back to the current branch.
+ */
+export function resolveBranchAtTime(reflogOutput: string, isoDate: string | undefined): string | undefined {
+    if (!isoDate) { return undefined; }
+    const targetMs = Date.parse(isoDate);
+    if (isNaN(targetMs)) { return undefined; }
+
+    let branch: string | undefined;
+    for (const entry of parseReflogCheckouts(reflogOutput)) {
+        if (entry.timestampMs > targetMs) { break; }
+        if (entry.branch) { branch = entry.branch; }
+    }
+    return branch;
+}
+
 /**
  * Simple in-memory cache for git context results.
  * Caches results per workspace path for a configurable TTL (default: 5 minutes).
@@ -65,10 +139,38 @@ export async function readGitContextAsync(workspacePath: string): Promise<GitCon
  */
 export class GitContextCache {
     private readonly _cache = new Map<string, { context: GitContext | undefined; expiresAt: number }>();
+    /** Raw HEAD reflogs, one `git` call per repository regardless of session count. */
+    private readonly _reflogCache = new Map<string, { output: string | undefined; expiresAt: number }>();
     private readonly _ttlMs: number;
 
     constructor(ttlMs = 5 * 60_000) {
         this._ttlMs = ttlMs;
+    }
+
+    /**
+     * Branch that was checked out in `workspacePath` at `isoDate` (see
+     * {@link resolveBranchAtTime}). The reflog is read once per workspace and
+     * reused for every session of that repository.
+     */
+    async getBranchAtAsync(workspacePath: string, isoDate: string | undefined): Promise<string | undefined> {
+        if (!workspacePath || !isoDate) { return undefined; }
+        const output = await this._getReflogAsync(workspacePath);
+        if (!output) { return undefined; }
+        return resolveBranchAtTime(output, isoDate);
+    }
+
+    private async _getReflogAsync(workspacePath: string): Promise<string | undefined> {
+        const now = Date.now();
+        const cached = this._reflogCache.get(workspacePath);
+        if (cached && now < cached.expiresAt) { return cached.output; }
+
+        const output = await runGit(
+            ['-C', workspacePath, 'reflog', '--date=unix', '--format=%gd%x1f%gs', `--max-count=${REFLOG_MAX_ENTRIES}`],
+            workspacePath,
+        ).catch(() => undefined);
+
+        this._reflogCache.set(workspacePath, { output, expiresAt: now + this._ttlMs });
+        return output;
     }
 
     async getOrFetch(workspacePath: string): Promise<GitContext | undefined> {
@@ -85,10 +187,12 @@ export class GitContextCache {
     /** Remove a specific entry (e.g. after a git operation). */
     invalidate(workspacePath: string): void {
         this._cache.delete(workspacePath);
+        this._reflogCache.delete(workspacePath);
     }
 
     /** Clear all cached entries. */
     clear(): void {
         this._cache.clear();
+        this._reflogCache.clear();
     }
 }

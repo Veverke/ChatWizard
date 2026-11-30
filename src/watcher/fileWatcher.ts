@@ -36,8 +36,8 @@ import { discoverAntigravityConversationsAsync } from '../readers/antigravityWor
 import { parseAntigravityConversation, parseAntigravityJsonConversation } from '../parsers/antigravity';
 import { discoverAntigravityJsonConversationsAsync, getAntigravityConversationsRoot } from '../readers/antigravityWorkspace';
 import { discoverChronicleDbsAsync } from '../readers/chronicleWorkspace';
-import { readChronicleCheckpoints } from '../parsers/chronicle';
-import { ChronicleData } from '../types/index';
+import { readChronicleCheckpoints, readChronicleSessions } from '../parsers/chronicle';
+import { ChronicleData, GitContext } from '../types/index';
 import { discoverContinueSessionFilesAsync } from '../readers/continueWorkspace';
 import { parseContinueSession } from '../parsers/continueDev';
 import { discoverAmazonQSessionFilesAsync } from '../readers/amazonQWorkspace';
@@ -48,7 +48,7 @@ import { parseGeminiCodeAssistSession } from '../parsers/geminiCodeAssist';
 import { discoverTabnineConversationsAsync } from '../readers/tabnineWorkspace';
 import { parseTabnineConversation } from '../parsers/tabnine';
 import type { ICacheManager } from '../cache/cacheManager';
-import { readGitContextAsync, GitContextCache } from '../utils/gitContextReader';
+import { GitContextCache } from '../utils/gitContextReader';
 
 export class ChatWizardWatcher implements vscode.Disposable {
     private disposables: vscode.Disposable[] = [];
@@ -133,6 +133,15 @@ export class ChatWizardWatcher implements vscode.Disposable {
         const indexAlreadyPopulated = this.index.size > 0;
         if (indexAlreadyPopulated) {
             this.channel.appendLine(`[Chat Wizard] Index already has ${this.index.size} sessions from cache — skipping full re-parse.`);
+            // The SQLite cache stores neither `chronicleData` nor `gitContext`, so a
+            // warm start would otherwise leave **Group by Branch** empty of real
+            // branches ("[no branch recorded]") until files change on disk.
+            // Chronicle first — a Copilot chat has an authoritative branch there and
+            // must not be given a reflog guess — then the git backfill.
+            void (async () => {
+                if (indexCopilot && indexChronicle) { await this.mergeChronicleDataAsync(); }
+                await this.backfillGitContextAsync();
+            })();
         } else {
             this.channel.appendLine('[Chat Wizard] No cached sessions found — performing full re-parse of source files.');
             await this.buildInitialIndex(indexClaude, indexCopilot, indexCline, indexRooCode, indexCursor, indexWindsurf, indexAider, indexAntigravity, indexChronicle, indexContinue, indexAmazonQ, indexGemini, indexTabnine);
@@ -584,28 +593,10 @@ this.index.remove(taskId);
                 );
 
                 // Feature 25: Enrich sessions with git context (best-effort, non-blocking).
-                // Collect unique workspace paths that lack gitContext, fetch once per path, then apply.
                 {
-                    const wsPaths = new Set<string>();
-                    for (const s of allScoped) {
-                        const p = s.workspacePath;
-                        if (p && !s.gitContext) { wsPaths.add(p); }
-                    }
-                    if (wsPaths.size > 0) {
-                        const ctxMap = new Map<string, Awaited<ReturnType<typeof readGitContextAsync>>>();
-                        await Promise.all(Array.from(wsPaths).map(async (p) => {
-                            ctxMap.set(p, await this._gitContextCache.getOrFetch(p));
-                        }));
-                        let enriched = 0;
-                        for (const s of allScoped) {
-                            if (!s.gitContext && s.workspacePath) {
-                                const ctx = ctxMap.get(s.workspacePath);
-                                if (ctx) { s.gitContext = ctx; enriched++; }
-                            }
-                        }
-                        if (enriched > 0) {
-                            this.channel.appendLine(`[init] Enriched ${enriched} session(s) with git context`);
-                        }
+                    const enriched = await this._enrichSessionsWithGitContextAsync(allScoped);
+                    if (enriched.length > 0) {
+                        this.channel.appendLine(`[init] Enriched ${enriched.length} session(s) with git context`);
                     }
                 }
 
@@ -1284,6 +1275,84 @@ this.index.remove(taskId);
     }
 
     /**
+     * Feature 25 (follow-up) — attach `gitContext` to sessions that have none.
+     *
+     * Chat files of Cline / Roo / Claude / … do not record a branch, and the
+     * SQLite session cache does not store `gitContext`, so a warm start left
+     * every cached chat under **[no branch recorded]** in Group by Branch.
+     *
+     * The branch is reconstructed from the repository's HEAD reflog at the
+     * session's last-activity timestamp — a chat from three branches ago is
+     * attributed to the branch that was checked out *then*, not to today's HEAD.
+     * When the reflog does not reach back that far (fresh clone, git missing)
+     * the current HEAD is used as a fallback.
+     *
+     * Copilot sessions are skipped: their branch comes from Chronicle
+     * (`chronicleData.branch`) and must not be overwritten by a guess.
+     *
+     * @returns the sessions that received a git context (mutated in place).
+     */
+    private async _enrichSessionsWithGitContextAsync(sessions: Session[]): Promise<Session[]> {
+        const pending = sessions.filter(s => s.workspacePath && !s.gitContext && !s.chronicleData?.branch);
+        if (pending.length === 0) { return []; }
+
+        const byPath = new Map<string, Session[]>();
+        for (const session of pending) {
+            const workspacePath = session.workspacePath as string;
+            const list = byPath.get(workspacePath);
+            if (list) { list.push(session); } else { byPath.set(workspacePath, [session]); }
+        }
+
+        const enriched: Session[] = [];
+        await Promise.all(Array.from(byPath.entries()).map(async ([workspacePath, list]) => {
+            // Current HEAD is only needed for sessions the reflog cannot date.
+            let head: GitContext | undefined;
+            let headFetched = false;
+
+            for (const session of list) {
+                const branch = await this._gitContextCache.getBranchAtAsync(workspacePath, session.updatedAt);
+                if (branch) {
+                    session.gitContext = { branch, repoRoot: workspacePath };
+                    enriched.push(session);
+                    continue;
+                }
+                if (!headFetched) {
+                    head = await this._gitContextCache.getOrFetch(workspacePath);
+                    headFetched = true;
+                }
+                if (head?.branch) {
+                    session.gitContext = head;
+                    enriched.push(session);
+                }
+            }
+        }));
+        return enriched;
+    }
+
+    /**
+     * Rebuild `gitContext` for sessions restored from the SQLite cache.
+     *
+     * Called (fire-and-forget) by {@link start} when the index came from cache,
+     * so **Group by Branch** is correct without waiting for a full re-parse of
+     * the chat history. One `git reflog` read per repository, cached for the
+     * lifetime of the watcher's git-context cache.
+     */
+    async backfillGitContextAsync(): Promise<void> {
+        try {
+            const all = this.index.getAllSummaries()
+                .map(s => this.index.get(s.id))
+                .filter((s): s is Session => s !== undefined);
+            const enriched = await this._enrichSessionsWithGitContextAsync(all);
+            if (enriched.length === 0) { return; }
+            // One notification for the whole batch: the tree refreshes once.
+            this.index.batchUpsert(enriched);
+            this.channel.appendLine(`[git] Attached branch context to ${enriched.length} cached session(s)`);
+        } catch (err) {
+            this.channel.appendLine(`[git] Error backfilling branch context: ${err}`);
+        }
+    }
+
+    /**
      * Discovers all Chronicle session-store.db files, reads their checkpoints,
      * and calls `mergeChronicleData` on the session index.
      * Best-effort: any individual DB that fails is silently skipped.
@@ -1296,26 +1365,57 @@ this.index.remove(taskId);
                 return;
             }
 
-            const entries: Array<{ sessionId: string; data: ChronicleData }> = [];
+            // One record per session, built from both tables of every DB: a chat
+            // can have a branch without a checkpoint, and vice versa.
+            const dataBySession = new Map<string, ChronicleData>();
+            const ensure = (sessionId: string): ChronicleData => {
+                let data = dataBySession.get(sessionId);
+                if (!data) {
+                    data = {
+                        overview: null,
+                        workDone: null,
+                        technicalDetails: null,
+                        nextSteps: null,
+                        createdAt: null,
+                    };
+                    dataBySession.set(sessionId, data);
+                }
+                return data;
+            };
+
             for (const { dbPath } of dbs) {
                 const checkpoints = await readChronicleCheckpoints(dbPath);
                 for (const cp of checkpoints) {
-                    entries.push({
-                        sessionId: cp.sessionId,
-                        data: {
-                            overview:         cp.overview,
-                            workDone:         cp.workDone,
-                            technicalDetails: cp.technicalDetails,
-                            nextSteps:        cp.nextSteps,
-                            createdAt:        cp.createdAt,
-                            importantFiles:   cp.importantFiles,
-                        },
+                    Object.assign(ensure(cp.sessionId), {
+                        overview:         cp.overview,
+                        workDone:         cp.workDone,
+                        technicalDetails: cp.technicalDetails,
+                        nextSteps:        cp.nextSteps,
+                        createdAt:        cp.createdAt,
+                        importantFiles:   cp.importantFiles,
                     });
                 }
+
+                // Copilot's own record of the branch a chat ran on. This used to be
+                // ignored, which is why Group by Branch filed every Copilot chat
+                // under "[no branch recorded]" even when Chronicle knew the branch.
+                const metas = await readChronicleSessions(dbPath);
+                for (const meta of metas) {
+                    const data = ensure(meta.sessionId);
+                    if (meta.branch) { data.branch = meta.branch; }
+                    if (meta.repository) { data.repository = meta.repository; }
+                }
             }
+
+            const entries = Array.from(dataBySession.entries())
+                .map(([sessionId, data]) => ({ sessionId, data }));
+
             if (entries.length > 0) {
                 this.index.mergeChronicleData(entries);
-                this.channel.appendLine(`[chronicle] Merged ${entries.length} checkpoint(s)`);
+                const withBranch = entries.filter(e => e.data.branch).length;
+                this.channel.appendLine(
+                    `[chronicle] Merged ${entries.length} checkpoint(s) — ${withBranch} with branch data`
+                );
             }
         } catch (err) {
             this.channel.appendLine(`[chronicle] Error merging Chronicle data: ${err}`);

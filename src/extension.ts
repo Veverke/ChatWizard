@@ -25,6 +25,7 @@ import {
     SessionParseWarningDecorationProvider,
     GroupMode,
     getDateBucket,
+    branchGroupKey,
 } from './views/sessionTreeProvider';
 import { CodeBlockTreeProvider, CodeBlockFilter, CbSortMode, CodeBlockSessionRef, CbGroupMode } from './views/codeBlockTreeProvider';
 import { SessionWebviewPanel } from './views/sessionWebviewPanel';
@@ -3487,6 +3488,10 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
         // A folder row can come from either tree; the export walks the same store
         // the view renders, so nested folders are always part of the file.
         () => ({ user: provider.getFolderStore(), auto: provider.getAutoFolderStore() }),
+        // Non-folder rows (date buckets, branch / tag / work-item groups, the
+        // (uncategorized) / (unclassified) buckets) export exactly what the row
+        // expands to in the view.
+        (item) => provider.getSessionsUnderNode(item),
     );
 
     // Export sessions selected via Ctrl+Click in the tree view.
@@ -3842,8 +3847,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
                         if (item.groupMode === 'branch') {
                             const session = index.get(s.id);
                             if (!session) { return false; }
-                            const branch = session.chronicleData?.branch ?? '[no branch recorded]';
-                            return branch === item.groupKey;
+                            return branchGroupKey(session) === item.groupKey;
                         } else if (item.groupMode === 'tag') {
                             const tags = (index.getSidecarMeta(s.id)?.tags) ?? [];
                             return tags.length === 0 ? item.groupKey === '(untagged)' : tags.includes(item.groupKey);

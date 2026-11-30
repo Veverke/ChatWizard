@@ -3,7 +3,7 @@ import * as path from 'path';
 import { SessionIndex } from '../index/sessionIndex';
 import { FolderStore } from '../index/folderStore';
 import { Session, SessionFolder, SessionSummary } from '../types/index';
-import { SessionTreeItem, FolderGroupTreeItem } from '../views/sessionTreeProvider';
+import { SessionTreeItem, FolderGroupTreeItem, DateGroupTreeItem, ContextGroupTreeItem, SessionTreeNode } from '../views/sessionTreeProvider';
 import { serializeSession, serializeSessions, serializeFolderExport } from '../export/markdownSerializer';
 import { friendlySourceName, sourceCodiconId } from '../ui/sourceUi';
 
@@ -121,6 +121,28 @@ export async function performExport(sessions: Session[]): Promise<void> {
     await vscode.window.showTextDocument(saveUri);
 }
 
+/**
+ * Human-readable name of a tree row for **Export Group to Markdown…**.
+ *
+ * Covers every row that groups chats without being a folder: a date bucket
+ * ("Last Week"), a branch / tag / work-item group ("main", "auth",
+ * "(untagged)"), and the two system buckets — the `(uncategorized)` folder row
+ * of Group by Folder and the `(unclassified)` row of Group by Context.
+ *
+ * Returns `undefined` for rows that are not groups (a chat, a folder — folders
+ * have their own export that includes nested folders —, placeholders, "load
+ * more"). Exported for the context-menu wiring test.
+ */
+export function groupExportLabel(item: SessionTreeNode | undefined): string | undefined {
+    if (!item) { return undefined; }
+    if (item instanceof DateGroupTreeItem) { return item.bucketLabel; }
+    if (item instanceof ContextGroupTreeItem) { return item.groupKey; }
+    const treeItem = item as vscode.TreeItem;
+    if (treeItem.id === 'folder:__uncategorized__') { return '(uncategorized)'; }
+    if (treeItem.id === 'autoFolder:__unclassified__') { return '(unclassified)'; }
+    return undefined;
+}
+
 // ---------------------------------------------------------------------------
 // Public API
 // ---------------------------------------------------------------------------
@@ -135,6 +157,14 @@ export function registerExportCommands(
      * Omit when folder export is not needed (tests).
      */
     getFolderStores?: () => { user: FolderStore | null; auto: FolderStore | null },
+    /**
+     * Resolves the sessions a **group** row expands to (date bucket,
+     * branch / tag / work-item group, `(uncategorized)`, `(unclassified)`).
+     * Backed by the Sessions view (`SessionTreeProvider.getSessionsUnderNode`) so
+     * the export walks exactly the rows the view renders. Omit when group export
+     * is not needed (tests).
+     */
+    getSessionsUnderNode?: (item: SessionTreeNode) => SessionSummary[],
 ): void {
 
     // -----------------------------------------------------------------------
@@ -251,6 +281,45 @@ export function registerExportCommands(
             // One document: a folder header, then every chat (nested folders
             // included) separated by a visible rule line.
             const markdown = serializeFolderExport(sessions, folderPath);
+            await vscode.workspace.fs.writeFile(uri, Buffer.from(markdown, 'utf8'));
+            await vscode.window.showTextDocument(uri);
+        })
+    );
+
+    // -----------------------------------------------------------------------
+    // chatwizard.exportGroup — export any non-folder tree row: a date bucket
+    // ("Last Week"), a branch / tag / work-item group, or the system
+    // (uncategorized) / (unclassified) buckets.
+    // -----------------------------------------------------------------------
+    context.subscriptions.push(
+        vscode.commands.registerCommand('chatwizard.exportGroup', async (item: SessionTreeNode) => {
+            if (!item || !getSessionsUnderNode) { return; }
+
+            const label = groupExportLabel(item);
+            if (!label) {
+                vscode.window.showInformationMessage('This row cannot be exported as a group.');
+                return;
+            }
+
+            const sessions = getSessionsUnderNode(item)
+                .map(s => index.get(s.id))
+                .filter((s): s is Session => s !== null && s !== undefined);
+
+            if (sessions.length === 0) {
+                vscode.window.showInformationMessage(`"${label}" has no chats to export.`);
+                return;
+            }
+
+            const uri = await vscode.window.showSaveDialog({
+                defaultUri: vscode.Uri.joinPath(defaultFolderUri(), `${safeFilename(label)}.md`),
+                filters: { 'Markdown': ['md'] },
+                title: `Export "${label}" — ${sessions.length} chat${sessions.length === 1 ? '' : 's'}`,
+            });
+            if (!uri) { return; }
+
+            // Same shape as a folder export: one document with a header naming the
+            // group, then every chat separated by a visible rule line.
+            const markdown = serializeFolderExport(sessions, label);
             await vscode.workspace.fs.writeFile(uri, Buffer.from(markdown, 'utf8'));
             await vscode.window.showTextDocument(uri);
         })

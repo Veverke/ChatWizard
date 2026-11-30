@@ -128,4 +128,102 @@ suite('Feature 25 — Git Context Cache', () => {
         const ctx = await cache.getOrFetch(repoDir);
         assert.ok(ctx !== undefined, 'should still return valid context after clear+refetch');
     });
+
+});
+
+// ---------------------------------------------------------------------------
+// Branch at a point in time (HEAD reflog)
+//
+// The branch a chat ran on is reconstructed from the reflog, because chat files
+// of Cline / Roo / Claude carry no branch and the SQLite cache cannot carry
+// `gitContext` across restarts.
+// ---------------------------------------------------------------------------
+
+/** `git` with a fixed identity, so commits work in a bare temp repo. */
+function git(cwd: string, args: string[]): void {
+    childProcess.execFileSync('git', args, {
+        cwd,
+        env: { ...process.env, GIT_AUTHOR_NAME: 'T', GIT_AUTHOR_EMAIL: 't@t', GIT_COMMITTER_NAME: 'T', GIT_COMMITTER_EMAIL: 't@t' },
+    });
+}
+
+const sleep = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms));
+
+suite('Feature 25 — branch at a point in time', () => {
+    let repoDir: string;
+    let initialBranch: string;
+    /** A moment before the reflog records any checkout (only the initial commit). */
+    let beforeAnyCheckoutIso: string;
+    /** A moment while `feature-x` was checked out. */
+    let onFeatureIso: string;
+    /** A moment when the work was back on the initial branch (the current state). */
+    let backOnInitialIso: string;
+
+    suiteSetup(async function () {
+        // Several git subprocesses plus the deliberate one-second gaps below; the
+        // default 10 s hook budget is tight on a slow/loaded Windows machine.
+        this.timeout(30_000);
+
+        repoDir = createTempRepo();
+        // `git init` picks the machine's default branch name (master or main).
+        initialBranch = childProcess.execFileSync('git', ['rev-parse', '--abbrev-ref', 'HEAD'], { cwd: repoDir })
+            .toString().trim();
+        beforeAnyCheckoutIso = new Date().toISOString();
+
+        // Reflog times have one-second resolution, so the checkouts are separated
+        // by just over a second to keep the timeline unambiguous.
+        await sleep(1100);
+        git(repoDir, ['checkout', '-b', 'feature-x']);
+        onFeatureIso = new Date().toISOString();
+        await sleep(1100);
+        git(repoDir, ['checkout', initialBranch]);
+        backOnInitialIso = new Date().toISOString();
+    });
+
+    suiteTeardown(() => {
+        removeTempRepo(repoDir);
+    });
+
+    test('the branch of the moment is used, not today\'s HEAD', async () => {
+        const cache = new GitContextCache(60_000);
+
+        assert.strictEqual(await cache.getBranchAtAsync(repoDir, onFeatureIso), 'feature-x');
+        assert.strictEqual(
+            await cache.getBranchAtAsync(repoDir, backOnInitialIso),
+            initialBranch,
+            'a chat from before the last checkout keeps its own branch',
+        );
+        assert.strictEqual(
+            await cache.getBranchAtAsync(repoDir, new Date().toISOString()),
+            initialBranch,
+            'and today\'s chats get the branch checked out now',
+        );
+    });
+
+    test('a chat from before the first checkout in the reflog falls back to "unknown"', async () => {
+        const cache = new GitContextCache(60_000);
+
+        assert.strictEqual(
+            await cache.getBranchAtAsync(repoDir, beforeAnyCheckoutIso),
+            undefined,
+            'the reflog only names a branch once a checkout is recorded — the caller falls back to HEAD',
+        );
+    });
+
+    test('a moment older than the reflog resolves to no branch', async () => {
+        const cache = new GitContextCache(60_000);
+
+        assert.strictEqual(await cache.getBranchAtAsync(repoDir, '2001-01-01T00:00:00Z'), undefined);
+        assert.strictEqual(await cache.getBranchAtAsync(repoDir, undefined), undefined);
+    });
+
+    test('a directory that is not a repository resolves to no branch', async () => {
+        const plain = fs.mkdtempSync(path.join(os.tmpdir(), 'cw-plain-'));
+        try {
+            const cache = new GitContextCache(60_000);
+            assert.strictEqual(await cache.getBranchAtAsync(plain, new Date().toISOString()), undefined);
+        } finally {
+            removeTempRepo(plain);
+        }
+    });
 });

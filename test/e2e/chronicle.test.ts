@@ -5,7 +5,7 @@ import * as assert from 'assert';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
-import { readChronicleCheckpoints } from '../../src/parsers/chronicle';
+import { readChronicleCheckpoints, readChronicleSessions } from '../../src/parsers/chronicle';
 import { discoverChronicleDbsAsync } from '../../src/readers/chronicleWorkspace';
 import { removeTempDir } from '../helpers/fsCleanup';
 
@@ -225,5 +225,74 @@ suite('discoverChronicleDbsAsync', () => {
         fs.writeFileSync(path.join(tmpDir, 'some-file.txt'), 'content');
         const result = await discoverChronicleDbsAsync(tmpDir);
         assert.deepStrictEqual(result, []);
+    });
+});
+
+// ---------------------------------------------------------------------------
+// readChronicleSessions — the branch a Copilot chat ran on
+//
+// This table is what makes **Group by Branch** work for Copilot at all: before
+// it was read, every Copilot chat landed in "[no branch recorded]".
+// ---------------------------------------------------------------------------
+
+/** Creates a session-store.db with a `sessions` table (optionally without `branch`). */
+function createSessionsDb(
+    dir: string,
+    name: string,
+    rows: Array<{ id: string; branch?: string | null; repository?: string | null }>,
+    withBranchColumn = true,
+): string {
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    const Database = require('better-sqlite3');
+    const dbPath = path.join(dir, name);
+    const db = new Database(dbPath);
+    db.exec(withBranchColumn
+        ? 'CREATE TABLE sessions (id TEXT, branch TEXT, repository TEXT)'
+        : 'CREATE TABLE sessions (id TEXT, repository TEXT)');
+    const insert = db.prepare(withBranchColumn
+        ? 'INSERT INTO sessions (id, branch, repository) VALUES (@id, @branch, @repository)'
+        : 'INSERT INTO sessions (id, repository) VALUES (@id, @repository)');
+    for (const row of rows) {
+        insert.run({ id: row.id, branch: row.branch ?? null, repository: row.repository ?? null });
+    }
+    db.close();
+    return dbPath;
+}
+
+suite('readChronicleSessions', () => {
+    let tmpDir: string;
+
+    setup(() => { tmpDir = makeTmpDir(); });
+    teardown(() => { removeTempDir(tmpDir); });
+
+    test('returns the branch and repository per session', async () => {
+        const dbPath = createSessionsDb(tmpDir, 'sessions.db', [
+            { id: 's1', branch: 'XLR-51005-metrics-pilot-selling-service', repository: 'selling-service' },
+            { id: 's2', branch: null, repository: null },
+        ]);
+
+        const rows = await readChronicleSessions(dbPath);
+
+        assert.deepStrictEqual(rows, [
+            { sessionId: 's1', branch: 'XLR-51005-metrics-pilot-selling-service', repository: 'selling-service' },
+            { sessionId: 's2', branch: null, repository: null },
+        ]);
+    });
+
+    test('returns [] when the sessions table is absent', async () => {
+        const dbPath = createTestDb(tmpDir, 'no-sessions.db', true);
+        assert.deepStrictEqual(await readChronicleSessions(dbPath), []);
+    });
+
+    test('returns [] when the schema has no branch column', async () => {
+        const dbPath = createSessionsDb(tmpDir, 'old-schema.db', [{ id: 's1', repository: 'repo' }], false);
+        assert.deepStrictEqual(await readChronicleSessions(dbPath), []);
+    });
+
+    test('a missing or non-SQLite file is not an error', async () => {
+        assert.deepStrictEqual(await readChronicleSessions(path.join(tmpDir, 'nope.db')), []);
+        const bad = path.join(tmpDir, 'bad.db');
+        fs.writeFileSync(bad, 'not sqlite');
+        assert.deepStrictEqual(await readChronicleSessions(bad), []);
     });
 });
