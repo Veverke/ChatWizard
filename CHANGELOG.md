@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+### Session reader — "Reveal in Explorer" link in the metadata header
+
+- **The reader can take you to the chat's file.** The metadata header now ends with a **📂 Reveal in Explorer** link: clicking it opens the folder that holds the session's source file in the OS file explorer, with that file already selected. It mirrors the Sessions view's right-click action (`Chat Wizard: 📂 Reveal in Explorer`), which already existed. Because an archived session no longer has a source file, its ChatWizard archive copy is revealed instead — the reader link and the tree command now share one archive-aware handler in `extension.ts`, so the two can never drift apart.
+- **The right-click action no longer disappears on status-tagged chats.** A session that carries a status gets a suffixed item context value (`session.open`, `session.pinned.revisit`, …), which the old exact-match `when` clause did not cover; the contribution now matches every session variant (`viewItem =~ /^session($|\.)/`) and still excludes folder rows.
+- Guarded by `test/unit/sessionWebviewPanel.revealInExplorer.test.ts` (header markup and click wiring, delegation with the archived flag, a closed panel, the `revealFileInOS` fallback to the session's own path, and the context-menu `when` clause across plain / pinned / archived / status-suffixed items plus folder rows).
+
 ### Sessions view — Filter by Folder
 
 - **The view can now follow your folders.** `Filter Sessions…` gained a **Folders…** entry with the two ways of choosing folders, and both write the same `SessionFilter.folderIds` / `folderName` criterion: **Folder name contains…** matches a term, case-insensitively, against every folder's **full path** (`git` keeps the chats of `Git` *and* `Git/Branching`), while **Select folders…** is a tickable QuickPick of every folder of **both** trees — your own and the auto-classified one — each row showing its path and session count. A folder always means the folder **and its subfolders**, the two halves narrow each other (AND), and the criterion composes with every other filter like any other.

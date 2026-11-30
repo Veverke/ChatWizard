@@ -129,6 +129,15 @@ export class SessionWebviewPanel {
      */
     static _onOpenLogEvent: ((event: LogEvent) => void) | undefined;
 
+    /**
+     * Reveals a session's backing file — or, for an archived session, the
+     * ChatWizard archive copy — in the OS file explorer, with that file
+     * selected. Wired from `extension.ts` to the same archive-aware handler
+     * the Sessions tree's "Reveal in Explorer" command uses.
+     */
+    static _revealSessionFile:
+        ((sessionId: string, filePath: string, archived: boolean) => void | Promise<void>) | undefined;
+
     // ── Public entry point ────────────────────────────────────────────────────
 
     static show(
@@ -293,6 +302,8 @@ export class SessionWebviewPanel {
                     if (event) { SessionWebviewPanel._onOpenLogEvent?.(event); }
                 } else if ((msg as any).type === 'openOriginalConversation') {
                     void SessionWebviewPanel._openOriginalConversation(session.id);
+                } else if ((msg as any).type === 'revealInExplorer') {
+                    void SessionWebviewPanel._revealInExplorer(session.id);
                 }
             },
             undefined,
@@ -680,6 +691,12 @@ export class SessionWebviewPanel {
     .session-meta .cw-meta-branch { color: var(--vscode-gitDecoration-modifiedResourceForeground, #e2c08d); }
     .session-meta .cw-meta-req { color: var(--vscode-gitDecoration-addedResourceForeground, #73c991); }
     .session-meta .cw-meta-label { opacity: 0.7; font-weight: 500; }
+    .session-meta .cw-meta-location a {
+      color: var(--vscode-textLink-foreground, #3794ff);
+      text-decoration: none;
+      cursor: pointer;
+    }
+    .session-meta .cw-meta-location a:hover { text-decoration: underline; }
     #session-tags { min-height: 0; margin-bottom: 6px; padding-bottom: 6px; border-bottom: 1px solid var(--vscode-textBlockQuote-background, #444); }
     .cw-tag-chip {
       display: inline-flex; align-items: center;
@@ -1283,6 +1300,8 @@ export class SessionWebviewPanel {
     <span id="session-branch-field" class="cw-meta-branch" style="display:none"><span id="session-branch-icon" style="opacity:0.6">⎇</span> <span class="cw-meta-label">Branch:</span> <span id="session-branch"></span></span>
     <span class="meta-sep" style="display:none" id="session-removed-sep"> &nbsp;·&nbsp; </span>
     <span id="session-removed-field" class="cw-meta-removed" style="display:none"><span class="cw-meta-label">Removed:</span> <span id="session-removed-count"></span> &nbsp;<a href="#" id="session-original-link" title="Open the complete conversation as it was before any turn was removed">original full conversation</a></span>
+    <span class="meta-sep" style="display:none" id="session-reveal-sep"> &nbsp;·&nbsp; </span>
+    <span id="session-reveal-field" class="cw-meta-location" style="display:none"><a href="#" id="session-reveal-link" title="Open the folder containing this chat session, with the session file selected">&#128194; Reveal in Explorer</a></span>
   </div>
   <div id="session-entities" role="group" aria-label="Entities">
     <span class="cw-entity-label">Entities</span>
@@ -1646,6 +1665,16 @@ ${cwInteractiveJs()}
       e.preventDefault();
       e.stopPropagation();
       vscode.postMessage({ type: 'openOriginalConversation' });
+    });
+  }
+
+  // ── "Reveal in Explorer" — open the session's folder with the file selected ─
+  var revealLink = document.getElementById('session-reveal-link');
+  if (revealLink) {
+    revealLink.addEventListener('click', function(e) {
+      e.preventDefault();
+      e.stopPropagation();
+      vscode.postMessage({ type: 'revealInExplorer' });
     });
   }
 
@@ -2186,7 +2215,9 @@ ${cwInteractiveJs()}
       // Feature 51 — "Removed: N turns · original full conversation"
       var removedN    = data.removedTurnCount || 0;
       var showRemoved = removedN > 0;
-      if (metaEl && (showModel || showReq || showBranch || showDate || showRemoved)) {
+      // "Reveal in Explorer" — open the folder holding this session file
+      var showReveal  = !!data.filePath;
+      if (metaEl && (showModel || showReq || showBranch || showDate || showRemoved || showReveal)) {
         if (showDate && dateField && dateEl) {
           var d = new Date(data.createdAt);
           dateEl.textContent = isNaN(d.getTime()) ? data.createdAt : d.toLocaleDateString(undefined, { year: 'numeric', month: 'short', day: 'numeric' });
@@ -2214,6 +2245,12 @@ ${cwInteractiveJs()}
           var beforeRemoved = (showModel ? 1 : 0) + (showReq ? 1 : 0) + (showBranch ? 1 : 0) + (showDate ? 1 : 0);
           removedSep.style.display = (showRemoved && beforeRemoved >= 1) ? 'inline' : 'none';
         }
+        // "Reveal in Explorer" link — always last, so it trails the other fields
+        var revealField = document.getElementById('session-reveal-field');
+        var revealSepEl = document.getElementById('session-reveal-sep');
+        var beforeReveal = (showModel ? 1 : 0) + (showReq ? 1 : 0) + (showBranch ? 1 : 0) + (showDate ? 1 : 0) + (showRemoved ? 1 : 0);
+        if (revealField) { revealField.style.display = showReveal ? 'inline' : 'none'; }
+        if (revealSepEl) { revealSepEl.style.display = (showReveal && beforeReveal >= 1) ? 'inline' : 'none'; }
         if (dateSep) { dateSep.style.display = (showDate && ((showModel ? 1 : 0) + (showReq ? 1 : 0) + (showBranch ? 1 : 0) >= 1)) ? 'inline' : 'none'; }
         if (sepEl) {
           var visibleCount = (showModel ? 1 : 0) + (showReq ? 1 : 0) + (showBranch ? 1 : 0) + (showDate ? 1 : 0);
@@ -2764,6 +2801,33 @@ ${cwInteractiveJs()}
             console.error(text);
             void vscode.window.showErrorMessage('Chat Wizard: the original conversation could not be written.');
         }
+    }
+
+    /**
+     * Reveals the file a session was read from in the OS file explorer, with
+     * that file selected — the metadata header's "Reveal in Explorer" link.
+     *
+     * Archived sessions no longer have a source file, so the tree command's
+     * archive-aware handler (wired via `_revealSessionFile`) resolves the
+     * archive copy instead. Without that wiring (unit tests, bare hosts) the
+     * session's own path is revealed directly.
+     */
+    static async _revealInExplorer(sessionId: string): Promise<void> {
+        const st = SessionWebviewPanel._panelState.get(sessionId);
+        const session = st?.session;
+        if (!session) { return; }
+
+        const handler = SessionWebviewPanel._revealSessionFile;
+        if (handler) {
+            await handler(sessionId, session.filePath, session.archived === true);
+            return;
+        }
+
+        if (!session.filePath) {
+            void vscode.window.showErrorMessage('Chat Wizard: this session has no file on disk.');
+            return;
+        }
+        await vscode.commands.executeCommand('revealFileInOS', vscode.Uri.file(session.filePath));
     }
 
     /** Minimal filename-safe slug for the generated original-conversation file. */

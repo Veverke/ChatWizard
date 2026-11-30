@@ -478,20 +478,48 @@ Shared by every IDE with ChatWizard (`%LOCALAPPDATA%\ChatWizard` by default, or
 | Command | Effect |
 | --- | --- |
 | `npm run clean:data:vscode` / `clean:data:cursor` | only the purge, no build |
+| `npm run clean:data:vscode:restart` / `clean:data:cursor:restart` | purge, then close the IDE, delete the leftovers and reopen it |
+| `scripts/build-and-install.ps1 -RestartIde` | same, right after the install |
 | `scripts/build-and-install.ps1 -KeepSharedCache` | keep the SQLite databases (bookmarks/tags survive, everything else is cleared) |
 | `scripts/build-and-install.ps1 -KeepData` | plain `--force` overwrite, purge skipped |
 | `scripts/build-and-install.ps1 -SkipUninstall` | never touch the current installation |
 | `scripts/clean-local-data.ps1 -DryRun` | print every path (and its size) without deleting |
 | `scripts/clean-local-data.ps1 -KeepExtensionData` | keep the per-IDE folders, clean only the shared cache |
+| `scripts/clean-local-data.ps1 -NoDefer` | report locked paths and exit `4` instead of queueing them |
 
-### Locked files
+### Locked files: the deferred purge agent
 
 Windows refuses to delete files a process holds open, and the running extension
-host keeps both SQLite databases open. Close every window of the target IDE for a
-complete purge; otherwise the script prints a warning, finishes the install, and
-tells you to run `npm run clean:data:<target>` afterwards (exit code `4`). It also
-deletes the leftover extension folder only when the IDE is not running, because
-the loaded `better_sqlite3.node` stays locked.
+host keeps both SQLite databases open while the loaded `better_sqlite3.node`
+locks the extension folder. Because the purge is normally started *from a
+terminal inside that very IDE*, closing every window first is impossible - which
+is why the flow used to end with "close all windows and run me again".
+
+`clean-local-data.ps1` now:
+
+1. deletes everything that is not locked,
+2. writes the rest to a manifest in `%TEMP%\ChatWizard-purge\purge-<target>.json`,
+3. starts `scripts/purge-agent.ps1` in its own hidden console.
+
+The agent polls the IDE processes and only deletes once they are gone - and have
+stayed gone for a settle period, so a *Reload Window* (extension host restart,
+IDE still alive) can never remove a database the fresh extension host just
+re-created. It then deletes the queued paths, puts `vscode-host-runtime.json`
+back and exits. Every step lands in `%TEMP%\ChatWizard-purge\purge-<target>.log`,
+and because the manifest shrinks as paths disappear, a killed agent or a timeout
+(30 minutes by default) just means the next run continues where the previous one
+stopped.
+
+With `-RestartIde` (or `npm run clean:data:vscode:restart`) the agent also closes
+the IDE itself - graceful `CloseMainWindow`, force-kill after 25 s - and reopens
+it on the same folder: the complete "delete, reload, continue" without any
+interaction. The exit code is `0` both when the purge finished and when it was
+queued; `4` means nothing could be queued (`-NoDefer`) or the agent timed out.
+
+Extension folders are deleted only while `extensions.json` does **not** list them:
+right after a fresh install the new `veverke.chatwizard-<version>` folder is a
+live installation and must survive, while an older version left behind by a
+failed uninstall must not.
 
 VS Code's own `state.vscdb` (globalState: model-download consent, KB category
 cache, UI preferences) is deliberately **not** touched — it is shared with every

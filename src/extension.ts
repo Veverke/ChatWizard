@@ -2119,19 +2119,22 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
             savePins();
         })
     );
+    // Reveals the file behind a session in the OS file explorer, with that file
+    // selected. Archived sessions no longer have a source file, so the
+    // ChatWizard archive copy is revealed instead. Shared by the Sessions tree
+    // context menu and the chat reader's metadata header link.
+    const revealSessionFile = async (sessionId: string, filePath: string, archived: boolean): Promise<void> => {
+        const target = archived ? (await archive.findAnySource(sessionId))?.filePath : filePath;
+        if (!target) {
+            vscode.window.showErrorMessage('Archived file not found in the ChatWizard archive.');
+            return;
+        }
+        await vscode.commands.executeCommand('revealFileInOS', vscode.Uri.file(target));
+    };
+    SessionWebviewPanel._revealSessionFile = revealSessionFile;
     context.subscriptions.push(
         vscode.commands.registerCommand('chatwizard.revealSessionInExplorer', async (item: SessionTreeItem) => {
-            if (item.summary.archived) {
-                // Original source file has been deleted — reveal the JSON copy in the ChatWizard archive.
-                const entry = await archive.findAnySource(item.summary.id);
-                if (!entry) {
-                    vscode.window.showErrorMessage('Archived file not found in the ChatWizard archive.');
-                    return;
-                }
-                vscode.commands.executeCommand('revealFileInOS', vscode.Uri.file(entry.filePath));
-            } else {
-                vscode.commands.executeCommand('revealFileInOS', vscode.Uri.file(item.summary.filePath));
-            }
+            await revealSessionFile(item.summary.id, item.summary.filePath, !!item.summary.archived);
         })
     );
     context.subscriptions.push(

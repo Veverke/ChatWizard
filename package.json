@@ -1294,7 +1294,7 @@
         },
         {
           "command": "chatwizard.revealSessionInExplorer",
-          "when": "viewItem == session || viewItem == session.pinned || viewItem == session.archived || viewItem == session.userArchived",
+          "when": "viewItem =~ /^session($|\\.)/",
           "group": "3_reveal@1"
         },
         {
@@ -2404,6 +2404,8 @@
     "build:install:cursor": "powershell -ExecutionPolicy Bypass -File scripts/build-and-install.ps1 -Target cursor",
     "clean:data:vscode": "powershell -ExecutionPolicy Bypass -File scripts/clean-local-data.ps1 -Target vscode",
     "clean:data:cursor": "powershell -ExecutionPolicy Bypass -File scripts/clean-local-data.ps1 -Target cursor",
+    "clean:data:vscode:restart": "powershell -ExecutionPolicy Bypass -File scripts/clean-local-data.ps1 -Target vscode -RestartIde",
+    "clean:data:cursor:restart": "powershell -ExecutionPolicy Bypass -File scripts/clean-local-data.ps1 -Target cursor -RestartIde",
     "install:stable": "code --install-extension chatwizard-win32-x64.vsix --force",
     "install:insiders": "code-insiders --install-extension chatwizard-win32-x64.vsix --force"
   },

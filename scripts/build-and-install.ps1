@@ -20,10 +20,12 @@
     4. Installs that VSIX into the chosen IDE with --force.
     5. Prints instructions to reload the window.
 
-  NOTE: files held open by a running IDE cannot be deleted on Windows. Close every
-  window of the target IDE for a complete purge; when a path stays locked this
-  script warns, finishes the install anyway, and asks you to run
-  `npm run clean:data:<target>` afterwards.
+  NOTE: files held open by a running IDE cannot be deleted on Windows. The purge
+  step therefore deletes what it can and hands the rest to
+  scripts/purge-agent.ps1, which finishes the job as soon as the IDE exits - so
+  this script no longer ends with "close every window and run clean:data".
+  Add -RestartIde to have that agent close the IDE, purge and reopen it on the
+  repository folder (fully unattended).
 
 .PARAMETER Target
   Which IDE to install into: 'vscode' (default) or 'cursor'.
@@ -38,12 +40,17 @@
   Purge the extension's own data but keep the cross-IDE shared cache
   (%LOCALAPPDATA%\ChatWizard) with its SQLite databases.
 
+.PARAMETER RestartIde
+  Queue the leftover purge to the background agent, which closes the target IDE,
+  removes the locked files and reopens the IDE on this repository.
+
 .PARAMETER SkipUninstall
   Do not uninstall the currently installed version first.
 
 .EXAMPLE
   .\scripts\build-and-install.ps1
   .\scripts\build-and-install.ps1 -Target cursor
+  .\scripts\build-and-install.ps1 -Target vscode -RestartIde
   .\scripts\build-and-install.ps1 -Target vscode -Platform linux-x64
   .\scripts\build-and-install.ps1 -KeepSharedCache
 #>
@@ -57,6 +64,8 @@ param(
     [switch]$KeepData,
 
     [switch]$KeepSharedCache,
+
+    [switch]$RestartIde,
 
     [switch]$SkipUninstall
 )
@@ -164,9 +173,16 @@ if ($KeepData) {
     $cleanScript = Join-Path $PSScriptRoot 'clean-local-data.ps1'
     $cleanArgs = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $cleanScript, '-Target', $Target)
     if ($KeepSharedCache) { $cleanArgs += '-KeepSharedCache' }
+    if ($RestartIde) {
+        $cleanArgs += '-RestartIde'
+        $cleanArgs += @('-ReopenFolder', $root)
+    }
     & powershell.exe @cleanArgs
-    if ($LASTEXITCODE -ne 0) {
-        Write-Warning ("Local data cleanup could not delete every path (exit {0}). Close all {1} windows and run 'npm run clean:data:{1}' to finish the purge." -f $LASTEXITCODE, $Target)
+
+    if ($LASTEXITCODE -eq 4) {
+        Write-Warning ("Local data cleanup could not delete every path (exit 4). Close all $Target windows and run 'npm run clean:data:$Target' to finish the purge.")
+    } elseif ($LASTEXITCODE -ne 0) {
+        Write-Warning ("Local data cleanup failed (exit $LASTEXITCODE) - see the output above.")
     }
 }
 

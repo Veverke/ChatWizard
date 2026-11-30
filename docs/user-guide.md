@@ -484,7 +484,7 @@ Right-click any session for the full action menu:
 | Export Session to Markdown | Save this session as a `.md` file |
 | Export Selected… | Export the current multi-selection |
 | Inject as Context… | Export the session and open a new Copilot Chat pre-filled with it |
-| Reveal in Explorer | Show the source file in the VS Code Explorer |
+| Reveal in Explorer | Open the file's folder in your OS file explorer, with the source file selected |
 | Archive Session | Force an immediate archive snapshot |
 | Delete Archived Session | Remove the archive copy (the live session is unaffected) |
 | Add Tag… / Remove Tag… | Attach or remove freeform labels |
@@ -504,7 +504,7 @@ Click any session to open it in the **session reader** — a syntax-highlighted,
 
 ### Reader Layout
 
-- **Header** — source badge, title, workspace, date, model, message count, token estimate, status chip, tag chips, AI summary, and — when something was removed — `Removed: N turns` plus an **original full conversation** link.
+- **Header** — source badge, title, workspace, date, model, message count, token estimate, status chip, tag chips, AI summary, and — when something was removed — `Removed: N turns` plus an **original full conversation** link. It ends with a **📂 Reveal in Explorer** link that opens the folder holding the session file, with that file already selected (for an archived session the ChatWizard archive copy is revealed instead) — the reader's twin of the Sessions view's right-click action.
 - **Entities row** — always-visible `Entities [type] [entity]` dropdowns (see [Entities Row](#entities-row)).
 - **Transcript** — prompts and responses with role labels (`You` / `Copilot`, `Claude`, …), timestamps and syntax-highlighted code blocks.
 - **Per-response Commands chip** — after every response whose turn executed something, a collapsed **Commands** chip (*2 git cmds · 4 terminal cmds · 3 tool calls · 1 failed*) expands into the executed Git / terminal commands, LLM tool calls, file changes and errors (see [Commands Chip](#commands-chip)).
