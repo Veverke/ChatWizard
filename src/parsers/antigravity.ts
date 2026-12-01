@@ -2,9 +2,29 @@
 
 import * as fs from 'fs';
 import * as path from 'path';
-import { Session, Message, ParseResult } from '../types/index';
+import {
+    Session,
+    Message,
+    MessageBlock,
+    MessageCommandBlock,
+    MessageFileEditBlock,
+    ParseResult,
+} from '../types/index';
 import { extractCodeBlocks } from './claude';
 import { AntigravityConversationInfo, AntigravityJsonConversationInfo } from '../types/index';
+import {
+    classifyAgentTool,
+    extractCommands,
+    extractFilePath,
+    extractPatch,
+    extractSearchReplace,
+    fileOperationOf,
+} from './agentToolMapping';
+import {
+    buildSearchReplaceDiff,
+    countPatchLines,
+    countSearchReplaceLines,
+} from '../logs/diffText';
 
 /** Maximum characters to keep in a title derived from the first user message. */
 const MAX_TITLE_CHARS = 120;
@@ -49,6 +69,63 @@ function extractUserRequestText(content: string): string {
  */
 function stripTruncationMarker(text: string): string {
     return text.replace(/<truncated \d+ bytes>\s*$/, '').trimEnd();
+}
+
+/**
+ * Blocks for one Antigravity `tool_calls` entry.
+ *
+ * `overview.txt` records `view_file`, `edit_file`, `EXECUTE_COMMAND`, … — the same
+ * shape as every other agent's tool call, so the shared vocabulary classifies it
+ * and the Commands view finally has coverage for Antigravity (it had none: the
+ * parser only ever read user prompts and assistant prose).
+ */
+function blocksFromToolCall(
+    name: string,
+    args: Record<string, unknown> | undefined
+): MessageBlock[] {
+    const kind = classifyAgentTool(name);
+    if (kind === 'command') {
+        return extractCommands(args).map((commandText): MessageBlock => {
+            const block: MessageCommandBlock = { kind: 'command', commandText, toolId: name };
+            return block;
+        });
+    }
+
+    if (kind === 'fileOp' || kind === 'diff') {
+        const filePath = extractFilePath(args) ?? '(unknown)';
+        const block: MessageFileEditBlock = {
+            kind: 'fileEdit',
+            operation: kind === 'diff' ? 'patch' : fileOperationOf(name),
+            filePath,
+            toolId: name,
+        };
+        const payload = extractPatch(args);
+        if (payload) {
+            block.diffText = payload;
+            const counts = countPatchLines(payload);
+            block.addedLines = counts.added;
+            block.removedLines = counts.removed;
+        } else {
+            const searchReplace = extractSearchReplace(args);
+            if (searchReplace && (searchReplace.search.length > 0 || searchReplace.replace.length > 0)) {
+                block.diffText = buildSearchReplaceDiff(filePath, searchReplace.search, searchReplace.replace);
+                const counts = countSearchReplaceLines(searchReplace.search, searchReplace.replace);
+                block.addedLines = counts.added;
+                block.removedLines = counts.removed;
+            }
+        }
+        return [block];
+    }
+
+    let pretty: string | undefined;
+    try {
+        pretty = args ? JSON.stringify(args, null, 2) : undefined;
+    } catch {
+        pretty = undefined;
+    }
+    const block: MessageBlock = { kind: 'tool', toolId: name, label: name };
+    if (pretty) { (block as { input?: string }).input = pretty; }
+    return [block];
 }
 
 export function parseAntigravityConversation(info: AntigravityConversationInfo): ParseResult {
@@ -126,16 +203,28 @@ export function parseAntigravityConversation(info: AntigravityConversationInfo):
             if (!title) {
                 title = text.slice(0, MAX_TITLE_CHARS).replace(/\s+/g, ' ').trim();
             }
-        } else if (source === 'MODEL' && type === 'PLANNER_RESPONSE' && content) {
+        } else if (source === 'MODEL' && type === 'PLANNER_RESPONSE') {
             // Only include model steps that carry narrative text; tool-only steps are skipped.
-            const text = stripTruncationMarker(content.trim());
-            if (!text) { continue; }
+            const text = stripTruncationMarker((content ?? '').trim());
+
+            const blocks: MessageBlock[] = [];
+            for (const call of Array.isArray(step.tool_calls) ? step.tool_calls : []) {
+                const toolName = typeof call?.name === 'string' ? call.name : '';
+                if (!toolName) { continue; }
+                blocks.push(...blocksFromToolCall(toolName, call?.args));
+            }
+
+            // A planning step that only ran tools still produced real actions — it
+            // must exist as a message so the reader and the Commands view agree on
+            // the numbering (the chip-only-turn class of bug in reverse).
+            if (!text && blocks.length === 0) { continue; }
 
             const codeBlocks = extractCodeBlocks(text, conversationId, msgIndex);
             messages.push({
                 id: `${conversationId}-${msgIndex}`,
                 role: 'assistant',
                 content: text,
+                blocks,
                 codeBlocks,
                 timestamp: created_at,
             });

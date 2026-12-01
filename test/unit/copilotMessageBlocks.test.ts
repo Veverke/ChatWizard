@@ -137,24 +137,26 @@ suite('parseCopilotSession — reasoning / tool / notice blocks', () => {
         assert.strictEqual(messages[1].role, 'assistant');
         assert.strictEqual(messages[1].content, '', 'prose stays empty');
         const kinds = blocksOf(messages[1]).map((block) => block.kind);
-        assert.deepStrictEqual(kinds, ['thinking', 'tool']);
+        // Phase A: `copilot_createFile` is a structured file mutation, so it becomes
+        // a `fileEdit` block instead of a generic tool chip (design §5.1).
+        assert.deepStrictEqual(kinds, ['thinking', 'fileEdit']);
+        const edit = blocksOf(messages[1])[1] as {
+            operation: string; filePath: string; toolId?: string;
+        };
+        assert.strictEqual(edit.operation, 'create');
+        assert.strictEqual(edit.filePath, 'src/app/container.ts');
+        assert.strictEqual(edit.toolId, 'copilot_createFile');
     });
 
     test('captures tool arguments, label and status', () => {
         const messages = parse([
             snapshotLine('s4'),
-            turnLine('r1', 1705400005000, 'run the tests', [
+            turnLine('r1', 1705400005000, 'plan the work', [
                 toolPart({
-                    toolId: 'run_in_terminal',
-                    invocation: 'Running npm test',
-                    past: 'Ran npm test',
-                    args: { command: 'npm test' },
-                    extra: {
-                        toolSpecificData: {
-                            kind: 'terminal',
-                            commandLine: { original: 'npm test' },
-                        },
-                    },
+                    toolId: 'manage_todo_list',
+                    invocation: 'Updating the todo list',
+                    past: 'Updated the todo list',
+                    args: { items: ['one', 'two'] },
                 }),
             ]),
         ]);
@@ -162,16 +164,51 @@ suite('parseCopilotSession — reasoning / tool / notice blocks', () => {
         const tool = blocksOf(messages[1]).find((block) => block.kind === 'tool');
         assert.ok(tool, 'expected a tool block');
         const typed = tool as {
-            toolId: string; label: string; status?: string; input?: string; result?: string;
+            toolId: string; label: string; status?: string; input?: string;
         };
-        assert.strictEqual(typed.toolId, 'run_in_terminal');
-        assert.strictEqual(typed.label, 'Ran npm test');
+        assert.strictEqual(typed.toolId, 'manage_todo_list');
+        assert.strictEqual(typed.label, 'Updated the todo list');
         assert.strictEqual(typed.status, 'ok');
-        assert.ok(typed.input?.includes('"command": "npm test"'), 'arguments are captured');
-        assert.strictEqual(typed.result, 'npm test');
+        assert.ok(typed.input?.includes('"one"'), 'arguments are captured');
     });
 
-    test('marks failed tool calls with the error text', () => {
+    test('a terminal tool call becomes a command block with its command text', () => {
+        const messages = parse([
+            snapshotLine('s4b'),
+            turnLine('r1', 1705400005000, 'run the tests', [
+                toolPart({
+                    toolId: 'run_in_terminal',
+                    invocation: 'Running npm test',
+                    past: 'Ran npm test',
+                    args: { command: 'npm test', cwd: 'c:\\repo' },
+                    extra: {
+                        toolSpecificData: {
+                            kind: 'terminal',
+                            commandLine: { original: 'npm test' },
+                            terminalToolSessionId: '7b3a4f9e-0000-4000-8000-000000000000',
+                        },
+                        isComplete: false,
+                    },
+                }),
+            ]),
+        ]);
+
+        const command = blocksOf(messages[1]).find((block) => block.kind === 'command') as {
+            commandText: string; cwd?: string; toolId?: string; exitCode?: number;
+        };
+        assert.ok(command, 'expected a command block');
+        assert.strictEqual(command.commandText, 'npm test');
+        assert.strictEqual(command.cwd, 'c:\\repo');
+        assert.strictEqual(command.toolId, 'run_in_terminal');
+        assert.strictEqual(command.exitCode, undefined, 'no fake exit code before the notification');
+        assert.strictEqual(
+            blocksOf(messages[1]).some((block) => block.kind === 'tool'),
+            false,
+            'a command is not also a generic tool chip'
+        );
+    });
+
+    test('marks failed commands with the error text from the invocation', () => {
         const messages = parse([
             snapshotLine('s5'),
             turnLine('r1', 1705400005000, 'build', [
@@ -185,11 +222,11 @@ suite('parseCopilotSession — reasoning / tool / notice blocks', () => {
             ]),
         ]);
 
-        const tool = blocksOf(messages[1]).find((block) => block.kind === 'tool') as {
-            status?: string; error?: string;
+        const command = blocksOf(messages[1]).find((block) => block.kind === 'command') as {
+            commandText: string; errorText?: string;
         };
-        assert.strictEqual(tool.status, 'error');
-        assert.strictEqual(tool.error, 'exit code 1');
+        assert.strictEqual(command.commandText, 'npm run build');
+        assert.strictEqual(command.errorText, 'exit code 1');
     });
 
     test('captures request-level failures as error notices', () => {
@@ -286,11 +323,11 @@ suite('parseCopilotSession — reasoning / tool / notice blocks', () => {
     });
 
     test('marks a capped tool payload as truncated so the header can say so', () => {
-        const huge = { filePath: 'src/a.ts', content: 'x'.repeat(20_000) };
+        const huge = { items: ['x'.repeat(20_000)] };
         const messages = parse([
             snapshotLine('s12'),
-            turnLine('r1', 1705400005000, 'big write', [
-                toolPart({ toolId: 'copilot_createFile', invocation: 'Creating', past: 'Created', args: huge }),
+            turnLine('r1', 1705400005000, 'big plan', [
+                toolPart({ toolId: 'manage_todo_list', invocation: 'Planning', past: 'Planned', args: huge }),
             ]),
         ]);
 
@@ -306,7 +343,7 @@ suite('parseCopilotSession — reasoning / tool / notice blocks', () => {
         const messages = parse([
             snapshotLine('s13'),
             turnLine('r1', 1705400005000, 'small', [
-                toolPart({ toolId: 'run_in_terminal', invocation: 'Running', past: 'Ran', args: { command: 'npm test' } }),
+                toolPart({ toolId: 'manage_todo_list', invocation: 'Planning', past: 'Planned', args: { items: ['a'] } }),
             ]),
         ]);
         const tool = blocksOf(messages[1]).find((block) => block.kind === 'tool') as { truncated?: boolean };
@@ -318,10 +355,10 @@ suite('parseCopilotSession — reasoning / tool / notice blocks', () => {
             snapshotLine('s14'),
             turnLine('r1', 1705400005000, 'cap it', [
                 toolPart({
-                    toolId: 'copilot_createFile',
-                    invocation: 'Creating',
-                    past: 'Created',
-                    args: { content: 'y'.repeat(5_000) },
+                    toolId: 'manage_todo_list',
+                    invocation: 'Planning',
+                    past: 'Planned',
+                    args: { items: ['y'.repeat(5_000)] },
                 }),
             ]),
         ]);

@@ -34,8 +34,19 @@ import {
 
 export const LOG_EVENTS_DB_FILENAME = 'chatwizard-log-events.db';
 
-/** Bump when the agent_events schema changes in a non-backward-compatible way. */
-export const LOG_SCHEMA_VERSION = 1;
+/**
+ * Bump when the agent_events schema — **or the event-id format** — changes in a
+ * non-backward-compatible way.
+ *
+ * v2: the Commands view switched from six per-tool adapters to one projector
+ * over `Session.messages[].blocks`, which changed every event id from
+ * `:t{requestIndex}:i{itemIndex}:cmd` to `:m{messageIndex}:i{blockIndex}:command`
+ * (design §6.1). Old rows would otherwise linger next to the new ones, so the
+ * `user_version` guard performs the one-time `DELETE` for us: a lower version
+ * drops and recreates `agent_events`, then the store refills from the sessions
+ * already in the index.
+ */
+export const LOG_SCHEMA_VERSION = 2;
 
 /** Hard cap on rows returned by a single getEvents() query. */
 export const MAX_EVENTS_PER_QUERY = 5000;

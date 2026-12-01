@@ -120,10 +120,6 @@ import {
     showEventWebview,
     registerDiffViewer,
     openVisualDiff,
-    CopilotLogHarvester,
-    ClineLogHarvester,
-    AiderLogHarvester,
-    WindsurfLogHarvester,
     resolveWorkspaceScope,
 } from './logs';
 import * as path from 'path';
@@ -330,14 +326,14 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
         SessionWebviewPanel._logService = logService;
     }
 
-    // ── Watch-logs Phase 2/3: Copilot + Cline adapters + panels ───────────
-    // The Copilot adapter replays each session's JSONL (the file the watcher
-    // already parses for chat) into normalized CommandEvent/ToolCallEvent/
-    // DiffEvent/… rows. The Cline adapter does the same for Cline/Roo Code
-    // `ui_messages.json` task files. Both hook the session index's typed
-    // events so initial indexing *and* live rewrites/removals keep the event
-    // store in sync with zero extra watching. Phase 3 adds the Unified
-    // Timeline + Diff Explorer panels on top of the same store.
+    // ── Commands view: one pipeline, fed by the session index ──────────────
+    // Every Commands source is the chat artifact itself, so the Commands view
+    // never reads a file of its own: it subscribes to the session index's typed
+    // events and *projects* the Session the index already parsed
+    // (`LogService.ingestSession` → `projectSessionToEvents`). Initial indexing
+    // and live rewrites/removals therefore keep `agent_events` in sync with
+    // zero extra watching, and the reader and the Commands view share one
+    // message numbering by construction.
     if (logService) {
         try {
             /**
@@ -406,34 +402,52 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
             context.subscriptions.push({
                 dispose: () => { if (refreshTimer) { clearTimeout(refreshTimer); } },
             });
-            const logHarvester = new CopilotLogHarvester(logService);
-            logHarvester.onEventsChanged = refreshLogPanels;
-            const clineLogHarvester = new ClineLogHarvester(logService);
-            clineLogHarvester.onEventsChanged = refreshLogPanels;
-            const aiderLogHarvester = new AiderLogHarvester(logService);
-            aiderLogHarvester.onEventsChanged = refreshLogPanels;
-            const windsurfLogHarvester = new WindsurfLogHarvester(logService);
-            windsurfLogHarvester.onEventsChanged = refreshLogPanels;
+            /**
+             * Project one parsed session into the Commands-view store.
+             *
+             * This is the whole ingest path: the session index hands over the
+             * Session it already parsed (the same object the reader renders), and
+             * `LogService.ingestSession` turns its `blocks` into events. No chat
+             * artifact is read twice, and no format is interpreted twice — which
+             * is what kept the Commands view and the reader in sync for Copilot
+             * and broke them for everything else.
+             */
+            const ingestSessionIntoLedger = (session: Session): void => {
+                const result = logService.ingestSession(session);
+                if (result.errors.length > 0) {
+                    createLogger().withContext('WatchLogs')
+                        .warn('session %s: %d projection issue(s): %s',
+                            session.id, result.errors.length, result.errors[0]);
+                }
+                // No title stamp needed: the projection already writes the session's
+                // current title onto every row it inserts, so re-reading the rows
+                // after each ingest would only add a query + a write per session to
+                // the startup burst. `stampSessionTitle` stays for renames of a
+                // session that is no longer re-parsed.
+                refreshLogPanels();
+            };
             const sessionEventListener = index.addTypedChangeListener((event) => {
                 try {
-                    logHarvester.handleIndexEvent(event);
-                } catch {
+                    switch (event.type) {
+                        case 'upsert':
+                            ingestSessionIntoLedger(event.session);
+                            break;
+                        case 'batch':
+                            for (const session of event.sessions) {
+                                ingestSessionIntoLedger(session);
+                            }
+                            break;
+                        case 'remove':
+                            logService.removeEventsForSession(event.sessionId);
+                            refreshLogPanels();
+                            break;
+                        default:
+                            break;
+                    }
+                } catch (err) {
                     // Log harvesting must never break session indexing.
-                }
-                try {
-                    clineLogHarvester.handleIndexEvent(event);
-                } catch {
-                    // Log harvesting must never break session indexing.
-                }
-                try {
-                    aiderLogHarvester.handleIndexEvent(event);
-                } catch {
-                    // Log harvesting must never break session indexing.
-                }
-                try {
-                    windsurfLogHarvester.handleIndexEvent(event);
-                } catch {
-                    // Log harvesting must never break session indexing.
+                    createLogger().withContext('WatchLogs')
+                        .warn('session projection failed: %s', err);
                 }
             });
             context.subscriptions.push(sessionEventListener);

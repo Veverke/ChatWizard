@@ -1,6 +1,7 @@
 # Design — one execution pipeline, not two
 
-**Status:** **approved 2026-11-30** (Q1–Q3 resolved in §7; implementation not started)
+**Status:** **implemented 2026-12-01** (Q1–Q3 resolved in §7; phases A–E landed — the six adapters
+and four harvesters are gone, `logs/projectSessionToEvents.ts` is the only producer of `agent_events`)
 **Scope:** the `logs/` ("Commands view") layer and its relationship to `parsers/` + `Session`
 **Decisions of record:** §7 (all resolved) · §12 (only genuinely open items)
 

@@ -4,15 +4,25 @@ import * as fs from 'fs';
 import * as path from 'path';
 import { Session, Message, CodeBlock, ParseResult, MessageRole, MessageBlock } from '../types/index';
 import { normalizeLanguage } from './claude';
+import { capMessageBlocks } from './blockPayload';
 import {
     BlockPayloadLimits,
+    commandBlockFromInvocation,
     confirmationPartToBlock,
+    editGroupOperation,
+    fileEditBlockFromEditGroup,
+    fileEditBlockFromInvocation,
+    isTerminalNotification,
     mcpPartToBlock,
+    parseCopilotToolInvocation,
+    parseTerminalNotification,
     progressPartToBlock,
     requestReferencesToBlock,
     requestResultToNotices,
+    terminalNotificationToBlock,
     textEditGroupContent,
     thinkingPartToBlock,
+    toolBlockFromInvocation,
     toolPartToBlock,
     turnProducesMessage,
 } from './copilotBlocks';
@@ -239,7 +249,10 @@ export function parseCopilotSession(
     // "[Terminal {uuid} notification: command completed…]"
     // These are internal housekeeping, NOT real user prompts. Suppress their user-message
     // but retain their AI response so it correctly follows the preceding real user turn.
-    const RE_TERMINAL_NOTIFICATION = /^\[Terminal [0-9a-f-]+ notification:/i;
+    // They are also the only place Copilot records a command's exit code, so they patch
+    // the `command` block created by the matching tool invocation (`terminalId`).
+    /** Terminal uuid → the `command` block waiting for its exit code. */
+    const pendingCommands = new Map<string, MessageBlock & { kind: 'command' }>();
 
     for (const turn of turns) {
         const userText = turn.message?.text ?? '';
@@ -247,7 +260,7 @@ export function parseCopilotSession(
         const timestampIso = timestampMs !== undefined ? msToIso(timestampMs) : undefined;
         const requestId = turn.requestId;
 
-        if (userText && !RE_TERMINAL_NOTIFICATION.test(userText)) {
+        if (userText && !isTerminalNotification(userText)) {
             const userMsgIndex = messages.length;
             messages.push({
                 id: requestId ?? `${sessionId}-${userMsgIndex}`,
@@ -268,6 +281,29 @@ export function parseCopilotSession(
         // so search, analytics and code-block extraction keep their semantics.
         const blocks: MessageBlock[] = [];
         const pushText = (text: string): void => { blocks.push({ kind: 'text', text }); };
+
+        // A terminal-notification turn is housekeeping: it carries the exit code of
+        // a command an earlier turn started. Patch the matching `command` block (or
+        // record a `terminal` notice when nothing matches) — no user message exists
+        // for these turns, and the parser does the whole correlation so the
+        // projector needs no session-wide state.
+        if (isTerminalNotification(userText)) {
+            const notification = parseTerminalNotification(userText);
+            if (notification) {
+                const pending = pendingCommands.get(notification.terminalId);
+                if (pending) {
+                    pending.exitCode = notification.exitCode;
+                    pending.completedAt = pending.completedAt ?? timestampIso;
+                    if (notification.exitCode !== undefined && notification.exitCode !== 0) {
+                        pending.errorText = pending.errorText
+                            ?? `command failed with exit code ${notification.exitCode}`;
+                    }
+                } else {
+                    blocks.push(terminalNotificationToBlock(notification));
+                }
+            }
+        }
+
         for (let ri = 0; ri < responseItems.length; ri++) {
             const item = responseItems[ri];
             if (typeof item.value === 'string' && !item.kind) {
@@ -293,6 +329,14 @@ export function parseCopilotSession(
                         }
                     }
                 }
+                // Both: the fenced code stays in the prose (content parity) *and*
+                // a `fileEdit` block carries the raw edits so the Diff Explorer can
+                // render the change — the block is the single record of the edit.
+                const fileEdit = fileEditBlockFromEditGroup(
+                    item as Record<string, unknown>,
+                    editGroupOperation((item as Record<string, unknown>)['value'])
+                );
+                if (fileEdit) { blocks.push(fileEdit); }
                 continue;
             }
             if (item.kind === 'inlineReference') {
@@ -326,8 +370,42 @@ export function parseCopilotSession(
                 continue;
             }
             if (item.kind === 'toolInvocationSerialized') {
-                const block = toolPartToBlock(item, options);
-                if (block) { blocks.push(block); }
+                // One invocation → exactly one block kind: a `command` for shell
+                // tools, a `fileEdit` for file mutations/patches, a `tool` block
+                // otherwise. The Commands view projects the block, so the
+                // classification happens here — once.
+                const invocation = parseCopilotToolInvocation(item);
+                if (!invocation) {
+                    // Keep the generic chip (a label with no arguments) so an
+                    // unparsable invocation is still visible, exactly as before.
+                    const fallback = toolPartToBlock(item, options);
+                    if (fallback) { blocks.push(fallback); }
+                    continue;
+                }
+
+                if (invocation.kind === 'command') {
+                    const command = commandBlockFromInvocation(invocation, options);
+                    if (command) {
+                        blocks.push(command);
+                        if (invocation.correlationId) {
+                            pendingCommands.set(invocation.correlationId, command);
+                        }
+                        continue;
+                    }
+                    // No command text could be recovered — fall back to the chip.
+                    blocks.push(toolBlockFromInvocation(invocation, options));
+                    continue;
+                }
+
+                if (invocation.kind === 'fileOp' || invocation.kind === 'diff') {
+                    const fileEdit = fileEditBlockFromInvocation(invocation);
+                    if (fileEdit) {
+                        blocks.push(fileEdit);
+                        continue;
+                    }
+                }
+
+                blocks.push(toolBlockFromInvocation(invocation, options));
                 continue;
             }
             if (item.kind === 'confirmation') {
@@ -378,15 +456,17 @@ export function parseCopilotSession(
         }
 
         // Emit the assistant turn whenever there is anything to show — prose *or*
-        // chips. The rule lives in `turnProducesMessage` so the Commands view's log
-        // adapter numbers messages identically (it stamps `LogEvent.messageIndex`).
+        // chips. The rule lives in `turnProducesMessage` so the Commands view
+        // numbers messages identically (it stamps `LogEvent.messageIndex`).
         if (turnProducesMessage(responseItems, turn.result, turn.contentReferences, options)) {
             const asstMsgIndex = messages.length;
             messages.push({
                 id: `${requestId ?? sessionId}-response`,
                 role: 'assistant' as MessageRole,
                 content: aiText,
-                blocks,
+                // One message's block JSON is bounded too (§6.3) — per-payload caps
+                // alone do not stop a turn with dozens of tool calls.
+                blocks: capMessageBlocks(blocks, options),
                 codeBlocks: extractCodeBlocks(aiText, sessionId, asstMsgIndex),
                 timestamp: timestampIso,
             });

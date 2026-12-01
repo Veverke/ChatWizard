@@ -2034,13 +2034,13 @@
             "default": "",
             "pattern": "^(\\d{4}-\\d{2}-\\d{2})?$",
             "patternErrorMessage": "Use YYYY-MM-DD format, e.g. 2025-01-01, or leave empty for no date limit.",
-            "description": "Only load sessions created on or after this date (YYYY-MM-DD). Leave empty to load all sessions regardless of date."
+            "description": "Only load sessions created on or after this date (YYYY-MM-DD). Leave empty to load all sessions regardless of date. This also bounds the Commands view: its rows are projected from the loaded sessions, so an excluded chat contributes no commands, tool calls or diffs."
           },
           "chatwizard.maxSessions": {
             "type": "integer",
             "default": 0,
             "minimum": 0,
-            "description": "Maximum number of sessions to load. When set to a value greater than 0, only the N most recently updated sessions are kept after all other filters are applied. Set to 0 for no limit."
+            "description": "Maximum number of sessions to load. When set to a value greater than 0, only the N most recently updated sessions are kept after all other filters are applied. Set to 0 for no limit. This also bounds the Commands view, which is projected from the loaded sessions, so its counts always match the chats you can see."
           },
           "chatwizard.maxLineLengthChars": {
             "type": "integer",

@@ -22,8 +22,37 @@
 
 import * as fs from 'fs';
 import * as path from 'path';
-import { CodeBlock, Message, ParseResult, Session } from '../types/index';
+import {
+    CodeBlock,
+    Message,
+    MessageBlock,
+    MessageCommandBlock,
+    MessageFileEditBlock,
+    ParseResult,
+    Session,
+} from '../types/index';
 import { extractCodeBlocks } from './copilot';
+import {
+    capOutput,
+    classifyAgentTool,
+    extractCommands,
+    extractCwd,
+    extractFilePath,
+    extractPatch,
+    extractSearchReplace,
+    extractShell,
+    fileOperationOf,
+    resultToText,
+} from './agentToolMapping';
+import {
+    buildSearchReplaceDiff,
+    countPatchLines,
+    countSearchReplaceLines,
+} from '../logs/diffText';
+import { capMessageBlocks, capPayload } from './blockPayload';
+
+/** Cap on the stdout/stderr summary attached to a command block. */
+const MAX_OUTPUT_CHARS = 4_000;
 
 /** Maximum transcript size (bytes) read in one go. */
 const MAX_FILE_BYTES = 50 * 1024 * 1024; // 50 MB
@@ -264,7 +293,103 @@ function contentToText(value: unknown): string {
 }
 
 /**
+ * Blocks for one agent-host tool invocation.
+ *
+ * `events.jsonl` names tools the same way Cline 4.x does (`run_in_terminal`,
+ * `create_file`, …), so the shared vocabulary decides the block kind — exactly
+ * once, for both the reader and the Commands view.
+ */
+function blocksFromInvocation(
+    toolName: string,
+    input: unknown,
+    cwd?: string
+): MessageBlock[] {
+    const kind = classifyAgentTool(toolName);
+    const blocks: MessageBlock[] = [];
+
+    if (kind === 'command') {
+        const commandCwd = extractCwd(input) ?? cwd;
+        const shell = extractShell(input);
+        for (const commandText of extractCommands(input)) {
+            const block: MessageCommandBlock = { kind: 'command', commandText, toolId: toolName };
+            if (commandCwd) { block.cwd = commandCwd; }
+            if (shell) { block.shell = shell; }
+            blocks.push(block);
+        }
+        return blocks;
+    }
+
+    if (kind === 'fileOp' || kind === 'diff') {
+        const filePath = extractFilePath(input) ?? '(unknown)';
+        const block: MessageFileEditBlock = {
+            kind: 'fileEdit',
+            operation: kind === 'diff' ? 'patch' : fileOperationOf(toolName),
+            filePath,
+            toolId: toolName,
+        };
+        const payload = extractPatch(input);
+        if (payload) {
+            block.diffText = payload;
+            const counts = countPatchLines(payload);
+            block.addedLines = counts.added;
+            block.removedLines = counts.removed;
+        } else {
+            const searchReplace = extractSearchReplace(input);
+            if (searchReplace && (searchReplace.search.length > 0 || searchReplace.replace.length > 0)) {
+                block.diffText = buildSearchReplaceDiff(filePath, searchReplace.search, searchReplace.replace);
+                const counts = countSearchReplaceLines(searchReplace.search, searchReplace.replace);
+                block.addedLines = counts.added;
+                block.removedLines = counts.removed;
+            }
+        }
+        blocks.push(block);
+        return blocks;
+    }
+
+    const args = input !== null && typeof input === 'object' && !Array.isArray(input)
+        ? input as Record<string, unknown>
+        : undefined;
+    let pretty: string | undefined;
+    try {
+        pretty = args ? JSON.stringify(args, null, 2) : undefined;
+    } catch {
+        pretty = undefined;
+    }
+    const capped = capPayload(pretty);
+    const block: MessageBlock = { kind: 'tool', toolId: toolName, label: toolName };
+    if (capped.text) {
+        (block as { input?: string }).input = capped.text;
+        if (capped.truncated) { (block as { truncated?: boolean }).truncated = true; }
+    }
+    blocks.push(block);
+    return blocks;
+}
+
+/** Attach a `tool.execution_complete` outcome to the blocks it produced. */
+function applyCompletion(blocks: MessageBlock[], success: boolean | undefined, output: string | undefined): void {
+    const commands = blocks.filter((block): block is MessageCommandBlock => block.kind === 'command');
+    for (const command of commands) {
+        if (success !== undefined) { command.exitCode = success ? 0 : 1; }
+        if (output) {
+            if (success === false) { command.errorText = command.errorText ?? output; }
+            else { command.output = command.output ?? output; }
+        }
+    }
+    if (commands.length > 0) { return; }
+    for (const block of blocks) {
+        if (block.kind !== 'tool') { continue; }
+        if (success !== undefined) { block.status = success ? 'ok' : 'error'; }
+        if (output) {
+            if (success === false) { block.error = block.error ?? output; }
+            else { block.result = block.result ?? output; }
+        }
+    }
+}
+/**
  * Reads a Copilot agent-host session directory and returns a `ParseResult`.
+
+
+
  *
  * @param sessionDir  Absolute path of `…/session-state/<sessionId>`.
  * @param workspaceId Optional workspace id (defaults to the session's cwd).
@@ -318,6 +443,33 @@ export function parseCopilotAgentSession(sessionDir: string, workspaceId?: strin
     let firstTs: string | undefined;
     let lastTs: string | undefined;
 
+    /** `toolCallId` → the blocks that invocation produced (for the completion). */
+    const blocksByCallId = new Map<string, MessageBlock[]>();
+    /** The assistant message currently receiving tool activity. */
+    let currentAssistant: Message | undefined;
+
+    const ensureAssistant = (timestamp: string | undefined): Message => {
+        if (currentAssistant) { return currentAssistant; }
+        const messageIndex = messages.length;
+        const message: Message = {
+            id: `${sessionId}-${messageIndex}`,
+            role: 'assistant',
+            content: '',
+            blocks: [],
+            codeBlocks: [] as CodeBlock[],
+            timestamp,
+        };
+        messages.push(message);
+        currentAssistant = message;
+        return message;
+    };
+
+    const appendBlocks = (produced: MessageBlock[], timestamp: string | undefined): void => {
+        if (produced.length === 0) { return; }
+        const target = ensureAssistant(timestamp);
+        target.blocks = [...(target.blocks ?? []), ...produced];
+    };
+
     const lines = raw.split('\n');
     for (let i = 0; i < lines.length && i < MAX_EVENTS; i++) {
         const line = lines[i].trim();
@@ -353,6 +505,9 @@ export function parseCopilotAgentSession(sessionDir: string, workspaceId?: strin
             case 'user.message': {
                 const content = stripCopilotAgentPreamble(contentToText(data['content']));
                 if (!content) { break; }
+                // A real prompt closes the previous assistant turn: later tool
+                // activity belongs to the reply that follows this prompt.
+                currentAssistant = undefined;
                 const messageIndex = messages.length;
                 messages.push({
                     id: `${sessionId}-${messageIndex}`,
@@ -365,16 +520,57 @@ export function parseCopilotAgentSession(sessionDir: string, workspaceId?: strin
             }
             case 'assistant.message': {
                 const content = contentToText(data['content']).trim();
-                // Tool-only turns carry no text — skip them (same as Copilot/Claude).
-                if (!content) { break; }
+                const requests = Array.isArray(data['toolRequests'])
+                    ? data['toolRequests'] as Array<Record<string, unknown>>
+                    : [];
+
+                const blocks: MessageBlock[] = [];
+                if (content) { blocks.push({ kind: 'text', text: content }); }
+                for (const request of requests) {
+                    const toolName = typeof request['name'] === 'string' ? request['name'] : '';
+                    if (!toolName) { continue; }
+                    const produced = blocksFromInvocation(toolName, request['arguments'], meta['cwd'] || meta['git_root'] || cwd);
+                    blocks.push(...produced);
+                    const callId = typeof request['toolCallId'] === 'string' ? request['toolCallId'] : undefined;
+                    if (callId) { blocksByCallId.set(callId, produced); }
+                }
+
+                // Tool-only turns carry no text, but they exist and the Commands
+                // view numbers messages by this array — so they are kept.
+                if (blocks.length === 0) { break; }
                 const messageIndex = messages.length;
-                messages.push({
+                const message: Message = {
                     id: `${sessionId}-${messageIndex}`,
                     role: 'assistant',
                     content,
+                    blocks: capMessageBlocks(blocks),
                     codeBlocks: extractCodeBlocks(content, sessionId, messageIndex),
                     timestamp: event.timestamp,
-                });
+                };
+                messages.push(message);
+                currentAssistant = message;
+                break;
+            }
+            case 'tool.execution_start': {
+                const toolName = typeof data['toolName'] === 'string' ? data['toolName'] : '';
+                if (!toolName) { break; }
+                const produced = blocksFromInvocation(toolName, data['arguments'], meta['cwd'] || meta['git_root'] || cwd);
+                const callId = typeof data['toolCallId'] === 'string' ? data['toolCallId'] : undefined;
+                if (callId) {
+                    if (blocksByCallId.has(callId)) { break; }
+                    blocksByCallId.set(callId, produced);
+                }
+                appendBlocks(produced, event.timestamp);
+                break;
+            }
+            case 'tool.execution_complete': {
+                const callId = typeof data['toolCallId'] === 'string' ? data['toolCallId'] : undefined;
+                const produced = callId ? blocksByCallId.get(callId) : undefined;
+                if (produced) {
+                    const success = typeof data['success'] === 'boolean' ? data['success'] : undefined;
+                    const output = capOutput(resultToText(data['result']), MAX_OUTPUT_CHARS);
+                    applyCompletion(produced, success, output);
+                }
                 break;
             }
             default:

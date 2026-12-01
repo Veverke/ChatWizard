@@ -5,6 +5,7 @@ import * as fs from 'fs';
 import * as path from 'path';
 import type { Session, MessageAnnotation, MessageBlock } from '../types/index';
 import { formatBlockDuration, hasVisibleBlocks } from '../utils/messageBlocks';
+import { fileEditDiffText } from '../logs/diffText';
 
 export interface SessionHtmlExportOptions {
     /** Whether to include inline annotation blocks. Default: false */
@@ -41,6 +42,28 @@ function escapeHtml(text: string): string {
 function redactFencedCodeBlocks(content: string): string {
     return content.replace(/```[\s\S]*?```/g, '[code block redacted]');
 }
+
+/** First non-empty line of a text, capped for a one-line chip summary. */
+function oneLineOf(text: string, max = 120): string {
+    const line = (text ?? '').split('\n').map((part) => part.trim()).find((part) => part.length > 0) ?? '';
+    return line.length > max ? `${line.slice(0, max)}…` : line;
+}
+
+/** Base name of a path (`c:\src\a\merge.ts` → `merge.ts`). */
+function baseNameOf(filePath: string): string {
+    const parts = (filePath ?? '').split(/[\\/]/);
+    return parts[parts.length - 1] || filePath;
+}
+
+/** Verb a `fileEdit` block shows in its summary. */
+const FILE_EDIT_VERB: Record<string, string> = {
+    create: 'Created',
+    delete: 'Deleted',
+    move: 'Moved',
+    rename: 'Renamed',
+    mkdir: 'Created folder',
+    patch: 'Updated',
+};
 
 /**
  * Convert message content to simple HTML paragraphs (no markdown parsing — just safe escaping).
@@ -83,6 +106,32 @@ function blocksToHtml(blocks: MessageBlock[], redact: boolean): string {
             if (block.result) { body.push(`<pre class="cw-block-pre">${clean(block.result)}</pre>`); }
             if (block.error) { body.push(`<pre class="cw-block-pre cw-block-error">${clean(block.error)}</pre>`); }
             html.push(`<details class="cw-block-chip"><summary>⚙ ${escapeHtml(block.label)}</summary>`
+                + `<div class="cw-block-body">${body.join('')}</div></details>`);
+            continue;
+        }
+        if (block.kind === 'command') {
+            const failed = block.exitCode !== undefined && block.exitCode !== 0;
+            const exit = block.exitCode === undefined ? '' : ` — exit ${block.exitCode}`;
+            const body: string[] = [`<pre class="cw-block-pre">${clean(block.commandText)}</pre>`];
+            const context = [block.cwd, block.shell].filter((part): part is string => !!part).join(' · ');
+            if (context) { body.push(`<div class="cw-block-label">${clean(context)}</div>`); }
+            if (block.output) { body.push(`<pre class="cw-block-pre">${clean(block.output)}</pre>`); }
+            if (block.errorText) { body.push(`<pre class="cw-block-pre cw-block-error">${clean(block.errorText)}</pre>`); }
+            html.push(`<details class="cw-block-chip${failed ? ' cw-block-error' : ''}">`
+                + `<summary>⚙ Ran <code>${escapeHtml(oneLineOf(block.commandText))}</code>${escapeHtml(exit)}</summary>`
+                + `<div class="cw-block-body">${body.join('')}</div></details>`);
+            continue;
+        }
+        if (block.kind === 'fileEdit') {
+            const verb = FILE_EDIT_VERB[block.operation] ?? 'Updated';
+            const stats = (block.addedLines === undefined && block.removedLines === undefined)
+                ? ''
+                : ` +${block.addedLines ?? 0} −${block.removedLines ?? 0}`;
+            const body: string[] = [`<div class="cw-block-label">${escapeHtml(block.filePath)}</div>`];
+            if (block.oldPath) { body.push(`<div class="cw-block-label">from ${escapeHtml(block.oldPath)}</div>`); }
+            const diffText = fileEditDiffText(block);
+            if (diffText) { body.push(`<pre class="cw-block-pre">${clean(diffText)}</pre>`); }
+            html.push(`<details class="cw-block-chip"><summary>✎ ${escapeHtml(verb)} ${escapeHtml(baseNameOf(block.filePath))}${escapeHtml(stats)}</summary>`
                 + `<div class="cw-block-body">${body.join('')}</div></details>`);
             continue;
         }

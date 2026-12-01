@@ -38,6 +38,8 @@ export type MessageBlock =
     | MessageTextBlock
     | MessageThinkingBlock
     | MessageToolBlock
+    | MessageCommandBlock
+    | MessageFileEditBlock
     | MessageNoticeBlock;
 
 /** A run of assistant prose. Consecutive text blocks are one Markdown document. */
@@ -97,6 +99,81 @@ export interface MessageToolBlock {
     truncated?: boolean;
 }
 
+/**
+ * A shell / terminal command the agent executed.
+ *
+ * Promoted from a generic tool block because a command is the one thing the
+ * Commands view exists for: it needs the exact command text, the working
+ * directory, the exit code and a short output summary without re-parsing the
+ * chat artifact. Sources that record exit codes (Copilot terminal
+ * notifications, Cline `tool_result`) fill `exitCode`; the rest leave it
+ * undefined, which the UI renders as `exit ?` rather than a fake success.
+ */
+export interface MessageCommandBlock {
+    kind: 'command';
+    /** The command exactly as it ran. */
+    commandText: string;
+    /** Working directory the command ran in, when logged. */
+    cwd?: string;
+    /** Shell that ran the command (`bash`, `pwsh`, `cmd`, …), when logged. */
+    shell?: string;
+    /** Process exit code from the tool's own completion record, when logged. */
+    exitCode?: number;
+    /** Short stdout/stderr summary the tool captured, when logged. */
+    output?: string;
+    /** Error text when the command failed, when logged. */
+    errorText?: string;
+    /** ISO timestamp the command started, when logged. */
+    startedAt?: string;
+    /** ISO timestamp the command completed, when logged. */
+    completedAt?: string;
+    /** Tool id that ran it (`run_in_terminal`, `run_commands`, `execute_command`, …). */
+    toolId?: string;
+    /** True when the payload was shortened by ChatWizard's size caps. */
+    truncated?: boolean;
+}
+
+/** File-system mutations an agent tool can perform. */
+export type MessageFileEditOperation = 'create' | 'delete' | 'move' | 'rename' | 'mkdir' | 'patch';
+
+/**
+ * A structured file mutation with its raw edit payload.
+ *
+ * The raw `edits` are kept so the Diff Explorer can still render a unified
+ * diff without a second parser: the block is the single record of the change,
+ * and the diff is a projection of it.
+ */
+export interface MessageFileEditBlock {
+    kind: 'fileEdit';
+    operation: MessageFileEditOperation;
+    /** Path of the file the operation touched. */
+    filePath: string;
+    /** Previous path for `move` / `rename`. */
+    oldPath?: string;
+    /** Raw edit payload (line ranges + replacement text), when the tool logged it. */
+    edits?: Array<{ startLine?: number; endLine?: number; text?: string }>;
+    /**
+     * Number of raw edit groups dropped because the block exceeded the
+     * per-block cap (`MAX_EDITS_PER_BLOCK`, design §6.3). Surfaced next to the
+     * line stats so a shortened edit payload never looks complete.
+     */
+    omittedEditGroups?: number;
+    /**
+     * Pre-built unified diff, for tools that hand over a literal patch
+     * (`apply_patch`, `apply_diff`) or a search/replace pair instead of line
+     * ranges. Preferred over `edits` when both are present.
+     */
+    diffText?: string;
+    /** Approximate number of added lines, when derivable. */
+    addedLines?: number;
+    /** Approximate number of removed lines, when derivable. */
+    removedLines?: number;
+    /** Tool id that performed the edit (`copilot_replaceString`, `editor`, …). */
+    toolId?: string;
+    /** True when the payload was shortened by ChatWizard's size caps. */
+    truncated?: boolean;
+}
+
 /** Kinds of non-prose notices a chat source persists alongside the answer. */
 export type MessageNoticeVariant =
     | 'confirmation'
@@ -105,6 +182,7 @@ export type MessageNoticeVariant =
     | 'error'
     | 'limit'
     | 'reference'
+    | 'terminal'
     | 'other';
 
 /**
@@ -118,6 +196,12 @@ export interface MessageNoticeBlock {
     /** Short heading, when the source provided one. */
     title?: string;
     text: string;
+    /**
+     * Planner/executor step kind, when the notice *is* a planning step (Cline's
+     * `task_progress` todo list). Such notices project to a `PlannerStepEvent`;
+     * progress chatter without a step type stays a pure UI notice.
+     */
+    stepType?: 'plan' | 'execute' | 'verify' | 'complete' | 'subtask';
     /** True when the notice text was shortened by ChatWizard's size caps. */
     truncated?: boolean;
 }

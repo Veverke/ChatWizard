@@ -23,39 +23,38 @@
 // user-visible payload and stay out of the block list on purpose.
 
 import {
+    MessageCommandBlock,
+    MessageFileEditBlock,
+    MessageFileEditOperation,
     MessageNoticeBlock,
     MessageThinkingBlock,
     MessageToolBlock,
+    MessageToolStatus,
 } from '../types/index';
+import {
+    classifyAgentTool,
+    extractCwd,
+    extractFilePath,
+    extractShell,
+    fileOperationOf,
+} from './agentToolMapping';
+import { countEditLines } from '../logs/diffText';
+import {
+    BlockPayloadLimits,
+    DEFAULT_MAX_BLOCK_PAYLOAD_CHARS,
+    payloadCap,
+    truncatePayload as truncate,
+} from './blockPayload';
+
+/** Re-exported so existing callers/tests keep importing the cap from here. */
+export { DEFAULT_MAX_BLOCK_PAYLOAD_CHARS };
+export type { BlockPayloadLimits };
+
 /** A raw Copilot response part — shape is loose: only `kind` is guaranteed. */
 export interface RawResponsePart {
     kind?: string;
     value?: unknown;
     [key: string]: unknown;
-}
-
-/** Cap on pretty-printed tool arguments kept per block, when the caller passes no limit. */
-const MAX_INPUT_CHARS = 8_000;
-
-/**
- * Default cap for a single block payload. Mirrors the `chatwizard.maxBlockPayloadChars`
- * setting default; parsers receive the configured value, this is the fallback used by
- * unit tests and by any caller that does not pass options.
- */
-export const DEFAULT_MAX_BLOCK_PAYLOAD_CHARS = MAX_INPUT_CHARS;
-
-/** Optional limits accepted by the block builders. */
-export interface BlockPayloadLimits {
-    /** Max characters kept per tool/reasoning payload (head + tail). */
-    maxBlockPayloadChars?: number;
-}
-
-/** Resolve the effective cap from caller options. */
-function payloadCap(limits?: BlockPayloadLimits): number {
-    const configured = limits?.maxBlockPayloadChars;
-    return typeof configured === 'number' && Number.isFinite(configured) && configured >= 500
-        ? Math.floor(configured)
-        : DEFAULT_MAX_BLOCK_PAYLOAD_CHARS;
 }
 
 function asNonEmptyString(value: unknown): string | undefined {
@@ -146,22 +145,7 @@ export function describeToolSpecificData(data: unknown): string | undefined {
 
 
 /**
- * Shorten `text` to `limit` chars, keeping the head **and** the tail (errors and
- * summaries usually live at one end). Reports whether it cut anything so the
- * caller can flag the block as truncated.
- */
-function truncate(text: string, limit: number): { text: string; truncated: boolean } {
-    if (text.length <= limit) { return { text, truncated: false }; }
-    const tail = Math.min(1_000, Math.floor(limit / 4));
-    const head = limit - tail;
-    return {
-        text: `${text.slice(0, head)}\n… (truncated)\n${text.slice(-tail)}`,
-        truncated: true,
-    };
-}
-
-/**
- * `kind:"toolInvocationSerialized"` → a tool block.
+ * `kind:"toolInvocationSerialized"` → a generic tool block.
  *
  * The part carries a JSON string in `value` (`{ tool: 'run_in_terminal',
  * arguments: { … } }`) plus UI metadata: `invocationMessage` (present
@@ -390,13 +374,13 @@ export function textEditGroupContent(
 /**
  * Decide whether a Copilot turn produces an assistant message in the reader.
  *
- * **Single source of truth.** Both the session parser (`parsers/copilot.ts`) and
- * the Commands-view log adapter (`logs/adapters/copilotLogAdapter.ts`) must agree
- * on this: the adapter stamps `LogEvent.messageIndex` with the reader's message
- * numbering, and the reader attaches its per-turn "Commands" chip by that index.
- * While the two implementations drifted, a turn that reasoned and called tools
- * without prose existed in the reader but not in the log numbering — every later
- * event pointed at the wrong turn.
+ * **Single source of truth.** The session parser (`parsers/copilot.ts`) decides
+ * with it whether a turn becomes a `messages[]` entry, and the message index it
+ * assigns is exactly what `logs/projectSessionToEvents.ts` stamps on every
+ * `LogEvent` (which the reader uses to attach its per-turn "Commands" chip).
+ * While two implementations drifted, a turn that reasoned and called tools
+ * without prose existed in the reader but not in the log numbering — every
+ * later event pointed at the wrong turn.
  */
 export function turnProducesMessage(
     parts: unknown[],
@@ -444,4 +428,480 @@ export function turnProducesMessage(
     return false;
 }
 
+
+// ---------------------------------------------------------------------------
+// Tool invocations → command / fileEdit blocks
+// ---------------------------------------------------------------------------
+//
+// A Copilot tool invocation is persisted in two on-disk generations, both of
+// which must be understood:
+//
+//   legacy:  { kind, value: '{"tool":"run_in_terminal","arguments":{…}}' }
+//   current: { kind, toolId, invocationMessage, pastTenseMessage,
+//              toolSpecificData, resultError, isComplete, … }   ← no `value`
+//
+// Reading only `value` silently dropped every tool call of every session
+// written by current Copilot builds. This module is the one place that reads
+// both, so the reader and the Commands view can never disagree again.
+
+/** `[](file:///c%3A/src/a.ts)` links embedded in a tool's UI message. */
+const RE_EMPTY_FILE_LINK = /\[\]\((file:[^)]+)\)/g;
+/** `file:///…` keys of a message's `uris` map. */
+const RE_FILE_SCHEME = /^file:\/\//i;
+/** UUID-shaped terminal/session correlation id (matches `[Terminal <uuid> …]`). */
+const RE_UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/** Decode a `file://` URI into a filesystem path. */
+export function fileUriToPath(uri: string): string | undefined {
+    let decoded = uri;
+    try {
+        decoded = decodeURIComponent(uri);
+    } catch {
+        // Keep the raw form when it is not valid percent-encoding.
+    }
+    const withoutScheme = decoded.replace(RE_FILE_SCHEME, '');
+    if (withoutScheme.length === 0) { return undefined; }
+    // `/c:/src/a.ts` → `c:/src/a.ts`
+    return /^\/[a-zA-Z]:/.test(withoutScheme) ? withoutScheme.slice(1) : withoutScheme;
+}
+
+/** Collect file paths from a UI message's `uris` map and its inline links. */
+export function filePathsFromUiMessage(message: unknown): string[] {
+    if (!message || typeof message !== 'object') { return []; }
+    const paths: string[] = [];
+
+    const uris = (message as { uris?: unknown }).uris;
+    if (uris && typeof uris === 'object') {
+        for (const key of Object.keys(uris as Record<string, unknown>)) {
+            if (RE_FILE_SCHEME.test(key)) {
+                const path = fileUriToPath(key);
+                if (path && !paths.includes(path)) { paths.push(path); }
+            }
+        }
+    }
+
+    const text = uiString(message);
+    if (text) {
+        RE_EMPTY_FILE_LINK.lastIndex = 0;
+        let match: RegExpExecArray | null;
+        while ((match = RE_EMPTY_FILE_LINK.exec(text)) !== null) {
+            const path = fileUriToPath(match[1]);
+            if (path && !paths.includes(path)) { paths.push(path); }
+        }
+    }
+
+    return paths;
+}
+
+/**
+ * True when a legacy `value` payload exists but is not a JSON object, i.e. the
+ * record is malformed and the caller should report a parse error for it.
+ */
+export function hasInvalidInvocationPayload(part: RawResponsePart): boolean {
+    if (typeof part.value !== 'string') { return false; }
+    try {
+        const parsed = JSON.parse(part.value) as unknown;
+        return !(parsed !== null && typeof parsed === 'object');
+    } catch {
+        return true;
+    }
+}
+
+
+/** Normalized view of a `toolInvocationSerialized` response part. */
+export interface CopilotToolInvocation {
+    /** Tool id (`run_in_terminal`, `copilot_createFile`, `manage_todo_list`, …). */
+    toolName: string;
+    /** Arguments — from the legacy `value` JSON, or synthesized from `toolSpecificData`. */
+    args: Record<string, unknown>;
+    /** File paths the invocation touched (current format carries them only in UI messages). */
+    filePaths: string[];
+    /** Command text carried by `toolSpecificData.kind === 'terminal'`. */
+    commandText?: string;
+    /** Terminal id the later `[Terminal … notification]` turn refers to. */
+    correlationId?: string;
+    /** Chip label (past tense when the tool finished). */
+    label: string;
+    /** Present-continuous label the tool showed while running, when logged. */
+    invocationLabel?: string;
+    /** Failure text, when the call failed. */
+    error?: string;
+    /** Terminal state of the call, when known. */
+    status?: MessageToolStatus;
+    /** ISO timestamp the call started, when logged. */
+    startedAt?: string;
+    /** ISO timestamp the call completed, when logged. */
+    completedAt?: string;
+    /** Icon id the source tool used (codicon name), when logged. */
+    icon?: string;
+    /** True when the source tool attached the call to the preceding thinking block. */
+    attachedToThinking?: boolean;
+    /** What the invocation means: command, file mutation, patch, or plain tool. */
+    kind: 'command' | 'fileOp' | 'diff' | 'tool';
+}
+
+/**
+ * Normalize one `toolInvocationSerialized` response part.
+ * Returns `undefined` when the part carries no usable signal at all.
+ */
+export function parseCopilotToolInvocation(part: RawResponsePart): CopilotToolInvocation | undefined {
+    let call: { tool?: unknown; name?: unknown; arguments?: unknown } | undefined;
+    if (typeof part.value === 'string') {
+        try {
+            const parsed = JSON.parse(part.value) as unknown;
+            if (parsed && typeof parsed === 'object') {
+                call = parsed as { tool?: unknown; name?: unknown; arguments?: unknown };
+            }
+        } catch {
+            call = undefined;
+        }
+    }
+
+    const toolId = asNonEmptyString(part.toolId)
+        ?? asNonEmptyString(call?.tool)
+        ?? asNonEmptyString(call?.name);
+    const invocationLabel = uiString(part.invocationMessage);
+    const pastTense = uiString(part.pastTenseMessage);
+    const label = pastTense ?? invocationLabel ?? toolId;
+    if (!toolId && !label) { return undefined; }
+
+    const args: Record<string, unknown> = (
+        call?.arguments !== undefined && typeof call.arguments === 'object' && !Array.isArray(call.arguments)
+    ) ? { ...(call.arguments as Record<string, unknown>) } : {};
+
+    let commandText: string | undefined;
+    let correlationId: string | undefined;
+
+    const specific = part.toolSpecificData;
+    if (specific && typeof specific === 'object') {
+        const data = specific as Record<string, unknown>;
+        if (data['kind'] === 'terminal') {
+            const commandLine = data['commandLine'];
+            if (commandLine && typeof commandLine === 'object') {
+                const line = commandLine as { original?: unknown; toolEdited?: unknown };
+                const command = asNonEmptyString(line.original) ?? asNonEmptyString(line.toolEdited);
+                if (command) {
+                    commandText = command;
+                    if (typeof args['command'] !== 'string') { args['command'] = command; }
+                }
+            }
+            const terminalSessionId = data['terminalToolSessionId'];
+            if (typeof terminalSessionId === 'string' && RE_UUID.test(terminalSessionId)) {
+                correlationId = terminalSessionId;
+            }
+        } else if (data['kind'] === 'todoList' && Array.isArray(data['todoList']) && args['todos'] === undefined) {
+            args['todos'] = data['todoList'];
+        }
+    }
+
+    const filePaths = [
+        ...filePathsFromUiMessage(part.invocationMessage),
+        ...filePathsFromUiMessage(part.pastTenseMessage),
+    ].filter((path, index, all) => all.indexOf(path) === index);
+
+    const hasValidLegacyPayload = typeof part.value === 'string' && call !== undefined;
+    const hasSignal = toolId !== undefined
+        || hasValidLegacyPayload
+        || Object.keys(args).length > 0
+        || filePaths.length > 0;
+    if (!hasSignal) { return undefined; }
+
+    const error = errorText(part.resultError);
+    const resolvedToolName = toolId ?? '(unknown tool)';
+    let kind = classifyAgentTool(resolvedToolName);
+    // A terminal invocation is a command even when its tool id is unknown.
+    if (commandText) { kind = 'command'; }
+
+    const invocation: CopilotToolInvocation = {
+        toolName: resolvedToolName,
+        args,
+        filePaths,
+        label: label ?? '(unknown tool)',
+        kind,
+    };
+    if (commandText) { invocation.commandText = commandText; }
+    if (correlationId) { invocation.correlationId = correlationId; }
+    if (invocationLabel) { invocation.invocationLabel = invocationLabel; }
+    if (error) {
+        invocation.error = error;
+        invocation.status = 'error';
+    } else if (part.isComplete === false) {
+        invocation.status = 'running';
+    } else if (part.isComplete === true) {
+        invocation.status = 'ok';
+    }
+
+    const iconObj = part.icon && typeof part.icon === 'object'
+        ? part.icon as Record<string, unknown>
+        : undefined;
+    const icon = asNonEmptyString(iconObj?.['id']);
+    if (icon) { invocation.icon = icon; }
+
+    const startedAt = epochToIso(part.startedAt);
+    if (startedAt) { invocation.startedAt = startedAt; }
+    const completedAt = epochToIso(part.completedAt);
+    if (completedAt) { invocation.completedAt = completedAt; }
+
+    if (part.isAttachedToThinking === true) { invocation.attachedToThinking = true; }
+
+    return invocation;
+}
+
+
+/** `MessageToolBlock` for a tool call that is neither a command nor a file mutation. */
+export function toolBlockFromInvocation(
+    invocation: CopilotToolInvocation,
+    limits?: BlockPayloadLimits
+): MessageToolBlock {
+    const block: MessageToolBlock = {
+        kind: 'tool',
+        toolId: invocation.toolName,
+        label: invocation.label,
+    };
+    if (invocation.invocationLabel) { block.invocationLabel = invocation.invocationLabel; }
+    if (Object.keys(invocation.args).length > 0) {
+        let pretty: string;
+        try {
+            pretty = JSON.stringify(invocation.args, null, 2);
+        } catch {
+            pretty = String(invocation.args);
+        }
+        if (pretty && pretty !== '{}') {
+            const capped = truncate(pretty, payloadCap(limits));
+            block.input = capped.text;
+            if (capped.truncated) { block.truncated = true; }
+        }
+    }
+    if (invocation.error) { block.error = invocation.error; }
+    if (invocation.status) { block.status = invocation.status; }
+    if (invocation.icon) { block.icon = invocation.icon; }
+    if (invocation.startedAt) { block.startedAt = invocation.startedAt; }
+    if (invocation.completedAt) { block.completedAt = invocation.completedAt; }
+    if (invocation.attachedToThinking) { block.attachedToThinking = true; }
+    return block;
+}
+
+/** Command text of an invocation, from any of the shapes Copilot persists. */
+function invocationCommandText(invocation: CopilotToolInvocation): string | undefined {
+    if (invocation.commandText) { return invocation.commandText; }
+    for (const key of ['command', 'commandText', 'cmd', 'script', 'shellCommand']) {
+        const candidate = invocation.args[key];
+        if (typeof candidate === 'string' && candidate.trim().length > 0) {
+            const text = candidate.trim();
+            const extra = invocation.args['args'];
+            if (Array.isArray(extra)) {
+                const parts = extra.filter((p): p is string => typeof p === 'string' && p.trim().length > 0);
+                if (parts.length > 0) { return [text, ...parts].join(' '); }
+            }
+            return text;
+        }
+    }
+    return undefined;
+}
+
+/**
+ * `command` block for a shell-invoking tool call.
+ * Returns `undefined` when no command text can be recovered.
+ */
+export function commandBlockFromInvocation(
+    invocation: CopilotToolInvocation,
+    limits?: BlockPayloadLimits
+): MessageCommandBlock | undefined {
+    const commandText = invocationCommandText(invocation);
+    if (!commandText) { return undefined; }
+
+    const block: MessageCommandBlock = { kind: 'command', commandText, toolId: invocation.toolName };
+    const cwd = extractCwd(invocation.args);
+    if (cwd) { block.cwd = cwd; }
+    const shell = extractShell(invocation.args);
+    if (shell) { block.shell = shell; }
+    if (invocation.startedAt) { block.startedAt = invocation.startedAt; }
+    if (invocation.completedAt) { block.completedAt = invocation.completedAt; }
+
+    // Some tools log the captured output in their arguments; keep it capped at
+    // half the block budget (§6.3 — command output gets `1/2 ×` the knob).
+    const output = asNonEmptyString(invocation.args['output']);
+    if (output) {
+        const capped = truncate(output, Math.max(500, Math.floor(payloadCap(limits) / 2)));
+        block.output = capped.text;
+        if (capped.truncated) { block.truncated = true; }
+    }
+    if (invocation.error) { block.errorText = invocation.error; }
+    return block;
+}
+
+/** File path an invocation mutated, preferring arguments over UI-message URIs. */
+function invocationFilePath(invocation: CopilotToolInvocation): string | undefined {
+    return extractFilePath(invocation.args)
+        ?? invocation.filePaths[invocation.filePaths.length - 1];
+}
+
+/** Previous path of a move/rename invocation, when logged. */
+function invocationOldPath(invocation: CopilotToolInvocation): string | undefined {
+    const explicit = asNonEmptyString(invocation.args['oldPath'])
+        ?? asNonEmptyString(invocation.args['previousPath'])
+        ?? asNonEmptyString(invocation.args['sourcePath']);
+    if (explicit) { return explicit; }
+    return invocation.filePaths.length > 1 ? invocation.filePaths[0] : undefined;
+}
+
+/**
+ * `fileEdit` block for a file-mutating / patch tool call.
+ * Returns `undefined` when no target path can be recovered.
+ */
+export function fileEditBlockFromInvocation(
+    invocation: CopilotToolInvocation
+): MessageFileEditBlock | undefined {
+    const filePath = invocationFilePath(invocation);
+    if (!filePath) { return undefined; }
+
+    const operation: MessageFileEditOperation = invocation.kind === 'fileOp'
+        ? (fileOperationOf(invocation.toolName) as MessageFileEditOperation)
+        : 'patch';
+    const block: MessageFileEditBlock = {
+        kind: 'fileEdit',
+        operation,
+        filePath,
+        toolId: invocation.toolName,
+    };
+    if (operation === 'move' || operation === 'rename') {
+        const oldPath = invocationOldPath(invocation);
+        if (oldPath) { block.oldPath = oldPath; }
+    }
+    return block;
+}
+
+
+/**
+ * `fileEdit` block for a `textEditGroup` response part: the raw `edits` are
+ * kept so a unified diff can still be rendered (Diff Explorer), while the
+ * fenced code stays in the prose for content parity.
+ */
+export function fileEditBlockFromEditGroup(
+    part: RawResponsePart,
+    operation: MessageFileEditOperation = 'patch'
+): MessageFileEditBlock | undefined {
+    const uriObj = part['uri'] as Record<string, unknown> | undefined;
+    const filePath = asNonEmptyString(uriObj?.['fsPath']) ?? asNonEmptyString(uriObj?.['path']);
+    if (!filePath) { return undefined; }
+
+    const block: MessageFileEditBlock = { kind: 'fileEdit', operation, filePath };
+
+    const rawEdits = part['edits'];
+    if (Array.isArray(rawEdits)) {
+        const edits: Array<{ startLine?: number; endLine?: number; text?: string }> = [];
+        for (const group of rawEdits) {
+            const groupEdits = Array.isArray(group) ? group : [group];
+            for (const edit of groupEdits) {
+                if (!edit || typeof edit !== 'object') { continue; }
+                const typed = edit as {
+                    range?: { startLineNumber?: number; endLineNumber?: number };
+                    text?: unknown;
+                };
+                const entry: { startLine?: number; endLine?: number; text?: string } = {};
+                if (typeof typed.range?.startLineNumber === 'number') {
+                    entry.startLine = typed.range.startLineNumber;
+                }
+                if (typeof typed.range?.endLineNumber === 'number') {
+                    entry.endLine = typed.range.endLineNumber;
+                }
+                if (typeof typed.text === 'string') { entry.text = typed.text; }
+                edits.push(entry);
+            }
+        }
+        if (edits.length > 0) {
+            block.edits = edits;
+            const counts = countEditLines(rawEdits);
+            block.addedLines = counts.added;
+            block.removedLines = counts.removed;
+        }
+    }
+
+    return block;
+}
+
+/** Operation a `textEditGroup`'s `value.action` describes (`created`, `moved`, …). */
+export function editGroupOperation(value: unknown): MessageFileEditOperation {
+    const action = typeof value === 'object' && value !== null
+        ? (value as { action?: unknown }).action
+        : undefined;
+    if (typeof action === 'string') {
+        const normalized = action.trim().toLowerCase();
+        if (normalized === 'created' || normalized === 'create' || normalized === 'new') { return 'create'; }
+        if (normalized === 'deleted' || normalized === 'delete' || normalized === 'removed') { return 'delete'; }
+        if (normalized === 'moved' || normalized === 'move') { return 'move'; }
+        if (normalized === 'renamed' || normalized === 'rename') { return 'rename'; }
+        if (normalized === 'mkdir' || normalized === 'createdirectory' || normalized === 'create_directory') { return 'mkdir'; }
+    }
+    return 'patch';
+}
+
+
+// ---------------------------------------------------------------------------
+// Terminal notifications — the only place Copilot records an exit code
+// ---------------------------------------------------------------------------
+
+export type TerminalNotificationState = 'completed' | 'failed' | 'running' | 'unknown';
+
+export interface ParsedTerminalNotification {
+    /** Terminal uuid referenced by the notification. */
+    terminalId: string;
+    state: TerminalNotificationState;
+    /** Numeric process exit code, when the body carries one. */
+    exitCode?: number;
+}
+
+/**
+ * Parses a Copilot "terminal notification" user-turn message such as
+ *
+ *   [Terminal 7b3a4f9e-…-ef0123456789 notification: command completed with exit code 0]
+ *
+ * Returns undefined for text that is not a terminal notification.
+ */
+export function parseTerminalNotification(text: string | undefined): ParsedTerminalNotification | undefined {
+    if (!text) { return undefined; }
+    const match = /^\[Terminal\s+([0-9a-fA-F-]+)\s+notification:\s*(.+?)\s*\]$/i.exec(text.trim());
+    if (!match) { return undefined; }
+
+    const body = match[2] ?? '';
+    const exitMatch = /\bexit code\s+(-?\d+)\b/i.exec(body);
+    const exitCode = exitMatch ? Number(exitMatch[1]) : undefined;
+
+    let state: TerminalNotificationState;
+    // A nonzero exit code is the authoritative "failed" signal, even when the
+    // body says "command completed with exit code N".
+    if (exitCode !== undefined && exitCode !== 0) {
+        state = 'failed';
+    } else if (/command completed/i.test(body) || /command finished/i.test(body)) {
+        state = 'completed';
+    } else if (/command failed/i.test(body)) {
+        state = 'failed';
+    } else if (/command started/i.test(body) || /still running/i.test(body) || /command running/i.test(body)) {
+        state = 'running';
+    } else {
+        state = 'unknown';
+    }
+
+    return { terminalId: match[1], state, exitCode };
+}
+
+/**
+ * True when a turn's message is a terminal notification — housekeeping rather
+ * than a real user prompt. Those turns produce no user message, but they *do*
+ * carry the exit code of the command they refer to.
+ */
+export function isTerminalNotification(text: string | undefined): boolean {
+    return /^\[Terminal\s+[0-9a-fA-F-]+\s+notification:/i.test(text ?? '');
+}
+
+/** `notice` block for a terminal notification that matched no command. */
+export function terminalNotificationToBlock(notification: ParsedTerminalNotification): MessageNoticeBlock {
+    const exit = notification.exitCode !== undefined ? ` (exit code ${notification.exitCode})` : '';
+    return {
+        kind: 'notice',
+        variant: 'terminal',
+        title: 'Terminal',
+        text: `Command ${notification.state}${exit} — [Terminal ${notification.terminalId}].`,
+    };
+}
 

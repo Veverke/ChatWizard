@@ -1,15 +1,19 @@
 /**
- * src/logs/adapters/agentToolMapping.ts
+ * src/parsers/agentToolMapping.ts
  *
- * Shared classification for the *new* agent session formats:
+ * Shared tool vocabulary for every source that describes a tool call as
+ * `name` + `arguments`:
+ *
  *   - Cline 4.x / Roo Code — `tool_use` / `tool_result` content parts;
- *   - Copilot agent host     — `tool.execution_start` / `tool.execution_complete`.
+ *   - Copilot agent host   — `tool.execution_start` / `tool.execution_complete`;
+ *   - Windsurf             — structured `toolCalls` in a Cascade message;
+ *   - Antigravity          — `tool_calls` in an `overview.txt` step.
  *
- * Both formats describe tool calls with a `name` + `arguments` object, which is
- * a different vocabulary from the legacy Cline `ui_messages.json` /
- * Copilot `chatSessions/*.jsonl` trails (`say:'command'`, `toolInvocationSerialized`).
- * Keeping the vocabulary in one place means both adapters agree on what counts
- * as a command, a file operation, a diff or a plain tool call.
+ * Keeping the vocabulary in one place means the parsers agree on what counts
+ * as a command, a file operation, a diff or a plain tool call — so they all
+ * produce the same `command` / `fileEdit` / `tool` blocks, and the Commands
+ * view inherits the agreement for free (it projects blocks, it never
+ * re-classifies tool names).
  */
 
 /** What a tool invocation means for the watch-logs schema. */
@@ -33,6 +37,8 @@ const COMMAND_TOOLS = new Set([
     'bash',
     'run_terminal_cmd',
     'runterminalcmd',
+    'execute_terminal_command',
+    'run_terminal_command',
 ]);
 
 export type AgentFileOperation = 'create' | 'delete' | 'move' | 'rename' | 'mkdir' | 'patch';
@@ -62,6 +68,13 @@ const FILE_OP_TOOLS: Readonly<Record<string, AgentFileOperation>> = {
     make_directory: 'mkdir',
     create_directory: 'mkdir',
     createdirectory: 'mkdir',
+    // Copilot Chat ≥ 0.7x persists these ids for its own edit tools.
+    copilot_createfile: 'create',
+    copilot_createdirectory: 'mkdir',
+    copilot_deletefile: 'delete',
+    copilot_replacestring: 'patch',
+    copilot_multireplacestring: 'patch',
+    copilot_insertedit: 'patch',
 };
 
 /** Tools whose arguments carry an explicit unified diff / patch payload. */
@@ -128,9 +141,31 @@ export function extractFilePath(input: unknown): string | undefined {
         args['filePath'],
         args['file_path'],
         args['absolute_path'],
+        args['AbsolutePath'],
         args['target_file'],
         args['file'],
+        args['fileName'],
     );
+}
+
+/** Extract the working directory a command ran in, when logged. */
+export function extractCwd(input: unknown): string | undefined {
+    const args = asRecord(input);
+    if (!args) { return undefined; }
+    return firstString(
+        args['cwd'],
+        args['workingDirectory'],
+        args['working_directory'],
+        args['workdir'],
+        args['directory'],
+    );
+}
+
+/** Extract the shell that ran a command, when logged. */
+export function extractShell(input: unknown): string | undefined {
+    const args = asRecord(input);
+    if (!args) { return undefined; }
+    return firstString(args['shell'], args['shellType']);
 }
 
 /** Extract a unified diff / patch payload from a tool invocation's arguments. */

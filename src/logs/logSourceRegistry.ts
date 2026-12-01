@@ -150,7 +150,8 @@ export function createDefaultLogSourceRegistry(): LogSourceRegistry {
         logRoots: getWorkspaceStorageRoots(),
         enabledSettingKey: 'chatwizard.indexCopilot',
         pathOverrideSettingKey: 'chatwizard.copilotStoragePath',
-        notes: 'Session JSONL includes tool invocations, inline edits and terminal notifications — the Phase 2 adapter.',
+        notes: 'Session JSONL includes tool invocations, inline edits and terminal notifications; '
+            + '`parsers/copilot.ts` reads it once and the Commands view is a projection of its blocks.',
     });
 
     registry.register({
@@ -163,7 +164,8 @@ export function createDefaultLogSourceRegistry(): LogSourceRegistry {
         logRoots: [path.join(getCursorStorageRoot(), 'User', 'workspaceStorage')],
         enabledSettingKey: 'chatwizard.indexCursor',
         pathOverrideSettingKey: 'chatwizard.cursorStoragePath',
-        notes: 'Agent tool calls and command executions; full adapter in Phase 2.',
+        notes: 'Agent tool calls and command executions. ChatWizard captures no blocks for Cursor, '
+            + 'so the Commands view deliberately shows nothing for it (design D8).',
     });
 
     registry.register({
@@ -179,7 +181,8 @@ export function createDefaultLogSourceRegistry(): LogSourceRegistry {
         logRoots: [getClineStorageRoot(), getClineV4SessionsRoot()],
         enabledSettingKey: 'chatwizard.indexCline',
         pathOverrideSettingKey: 'chatwizard.clineStoragePath',
-        notes: 'ui_messages.json carries terminal commands, tool calls, file ops/edits and errors per task — the Phase 3 adapter (shared with Roo Code).',
+        notes: 'ui_messages.json carries terminal commands, tool calls, file ops/edits and errors per task; '
+            + 'Cline 4.x transcripts add thinking/tool_use/tool_result parts. One parser feeds both views.',
     });
 
     registry.register({
@@ -190,7 +193,7 @@ export function createDefaultLogSourceRegistry(): LogSourceRegistry {
         logRoots: [getRooCodeStorageRoot()],
         enabledSettingKey: 'chatwizard.indexRooCode',
         pathOverrideSettingKey: 'chatwizard.rooCodeStoragePath',
-        notes: 'Cline-compatible task layout; shares the Cline adapter shape.',
+        notes: 'Cline-compatible task layout; the shared Cline parser produces the same blocks.',
     });
 
     registry.register({

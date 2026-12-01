@@ -178,12 +178,15 @@ export function renderChunk(
 const BLOCK_ICONS: Record<string, string> = {
     thinking: '&#128161;',    // 💡
     tool: '&#9881;',          // ⚙
+    command: '&#9881;',       // ⚙ — a shell command the agent ran
+    fileEdit: '&#9998;',      // ✎ — a file mutation
     confirmation: '&#10067;', // ❔
     progress: '&#8230;',      // …
     mcp: '&#128268;',         // 🔌
     error: '&#9888;',         // ⚠
     limit: '&#9209;',         // ⏹
     reference: '&#128279;',   // 🔗
+    terminal: '&#9000;',      // ⌨ — terminal notification
     other: '&#8226;',         // •
 };
 
@@ -226,6 +229,34 @@ function chipDetail(text: string): string {
     return `<span class="cw-block-chip-detail">${escapeHtml(text)}</span>`;
 }
 
+/** First non-empty line of a text, capped for a one-line chip summary. */
+function chipTitle(text: string, max = 120): string {
+    const line = (text ?? '').split('\n').map((l) => l.trim()).find((l) => l.length > 0) ?? '';
+    return line.length > max ? `${line.slice(0, max)}…` : line;
+}
+
+/** Base name of a path (`c:\src\a\merge.ts` → `merge.ts`). */
+function baseName(filePath: string): string {
+    const parts = filePath.split(/[\\/]/);
+    return parts[parts.length - 1] || filePath;
+}
+
+/** `+12 −3` line stats, when the source logged them. */
+function lineStats(added: number | undefined, removed: number | undefined): string {
+    if (added === undefined && removed === undefined) { return ''; }
+    return `+${added ?? 0} \u2212${removed ?? 0}`;
+}
+
+/** Verb a `fileEdit` chip shows. */
+const FILE_EDIT_VERBS: Record<string, string> = {
+    create: 'Created',
+    delete: 'Deleted',
+    move: 'Moved',
+    rename: 'Renamed',
+    mkdir: 'Created folder',
+    patch: 'Updated',
+};
+
 /** One non-prose block → one collapsed chip. */
 function renderBlockChip(
     block: Exclude<MessageBlock, { kind: 'text' }>
@@ -255,6 +286,55 @@ function renderBlockChip(
             body += `<div class="cw-block-label">Error</div><pre class="cw-block-pre cw-block-pre-error">${escapeHtml(block.error)}</pre>`;
         }
         return renderChip(`cw-block-chip-tool${statusClass}`, BLOCK_ICONS.tool, title, detail, body);
+    }
+
+    if (block.kind === 'command') {
+        const failed = block.exitCode !== undefined && block.exitCode !== 0;
+        const title = `<code>${escapeHtml(chipTitle(block.commandText))}</code>`;
+        const exitLabel = block.exitCode === undefined
+            ? (block.errorText ? 'failed' : '')
+            : `exit ${block.exitCode}`;
+        let body = `<div class="cw-block-label">Command</div><pre class="cw-block-pre">${escapeHtml(block.commandText)}</pre>`;
+        const context = [block.cwd, block.shell].filter((part): part is string => !!part).join(' · ');
+        if (context) {
+            body += `<div class="cw-block-label">Context</div><pre class="cw-block-pre">${escapeHtml(context)}</pre>`;
+        }
+        if (block.output) {
+            body += `<div class="cw-block-label">Output</div><pre class="cw-block-pre">${escapeHtml(block.output)}</pre>`;
+        }
+        if (block.errorText) {
+            body += `<div class="cw-block-label">Error</div><pre class="cw-block-pre cw-block-pre-error">${escapeHtml(block.errorText)}</pre>`;
+        }
+        return renderChip(
+            `cw-block-chip-command${failed ? ' cw-block-chip-error' : ''}`,
+            BLOCK_ICONS.command,
+            title,
+            exitLabel ? chipDetail(exitLabel) : '',
+            body
+        );
+    }
+
+    if (block.kind === 'fileEdit') {
+        const verb = FILE_EDIT_VERBS[block.operation] ?? 'Updated';
+        const title = escapeHtml(`${verb} ${baseName(block.filePath)}`);
+        const stats = [lineStats(block.addedLines, block.removedLines),
+            block.omittedEditGroups ? `+${block.omittedEditGroups} edits omitted` : '']
+            .filter((part) => part.length > 0)
+            .join(' · ');
+        let body = `<div class="cw-block-label">File</div><pre class="cw-block-pre">${escapeHtml(block.filePath)}</pre>`;
+        if (block.oldPath) {
+            body += `<div class="cw-block-label">From</div><pre class="cw-block-pre">${escapeHtml(block.oldPath)}</pre>`;
+        }
+        if (block.toolId) {
+            body += `<div class="cw-block-label">Tool</div><pre class="cw-block-pre">${escapeHtml(block.toolId)}</pre>`;
+        }
+        return renderChip(
+            `cw-block-chip-file-edit cw-block-chip-${block.operation}`,
+            BLOCK_ICONS.fileEdit,
+            title,
+            stats ? chipDetail(stats) : '',
+            body
+        );
     }
 
     // notice

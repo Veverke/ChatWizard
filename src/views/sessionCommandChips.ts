@@ -17,21 +17,19 @@
  *
  * Correlation
  * -----------
- * Not every adapter records which chat message an action belongs to, so an
- * event is attached to a message with three rules, in order:
+ * An event is attached to the message it belongs to. `messageIndex` is copied
+ * from the Session message the block came from (design D2 — one numbering shared
+ * with the reader), so it is trusted first; timestamps are only the fallback for
+ * events that carry no index. The old "messageIndex is a *turn* number, land on
+ * the last response of the turn" rule is gone with the second pipeline that
+ * needed it.
  *
- *   1. **Timestamps** — when (most of) the session's responses carry a
- *      timestamp, the event belongs to the latest response that started at or
- *      before it. This is exactly how the execution trail reads: the model
- *      answers, then the tools run.
- *   2. **`messageIndex` as turn index** — the Copilot adapter numbers user
- *      prompts, and the Cline / Aider adapters stamp the same convention. The
- *      action lands on the *last* response of that prompt's turn, i.e. the
- *      reply that triggered the tool loop.
- *   3. **`messageIndex` as message index** — used by adapters that store the
- *      raw transcript index (Windsurf). A user index resolves to the response
- *      that follows it; these events never take the turn interpretation
- *      because the two conventions collide numerically.
+ *   1. **`messageIndex`** — the message the action belongs to. An index pointing
+ *      at a user prompt resolves to the last response of that prompt's turn.
+ *   2. **Timestamps** — when the index is missing and (most of) the session's
+ *      responses carry a timestamp, the event belongs to the latest response
+ *      that started at or before it. This is how an execution trail reads: the
+ *      model answers, then the tools run.
  *
  * Events that cannot be correlated at all are dropped rather than guessed at,
  * so a chip never claims a command it cannot prove belongs to that reply.
@@ -155,17 +153,6 @@ export function isGitCommand(commandText: string): boolean {
     if (/^git(?:\s|$)/i.test(line)) { return true; }
     return /(?:&&|\|\||[;&|])\s*git(?:\s|$)/i.test(line);
 }
-
-/**
- * Adapters whose `messageIndex` is the **raw transcript index** of the message
- * that produced the event, not a user-prompt turn number.
- *
- * Windsurf records tool calls inside the assistant message, so the value can
- * point at any message. Interpreting it as a turn number would move the action
- * to a later turn whenever both numbers happen to exist (raw index 1 vs.
- * turn 1), so these events never take the turn interpretation.
- */
-const RAW_MESSAGE_INDEX_TOOLS: ReadonlySet<LogSourceTool> = new Set<LogSourceTool>(['windsurf']);
 
 /** `1 git cmd` / `2 git cmds`. */
 function countLabel(count: number, singular: string, plural: string): string {
@@ -377,9 +364,14 @@ function resolveByTimestamp(
 }
 
 /**
- * Resolve `event.messageIndex`: turn-number adapters (Copilot, Cline / Roo
- * Code, Aider) use it as the user-prompt turn, raw-index adapters (Windsurf)
- * as the transcript position of the message that produced the event.
+ * Resolve `event.messageIndex` to the response that should carry the chip.
+ *
+ * Every event is projected from a `Session` block, so the value is always the
+ * **index of the message the block belongs to** (design D2 — one numbering,
+ * shared with the reader). There is no second interpretation any more: while
+ * Copilot stamped a *turn* number and Windsurf a message index, the two collided
+ * numerically and every chip after the first multi-response turn was attached to
+ * the wrong reply.
  */
 function resolveByMessageIndex(
     event: LogEvent,
@@ -389,17 +381,6 @@ function resolveByMessageIndex(
     const index = event.messageIndex;
     if (index === undefined || !Number.isFinite(index) || index < 0) { return undefined; }
     const truncated = Math.trunc(index);
-
-    // Turn-number adapters (Copilot, Cline / Roo Code, Aider) store the prompt
-    // turn; raw-index adapters (Windsurf) store the transcript position and
-    // must not be interpreted as turns — the two collide numerically.
-    if (!RAW_MESSAGE_INDEX_TOOLS.has(event.tool)) {
-        const turn = sessionTurns.turns[truncated];
-        if (turn && turn.assistantIndexes.length > 0) {
-            // The reply that triggered the turn's tool loop is its last response.
-            return turn.assistantIndexes[turn.assistantIndexes.length - 1];
-        }
-    }
 
     const message = messages[truncated];
     if (!message) { return undefined; }
@@ -516,9 +497,11 @@ export function buildCommandChips(
 
     const byMessage = new Map<number, LogEvent[]>();
     for (const event of orderEvents(events)) {
-        const target = useTimestamps
-            ? resolveByTimestamp(event, timestamps) ?? resolveByMessageIndex(event, messages, sessionTurns)
-            : resolveByMessageIndex(event, messages, sessionTurns);
+        // D2: the event's own index wins. It is the reader's numbering, so the
+        // chip cannot drift onto a neighbouring response (the bug the timestamps
+        // heuristic used to paper over).
+        const target = resolveByMessageIndex(event, messages, sessionTurns)
+            ?? (useTimestamps ? resolveByTimestamp(event, timestamps) : undefined);
         if (target === undefined) { continue; }
 
         const bucket = byMessage.get(target);

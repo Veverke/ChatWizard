@@ -29,6 +29,24 @@ export function blocksToPlainText(blocks: MessageBlock[]): string {
                 if (block.result) { parts.push(block.result); }
                 if (block.error) { parts.push(`Error: ${block.error}`); }
                 break;
+            case 'command': {
+                const exit = block.exitCode === undefined ? '' : ` (exit ${block.exitCode})`;
+                const context = [block.cwd, block.shell].filter((part): part is string => !!part).join(' · ');
+                parts.push(`[Command: ${block.toolId ?? 'shell'}] ${block.commandText}${exit}`
+                    + (context ? `\n${context}` : ''));
+                if (block.output) { parts.push(block.output); }
+                if (block.errorText) { parts.push(`Error: ${block.errorText}`); }
+                break;
+            }
+            case 'fileEdit': {
+                const stats = (block.addedLines === undefined && block.removedLines === undefined)
+                    ? ''
+                    : ` +${block.addedLines ?? 0} −${block.removedLines ?? 0}`;
+                parts.push(`[${block.operation}] ${block.filePath}${stats}`
+                    + (block.oldPath ? ` (from ${block.oldPath})` : ''));
+                if (block.diffText) { parts.push(block.diffText); }
+                break;
+            }
             case 'notice':
                 parts.push(`[${block.title ?? block.variant}] ${block.text}`);
                 break;

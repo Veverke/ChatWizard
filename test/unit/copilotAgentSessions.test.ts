@@ -275,18 +275,23 @@ suite('Copilot agent-host — parseCopilotAgentSession', () => {
         assert.ok((session.fileSizeBytes ?? 0) > 0);
     });
 
-    test('renders user/assistant turns and skips tool-only assistant turns', () => {
+    test('renders user/assistant turns and keeps tool-only turns as chip-only messages', () => {
         const dir = writeSession(root, SESSION_ID, EVENTS);
 
         const { session } = parseCopilotAgentSession(dir);
 
-        assert.deepStrictEqual(session.messages.map(m => m.role), ['user', 'assistant']);
+        // Phase C: the turn that only requested a tool used to be dropped; it now
+        // survives as a chip-only assistant message carrying its `tool` block.
+        assert.deepStrictEqual(session.messages.map(m => m.role), ['user', 'assistant', 'assistant']);
         assert.strictEqual(session.messages[0].content, 'testing - today is  nov 13rd');
-        assert.ok(session.messages[1].content.startsWith('Here you go:'));
-        assert.strictEqual(session.messages[1].codeBlocks.length, 1, 'fenced code blocks are extracted');
-        assert.strictEqual(session.messages[1].codeBlocks[0].language, 'typescript');
+        assert.strictEqual(session.messages[1].content, '', 'a tool-only turn has no prose');
+        assert.strictEqual(session.messages[1].blocks?.[0]?.kind, 'tool');
+        assert.ok(session.messages[2].content.startsWith('Here you go:'));
+        assert.strictEqual(session.messages[2].codeBlocks.length, 1, 'fenced code blocks are extracted');
+        assert.strictEqual(session.messages[2].codeBlocks[0].language, 'typescript');
         assert.strictEqual(session.messages[0].timestamp, '2026-11-12T23:23:49.070Z');
-        assert.deepStrictEqual(session.messages.map(m => m.id), [`${SESSION_ID}-0`, `${SESSION_ID}-1`]);
+        assert.deepStrictEqual(session.messages.map(m => m.id),
+            [`${SESSION_ID}-0`, `${SESSION_ID}-1`, `${SESSION_ID}-2`]);
     });
 
     test('falls back to the first user turn when workspace.yaml has no name', () => {

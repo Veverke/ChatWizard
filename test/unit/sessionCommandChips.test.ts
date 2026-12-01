@@ -150,7 +150,7 @@ suite('sessionCommandChips — correlation', () => {
         assert.deepStrictEqual(chips.get(3)?.counts.git, 1);
     });
 
-    test('turn indexes attach to the last response of the turn', () => {
+    test('an event attaches to its own message, not the last response of the turn (D2)', () => {
         const messages = [
             msg('user', 'first'),
             msg('assistant', 'answer one'),
@@ -159,11 +159,14 @@ suite('sessionCommandChips — correlation', () => {
             msg('assistant', 'more of answer two'),
         ];
         const events: CommandEvent[] = [command('c1', 'npm ci', T0, 0)];
+        // One pipeline: the index is the message the block belongs to. The old
+        // "turn number" convention would have guessed message 4 instead — the
+        // chip-drift class of bug.
         events[0].messageIndex = 1;
 
         const chips = buildCommandChips(events, messages);
-        assert.deepStrictEqual([...chips.keys()], [4]);
-        assert.strictEqual(chips.get(4)?.turnIndex, 1);
+        assert.deepStrictEqual([...chips.keys()], [1]);
+        assert.strictEqual(chips.get(1)?.turnIndex, 0);
     });
 
     test('a raw transcript index pointing at an assistant message is honoured', () => {

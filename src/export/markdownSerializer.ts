@@ -3,6 +3,7 @@
 import { Session, MessageBlock } from '../types/index';
 import { friendlySourceName } from '../ui/sourceUi';
 import { formatBlockDuration, hasVisibleBlocks } from '../utils/messageBlocks';
+import { fileEditDiffText } from '../logs/diffText';
 
 /** Truncate text to at most maxLen chars, appending '…' if cut. */
 function truncate(text: string, maxLen: number): string {
@@ -38,6 +39,39 @@ function fenced(text: string, lang = ''): string {
     const fence = text.includes('```') ? '````' : '```';
     return `${fence}${lang}\n${text}\n${fence}`;
 }
+
+/** First non-empty line of a text, capped for a one-line `<summary>`. */
+function oneLineOf(text: string, max = 120): string {
+    const line = (text ?? '').split('\n').map((part) => part.trim()).find((part) => part.length > 0) ?? '';
+    return line.length > max ? `${line.slice(0, max)}…` : line;
+}
+
+/** Base name of a path (`c:\src\a\merge.ts` → `merge.ts`). */
+function baseNameOf(filePath: string): string {
+    const parts = (filePath ?? '').split(/[\\/]/);
+    return parts[parts.length - 1] || filePath;
+}
+
+/** Verb a `fileEdit` block shows in its `<summary>`. */
+const FILE_EDIT_VERB: Record<string, string> = {
+    create: 'Created',
+    delete: 'Deleted',
+    move: 'Moved',
+    rename: 'Renamed',
+    mkdir: 'Created folder',
+    patch: 'Updated',
+};
+
+/** Glyph per notice variant (matches the reader's chips). */
+const NOTICE_ICON: Record<string, string> = {
+    error: '⚠',
+    limit: '⏹',
+    terminal: '⌨',
+    confirmation: '❔',
+    progress: '…',
+    mcp: '🔌',
+    reference: '🔗',
+};
 
 /**
  * Serialize an assistant turn's ordered blocks to Markdown.
@@ -77,15 +111,50 @@ export function serializeBlocksToMarkdown(blocks: MessageBlock[], sanitize = tru
 
         if (block.kind === 'tool') {
             const body: string[] = [`**Tool:** \`${block.toolId}\``];
-            if (block.input) { body.push(`**Arguments**\n\n${fenced(block.input, 'json')}`); }
-            if (block.result) { body.push(`**Result**\n\n${fenced(block.result)}`); }
-            if (block.error) { body.push(`**Error**\n\n${fenced(block.error)}`); }
+            if (block.input) { body.push(`**Arguments**\n\n${fenced(clean(block.input), 'json')}`); }
+            if (block.result) { body.push(`**Result**\n\n${fenced(clean(block.result))}`); }
+            if (block.error) { body.push(`**Error**\n\n${fenced(clean(block.error))}`); }
             out.push(`<details><summary>⚙ ${block.label} — \`${block.toolId}\`</summary>\n\n${body.join('\n\n')}\n\n</details>`);
             continue;
         }
 
+        if (block.kind === 'command') {
+            // SEC-9: command text and captured output are AI-produced content and
+            // go through the same sanitiser as prose.
+            const exit = block.exitCode === undefined ? '' : ` — exit ${block.exitCode}`;
+            // SEC-9: the command text is AI-produced, so it goes through the same
+            // sanitizer as prose (it can end up in a `<summary>` of a shared file).
+            const summary = `⚙ Ran \`${clean(oneLineOf(block.commandText))}\`${exit}`;
+            const body: string[] = [];
+            const context = [block.cwd, block.shell].filter((part): part is string => !!part).join(' · ');
+            if (context) { body.push(`**Context** — ${clean(context)}`); }
+            if (block.output) { body.push(`**Output**\n\n${fenced(clean(block.output))}`); }
+            if (block.errorText) { body.push(`**Error**\n\n${fenced(clean(block.errorText))}`); }
+            out.push(`<details><summary>${summary}</summary>\n\n${body.join('\n\n')}\n\n</details>`);
+            continue;
+        }
+
+        if (block.kind === 'fileEdit') {
+            const verb = FILE_EDIT_VERB[block.operation] ?? 'Updated';
+            const stats = (block.addedLines === undefined && block.removedLines === undefined)
+                ? ''
+                : ` +${block.addedLines ?? 0} −${block.removedLines ?? 0}`;
+            const body: string[] = [`**File:** \`${block.filePath}\``];
+            if (block.oldPath) { body.push(`**From:** \`${block.oldPath}\``); }
+            if (block.toolId) { body.push(`**Tool:** \`${block.toolId}\``); }
+            // The block is the record: a literal patch, or one built from the raw
+            // edits (`fileEditDiffText`), so the export never drops the change.
+            const diffText = fileEditDiffText(block);
+            if (diffText) { body.push(fenced(clean(diffText), 'diff')); }
+            out.push(
+                `<details><summary>✎ ${verb} ${baseNameOf(block.filePath)}${stats}</summary>\n\n`
+                + `${body.join('\n\n')}\n\n</details>`
+            );
+            continue;
+        }
+
         const label = block.title ?? block.variant;
-        out.push(`> ⚠ **${label}** — ${block.text.replace(/\r?\n/g, ' ')}`);
+        out.push(`> ${NOTICE_ICON[block.variant] ?? '⚠'} **${label}** — ${clean(block.text).replace(/\r?\n/g, ' ')}`);
     }
 
     flushText();
