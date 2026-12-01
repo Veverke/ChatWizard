@@ -34,7 +34,22 @@
  *       Explorer for a whole workspace. `parse_state` is cleared so each cached
  *       session is re-parsed once with the fixed vocabulary (ids are stable, so
  *       `agent_events` is upserted, never duplicated).
+ *   7 — Parse invalidation that actually runs. Versions 4–6 relied on clearing
+ *       `parse_state`, which the startup path never consults: the warm start
+ *       skips `buildInitialIndex()` whenever *any* session was restored, and no
+ *       watcher event ever fires for an unchanged file. So a bump changed the
+ *       schema but left every cached `messages.blocks` payload exactly as the
+ *       older parser wrote it — a fixed tool vocabulary never reached the
+ *       Commands view (measured: the Selling agent-host chat kept 936 anonymous
+ *       `tool` blocks, 0 command events, 0 diffs). `sessions.parse_version` now
+ *       records which parser produced a row's blocks, and `loadAll` refuses to
+ *       restore rows stamped by another version — they are left out of the
+ *       index, so the cold scan and the warm-start reconciliation both see them
+ *       as "on disk but not indexed" and re-parse them once. Being per row (not
+ *       per database) keeps the invalidation honest for every workspace scope,
+ *       not just the first window to start. Event ids are stable, so the
+ *       re-projection upserts over the stale `agent_events` rows.
  * */
 
 /** Current schema version. */
-export const CACHE_SCHEMA_VERSION = 6;
+export const CACHE_SCHEMA_VERSION = 7;

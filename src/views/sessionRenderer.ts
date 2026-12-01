@@ -90,11 +90,10 @@ export class MessageRenderer {
         start: number,
         end: number,
         assistantLabel: string,
-        withFade: boolean,
-        commandChips?: ReadonlyMap<number, string>
+        withFade: boolean
     ): string {
         return renderChunk(
-            visibleMessages, renderedMessages, start, end, assistantLabel, withFade, commandChips
+            visibleMessages, renderedMessages, start, end, assistantLabel, withFade
         );
     }
 }
@@ -107,11 +106,11 @@ export class MessageRenderer {
  * CSS fade-in styles (`--cw-i`) rendered fresh (without affecting the cache
  * entries which always store the style-free version).
  *
- * `commandChips` maps a message's `origIdx` to the rendered **Commands** chip
- * HTML (see `sessionCommandChips.ts`). Chips are appended *outside* the
- * per-message cache — inside a `.cw-cmd-chip-slot` wrapper — so a later
- * `commandsUpdated` refresh can replace them without invalidating the cached
- * message HTML.
+ * Executions are rendered **inside** each response as block chips
+ * (`renderBlockChip`) — a command, a tool call and a file edit each get their
+ * own collapsed chip, straight from `Message.blocks`. There is deliberately no
+ * per-response summary chip: it duplicated what the turn already shows and had
+ * to be correlated separately from the blocks it summarized.
  */
 export function renderChunk(
     visibleMessages:  VisibleMessage[],
@@ -119,8 +118,7 @@ export function renderChunk(
     start:     number,
     end:       number,
     assistantLabel: string,
-    withFade:  boolean,
-    commandChips?: ReadonlyMap<number, string>
+    withFade:  boolean
 ): string {
     const parts: string[] = [];
 
@@ -156,13 +154,6 @@ export function renderChunk(
                 );
             }
             parts.push(renderedMessages[i]!);
-        }
-
-        const chip = commandChips?.get(origIdx);
-        if (chip) {
-            parts.push(
-                `\n<div class="cw-cmd-chip-slot" data-for-msg="${origIdx}">${chip}</div>`
-            );
         }
     }
     return parts.join('\n');

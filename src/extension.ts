@@ -320,12 +320,6 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     } catch (err) {
         channel.appendLine(`[Chat Wizard] Watch-logs store init failed (continuing without it): ${err}`);
     }
-    // The session reader shows a "Commands" chip after every response that
-    // triggered agent actions; it reads the same store the Commands view does.
-    if (logService) {
-        SessionWebviewPanel._logService = logService;
-    }
-
     // ── Commands view: one pipeline, fed by the session index ──────────────
     // Every Commands source is the chat artifact itself, so the Commands view
     // never reads a file of its own: it subscribes to the session index's typed
@@ -395,8 +389,6 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
                 refreshTimer = setTimeout(() => {
                     refreshTimer = undefined;
                     commandsViewProvider.refresh();
-                    // Keep the per-response chips of every open reader in sync.
-                    SessionWebviewPanel.refreshCommandChips();
                 }, 250);
             };
             context.subscriptions.push({
@@ -479,10 +471,6 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
                 }
                 showEventWebview(event, context.subscriptions);
             };
-            // The reader's per-response Commands chip rows open the exact same
-            // detail surface (visual diff for diff events, webview otherwise).
-            SessionWebviewPanel._onOpenLogEvent = openLogEvent;
-
             // Single-click / selection activation: guarantees the detail webview
             // opens on a plain click too — belt-and-braces on top of each tree
             // row's `command` (double-click / Enter) so "show full contents"
@@ -3772,7 +3760,13 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
                 // sources (Copilot agent chats) are no longer dropped just because
                 // their workspace id is not a VS Code workspace hash.
                 await cacheIntegration.loadIntoIndex(index, selectedIds, openFolderPaths);
-                channel.appendLine(`[Chat Wizard] Loaded ${cachedCount} cached sessions — only changed files will be re-parsed.`);
+                const withheld = cacheIntegration.cacheManager.skippedParseVersions;
+                channel.appendLine(
+                    `[Chat Wizard] Loaded ${index.size} of ${cachedCount} cached session(s) — `
+                    + (withheld.length > 0
+                        ? `the rest were parsed by an older build (parse version ${withheld.map((v) => v ?? 'unknown').join(', ')}) and are being re-parsed now.`
+                        : 'only changed files will be re-parsed.')
+                );
             } else {
                 channel.appendLine('[Chat Wizard] Empty cache — will re-parse all source files.');
             }

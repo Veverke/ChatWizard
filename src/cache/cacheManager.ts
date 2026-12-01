@@ -71,6 +71,15 @@ export interface DbSessionRow {
     sub_source: string | null;
     archived: number;
     user_archived: number;
+    /**
+     * `CACHE_SCHEMA_VERSION` of the build whose parser produced this row's
+     * `messages.blocks` (schema v7). `NULL` for rows written before v7.
+     *
+     * `loadAll` only restores rows written by the running build's parser, so an
+     * upgrade re-parses each chat exactly once — per session, hence per
+     * workspace scope (see `loadAll`).
+     */
+    parse_version: number | null;
 }
 
 export interface DbMessageRow {
@@ -141,6 +150,14 @@ export interface DbWorkspaceAliasRow {
 export interface ICacheManager {
     open(): void;
     loadAll(index: SessionIndex, workspaceIds?: string[], openFolderPaths?: string[]): Promise<void>;
+    /**
+     * Parse versions whose cached sessions the last `loadAll` withheld because
+     * they were produced by another parser build (schema v7).
+     *
+     * Diagnostics only: those sessions are left out of the index on purpose, so
+     * the watcher re-parses them. Empty in the steady state.
+     */
+    readonly skippedParseVersions: readonly (number | null)[];
     upsertSession(session: Session): void;
     upsertSessions(sessions: Session[]): void;
     removeSession(sessionId: string): void;
@@ -197,6 +214,12 @@ export class CacheManager implements ICacheManager {
     private readonly _dbPath: string;
     private _isOpen = false;
 
+    /**
+     * Parse versions withheld by the latest `loadAll` (schema v7).
+     * Diagnostics only — see `skippedParseVersions`.
+     */
+    private _lastSkippedParseVersions: (number | null)[] = [];
+
     // Prepared statements — created once in _initDb()
     private stmt: {
         upsertSession: BetterSqlite3.Statement;
@@ -248,6 +271,10 @@ export class CacheManager implements ICacheManager {
 
     get dbPath(): string {
         return this._dbPath;
+    }
+
+    get skippedParseVersions(): readonly (number | null)[] {
+        return this._lastSkippedParseVersions;
     }
 
     // ── Initialization ───────────────────────────────────────────────────────
@@ -302,6 +329,14 @@ export class CacheManager implements ICacheManager {
             this._migrateColumns();
             this._resetParseState();
             this.db.pragma(`user_version = ${CACHE_SCHEMA_VERSION}`);
+            // Nothing to mark here: invalidation is **per row**. Every row
+            // `upsertSession()` writes is stamped with
+            // `sessions.parse_version = CACHE_SCHEMA_VERSION`; the rows an
+            // upgrade keeps still carry the older (or, for pre-v7 caches, a
+            // `NULL`) stamp, so `loadAll` withholds them and the watcher
+            // re-parses exactly those chats once (see `loadAll`). A brand-new
+            // database has no rows at all, so its first parse stamps 7 as it
+            // goes — no global marker needed.
         }
         // If userVersion === CACHE_SCHEMA_VERSION, schema is already up-to-date
     }
@@ -309,16 +344,15 @@ export class CacheManager implements ICacheManager {
     /**
      * Drops the parse-state bookkeeping on a schema bump.
      *
-     * A bump means the **parser output** may differ from what is cached, not just
-     * the shape of the tables: version 4 added `messages.blocks`, version 5
-     * changed how a message's block list is bounded (chips are no longer dropped),
-     * and version 6 taught the shared tool vocabulary the Copilot agent host's own
-     * tool names (`powershell` / `edit` / `create` / `apply_patch` → `command` and
-     * `fileEdit` blocks instead of anonymous `tool` blocks).
-     * Without this reset a cached session would keep serving its old, poorer parse
-     * forever, because its source file has not changed — the exact "I still see no
-     * reasoning / edit chips after upgrading" report. One extra parse per chat,
-     * once.
+     * Historically this was *the* re-parse trigger: versions 4–6 cleared
+     * `parse_state` and expected the next startup to re-read every file. It
+     * never did — `FileWatcher.start()` skips `buildInitialIndex()` as soon as
+     * the cache restored a single session, and `parse_state` is not consulted
+     * on that path (nothing calls `_isFileUnchanged`), so the cached
+     * `messages.blocks` survived every upgrade. Kept for older databases and for
+     * an incremental parser that may return, but the **effective** invalidation
+     * is `sessions.parse_version`: `loadAll` only restores rows written by the
+     * running build's parser, and anything it withholds is re-parsed.
      */
     private _resetParseState(): void {
         if (!this.db) { return; }
@@ -353,6 +387,20 @@ export class CacheManager implements ICacheManager {
             // tool-call blocks materialize instead of loading `blocks = NULL` forever
             // because the source file has not changed.
         }
+
+        // Schema v7 — which parser produced a row's `messages.blocks`. Rows that
+        // predate the column keep `NULL` on purpose: that is what makes
+        // `loadAll` withhold them, so their blocks are re-parsed by *this*
+        // build's parser instead of being restored verbatim (the bug behind
+        // "Terminal Commands and the Diff Explorer read 0 for a workspace").
+        const sessionColumns = this.db.prepare('PRAGMA table_info(sessions)').all() as { name: string }[];
+        if (!sessionColumns.some((column) => column.name === 'parse_version')) {
+            try {
+                this.db.exec('ALTER TABLE sessions ADD COLUMN parse_version INTEGER');
+            } catch {
+                // Column already added by a concurrent IDE sharing the cache — safe to ignore.
+            }
+        }
     }
 
     private _prepareStatements(): void {
@@ -362,10 +410,10 @@ export class CacheManager implements ICacheManager {
             upsertSession: this.db.prepare(`
                 INSERT INTO sessions (id, source, workspace_id, workspace_path, title, model,
                     file_path, file_size_bytes, created_at, updated_at, parse_errors, source_notes,
-                    is_compacted, compaction_summary, sub_source, archived, user_archived)
+                    is_compacted, compaction_summary, sub_source, archived, user_archived, parse_version)
                 VALUES (@id, @source, @workspaceId, @workspacePath, @title, @model,
                     @filePath, @fileSizeBytes, @createdAt, @updatedAt, @parseErrors, @sourceNotes,
-                    @isCompacted, @compactionSummary, @subSource, @archived, @userArchived)
+                    @isCompacted, @compactionSummary, @subSource, @archived, @userArchived, @parseVersion)
                 ON CONFLICT(id) DO UPDATE SET
                     source = excluded.source,
                     workspace_id = excluded.workspace_id,
@@ -382,7 +430,8 @@ export class CacheManager implements ICacheManager {
                     compaction_summary = excluded.compaction_summary,
                     sub_source = excluded.sub_source,
                     archived = excluded.archived,
-                    user_archived = excluded.user_archived
+                    user_archived = excluded.user_archived,
+                    parse_version = excluded.parse_version
             `),
 
             upsertMessage: this.db.prepare(`
@@ -508,6 +557,11 @@ export class CacheManager implements ICacheManager {
             throw new Error('CacheManager failed to open database');
         }
 
+        // Reset the diagnostic first: callers (the startup log in
+        // `extension.ts`) read it right after this call and must never see a
+        // previous pass's outcome.
+        this._lastSkippedParseVersions = [];
+
         // If workspaceIds is explicitly empty, load nothing
         if (workspaceIds && workspaceIds.length === 0) { return; }
 
@@ -554,6 +608,32 @@ export class CacheManager implements ICacheManager {
             // No filter — load all sessions (backward compat)
             sessionRows = this.stmt.getAllSessions.all() as DbSessionRow[];
         }
+        if (sessionRows.length === 0) { return; }
+
+        // ── Parse-version guard (schema v7) ───────────────────────────────────
+        // Restoring a row whose `messages.blocks` were produced by a *different*
+        // parser output version would freeze that chat: the warm start in
+        // `FileWatcher.start()` skips `buildInitialIndex()`, and an unchanged
+        // chat file raises no watcher event, so nothing would ever re-parse it.
+        // That is exactly how a fixed tool vocabulary (`powershell` / `edit` /
+        // `create` → `command` / `fileEdit`) failed to reach Terminal Commands
+        // and the Diff Explorer while the cached blocks stayed anonymous `tool`
+        // blocks. Leaving such rows out of the index makes them "missing on
+        // disk" to the watcher, which re-parses them (`buildInitialIndex` on a
+        // cold start, `reconcileMissingSessionsAsync` on a warm one).
+        //
+        // The check is per row, not per database, on purpose: a re-parse only
+        // covers the *current window's* workspace scope, so a global stamp would
+        // let the first window to start vouch for every other repository.
+        const staleVersions = new Set<number | null>();
+        sessionRows = sessionRows.filter((row) => {
+            if (row.parse_version === CACHE_SCHEMA_VERSION) { return true; }
+            staleVersions.add(row.parse_version ?? null);
+            return false;
+        });
+        // Assigned before the early return: withholding *every* row is the
+        // upgrade case, and it is the one worth reporting in the log.
+        this._lastSkippedParseVersions = [...staleVersions];
         if (sessionRows.length === 0) { return; }
 
         // Load all messages in a single query and group by session_id
@@ -1118,6 +1198,8 @@ export class CacheManager implements ICacheManager {
             subSource: session.subSource ?? null,
             archived: session.archived ? 1 : 0,
             userArchived: session.userArchived ? 1 : 0,
+            // Stamp which parser produced this row's blocks (schema v7).
+            parseVersion: CACHE_SCHEMA_VERSION,
         };
     }
 
@@ -1222,7 +1304,8 @@ CREATE TABLE IF NOT EXISTS sessions (
     compaction_summary TEXT,
     sub_source    TEXT,
     archived      INTEGER NOT NULL DEFAULT 0,
-    user_archived INTEGER NOT NULL DEFAULT 0
+    user_archived INTEGER NOT NULL DEFAULT 0,
+    parse_version INTEGER
 );
 
 CREATE TABLE IF NOT EXISTS messages (

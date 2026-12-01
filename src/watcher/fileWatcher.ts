@@ -171,8 +171,16 @@ export class ChatWizardWatcher implements vscode.Disposable {
                 await this.reconcileMissingSessionsAsync();
             })();
         } else {
-            this.channel.appendLine('[Chat Wizard] No cached sessions found — performing full re-parse of source files.');
+            this.channel.appendLine(
+                '[Chat Wizard] No restorable cache (empty, or written by an older parser) — performing full re-parse of source files.'
+            );
             await this.buildInitialIndex(indexClaude, indexCopilot, indexCline, indexRooCode, indexCursor, indexWindsurf, indexAider, indexAntigravity, indexChronicle, indexContinue, indexAmazonQ, indexGemini, indexTabnine);
+            // Nothing to stamp here: every session the scan parses is written
+            // with `sessions.parse_version = CACHE_SCHEMA_VERSION`, so the next
+            // start restores it — while a chat this scan could not reach keeps
+            // its older stamp and is re-parsed on that later start (see
+            // `CacheManager.loadAll`). An interrupted scan therefore cannot
+            // vouch for chats it never read.
         }
 
         if (indexClaude) {

@@ -3,7 +3,8 @@
  *
  * Cache round-trip for `Message.blocks` (schema v4) and the in-place
  * `messages.blocks` column migration that keeps user data on upgrade, plus the
- * v5 bump that re-parses chats whose blocks were cut by the old block budget.
+ * parse-version marker (schema v7) that actually makes an upgrade re-parse the
+ * cached chats instead of serving the older parser's blocks forever.
  */
 
 import * as assert from 'assert';
@@ -13,6 +14,7 @@ import * as path from 'path';
 import BetterSqlite3 from 'better-sqlite3';
 import { CacheManager } from '../../src/cache/cacheManager';
 import { CACHE_SCHEMA_VERSION } from '../../src/cache/schemaVersion';
+import { SessionIndex } from '../../src/index/sessionIndex';
 import { Session, MessageBlock } from '../../src/types/index';
 
 const BLOCKS: MessageBlock[] = [
@@ -48,6 +50,25 @@ function tmpDir(): string {
     const dir = path.join(os.tmpdir(), `cw-cache-blocks-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`);
     fs.mkdirSync(dir, { recursive: true });
     return dir;
+}
+
+/**
+ * Reads a cached session's parse-version stamp straight from SQLite.
+ *
+ * `sessions.parse_version` is what `CacheManager.loadAll` consults before
+ * restoring a row, so asserting on it is asserting on the actual re-parse
+ * trigger rather than on an in-memory side channel.
+ */
+function parseVersionOf(dir: string, sessionId: string): number | null {
+    const raw = new BetterSqlite3(path.join(dir, 'chatwizard-cache.db'));
+    try {
+        const row = raw.prepare('SELECT parse_version FROM sessions WHERE id = ?').get(sessionId) as
+            | { parse_version: number | null }
+            | undefined;
+        return row?.parse_version ?? null;
+    } finally {
+        raw.close();
+    }
 }
 
 suite('CacheManager — message blocks (schema v4)', () => {
@@ -134,16 +155,20 @@ suite('CacheManager — message blocks (schema v4)', () => {
             const raw = new BetterSqlite3(path.join(dir, 'chatwizard-cache.db'));
             const names = (raw.prepare('PRAGMA table_info(messages)').all() as { name: string }[])
                 .map((column) => column.name);
+            const sessionNames = (raw.prepare('PRAGMA table_info(sessions)').all() as { name: string }[])
+                .map((column) => column.name);
             const version = raw.pragma('user_version', { simple: true }) as number;
             const tags = raw.prepare('SELECT label FROM tags').all() as { label: string }[];
             const parseState = raw.prepare('SELECT COUNT(*) AS cnt FROM parse_state').get() as { cnt: number };
             raw.close();
 
             assert.ok(names.includes('blocks'), 'blocks column must be added');
+            assert.ok(sessionNames.includes('parse_version'), 'parse_version column must be added');
             assert.strictEqual(version, CACHE_SCHEMA_VERSION);
             assert.deepStrictEqual(tags.map((tag) => tag.label), ['keep-me']);
-            // Parse state is cleared so existing sessions are re-parsed once and
-            // gain their reasoning / tool blocks.
+            // Parse state is cleared, and — the part that actually re-parses —
+            // every pre-existing session row stays unstamped (NULL), so
+            // `loadAll` withholds it and the chat is parsed again.
             assert.strictEqual(parseState.cnt, 0);
         } finally {
             upgraded.close();
@@ -181,6 +206,13 @@ suite('CacheManager — message blocks (schema v4)', () => {
             assert.strictEqual(version, CACHE_SCHEMA_VERSION);
             assert.strictEqual(parseState.cnt, 0, 'every chat must be re-parsed once after the bump');
             assert.deepStrictEqual(tags.map((tag) => tag.label), ['keep-me'], 'user data survives');
+            // The row the upgrade kept carries no parse stamp, so `loadAll`
+            // withholds it and the chat is parsed again.
+            assert.strictEqual(
+                parseVersionOf(dir, 's7'),
+                null,
+                'a pre-v7 row must stay unstamped so the cold start re-parses it'
+            );
         } finally {
             upgraded.close();
         }
@@ -218,8 +250,56 @@ suite('CacheManager — message blocks (schema v4)', () => {
             assert.strictEqual(version, CACHE_SCHEMA_VERSION);
             assert.strictEqual(parseState.cnt, 0, 'every chat must be re-parsed once after the bump');
             assert.deepStrictEqual(tags.map((tag) => tag.label), ['keep-me'], 'user data survives');
+            assert.strictEqual(
+                parseVersionOf(dir, 's8'),
+                null,
+                'a pre-v7 row must stay unstamped so the cold start re-parses it'
+            );
         } finally {
             upgraded.close();
         }
+    });
+
+    /**
+     * The regression guard for the bug that made every "re-parse after a bump"
+     * mechanism a no-op: restoring rows whose `messages.blocks` were produced by
+     * another parser build.
+     *
+     * A warm start restores sessions from SQLite and then **skips**
+     * `buildInitialIndex()`, and an unchanged chat file raises no watcher event —
+     * so cached `messages.blocks` (what the Commands view projects) would stay
+     * exactly as the older parser wrote them, forever. Withholding those rows is
+     * what makes the watcher see them as "on disk but not indexed" and re-parse
+     * them.
+     */
+    test('loadAll withholds rows a different parser build wrote', async () => {
+        cache.upsertSession(makeSession('s1', BLOCKS));
+
+        const raw = new BetterSqlite3(path.join(dir, 'chatwizard-cache.db'));
+        raw.prepare('UPDATE sessions SET parse_version = ? WHERE id = ?').run(CACHE_SCHEMA_VERSION - 1, 's1');
+        raw.close();
+
+        const index = new SessionIndex();
+        await cache.loadAll(index);
+        assert.strictEqual(index.size, 0, 'a row written by another parser build must not populate the index');
+        assert.deepStrictEqual(
+            [...cache.skippedParseVersions],
+            [CACHE_SCHEMA_VERSION - 1],
+            'the withheld parse version is reported for the startup log'
+        );
+
+        // A re-parse stamps the row with the running build, so the next warm
+        // start may restore it again.
+        cache.upsertSession(makeSession('s1', BLOCKS));
+        const restored = new SessionIndex();
+        await cache.loadAll(restored);
+        assert.strictEqual(restored.size, 1);
+        assert.deepStrictEqual(restored.get('s1')!.messages[1].blocks, BLOCKS);
+        assert.deepStrictEqual([...cache.skippedParseVersions], [], 'nothing withheld once the row is current');
+    });
+
+    test('upsertSession stamps the row with the current parse version', () => {
+        cache.upsertSession(makeSession('s2', BLOCKS));
+        assert.strictEqual(parseVersionOf(dir, 's2'), CACHE_SCHEMA_VERSION);
     });
 });
