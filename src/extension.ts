@@ -359,7 +359,9 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
             const executedCommandsProvider = new ExecutedCommandsProvider(logService, resolveLogSessionTitle);
             const toolCallsProvider = new ToolCallsProvider(logService, resolveLogSessionTitle);
             const timelineProvider = new UnifiedTimelineProvider(logService, resolveLogSessionTitle);
-            const diffExplorerProvider = new DiffExplorerProvider(logService);
+            // The Diff Explorer is session-first too, so its chat rows use the
+            // same live title resolver as the other three sections.
+            const diffExplorerProvider = new DiffExplorerProvider(logService, resolveLogSessionTitle);
             // One sidebar view ("Commands") whose four sections are Terminal
             // Commands / LLM Tool Calls / Unified Timeline / Diff Explorer.
             const commandsViewProvider = new CommandsViewProvider(

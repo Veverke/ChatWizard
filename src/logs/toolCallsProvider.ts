@@ -1,7 +1,8 @@
 import * as vscode from 'vscode';
 import { LogService } from './logService';
 import { ToolCallEvent } from './types';
-import { LogViewFilters, emptyLogFilters, hasActiveFilters, matchesLogFilters } from './logFilters';
+import { LogViewFilters, emptyLogFilters, hasActiveFilters } from './logFilters';
+import { queryScopedEvents } from './scopedEventQuery';
 import {
     ExecSessionTitleResolver,
     resolveGroupTitle,
@@ -46,7 +47,7 @@ import { createLogger } from '../utils/logger';
 
 const logWatch = createLogger().withContext('WatchLogs');
 
-/** Hard cap on rows pulled out of the store for one render. */
+/** Hard cap on tool-call rows rendered for one section render. */
 export const MAX_TOOL_CALLS_PER_QUERY = 2000;
 
 // ---------------------------------------------------------------------------
@@ -294,6 +295,8 @@ export class ToolCallsProvider implements vscode.TreeDataProvider<ToolCallsTreeN
      * `getChildren()` on a filtered-to-nothing section would re-run the query.
      */
     private _built = false;
+    /** True when the row budget stopped the query (older tool calls exist). */
+    private _capped = false;
 
     constructor(
         private readonly logService: LogService,
@@ -334,6 +337,11 @@ export class ToolCallsProvider implements vscode.TreeDataProvider<ToolCallsTreeN
     /** True when a search / agent / failures filter is narrowing this section. */
     filtersActive(): boolean {
         return hasActiveFilters(this._filters);
+    }
+
+    /** True when `MAX_TOOL_CALLS_PER_QUERY` stopped the query. */
+    isCapped(): boolean {
+        return this._capped;
     }
 
     /** Re-query the store and rebuild the tree. */
@@ -394,29 +402,29 @@ export class ToolCallsProvider implements vscode.TreeDataProvider<ToolCallsTreeN
     private _buildGroups(): ToolCallsGroupItem[] {
         let events: ToolCallEvent[];
         try {
-            events = this.logService.getEvents({
-                type: 'toolCall',
-                tool: this._filters.tool,
-                order: 'desc',
+            // Scoped (and paged) by `queryScopedEvents`: the budget must be
+            // spent on this workspace's calls, not on the newest calls of every
+            // repository in the shared store.
+            const result = queryScopedEvents(this.logService, {
+                filter: { type: 'toolCall', tool: this._filters.tool, order: 'desc' },
+                filters: {
+                    search: this._filters.search,
+                    failuresOnly: this._filters.failuresOnly,
+                    workspacePaths: this._filters.workspacePaths,
+                },
                 limit: MAX_TOOL_CALLS_PER_QUERY,
-            }) as ToolCallEvent[];
+            });
+            events = result.events as ToolCallEvent[];
+            this._capped = result.capped;
         } catch (err) {
             // A broken/degraded store must never break tree rendering.
             logWatch.warn('tool calls query failed: %s', err);
+            this._capped = false;
             return [];
         }
 
         const bySession = new Map<string, ToolCallEvent[]>();
         for (const event of events) {
-            // Search + failures-only are applied here (the store handles the
-            // type/tool facets); both share the predicates with the timeline.
-            if (!matchesLogFilters(event, {
-                search: this._filters.search,
-                failuresOnly: this._filters.failuresOnly,
-                workspacePaths: this._filters.workspacePaths,
-            })) {
-                continue;
-            }
             const key = event.sessionId ?? '(no session)';
             const bucket = bySession.get(key);
             if (bucket) {

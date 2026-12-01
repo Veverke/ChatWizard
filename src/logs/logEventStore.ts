@@ -29,6 +29,7 @@ import {
     LogSourceTool,
     getEventFilePath,
 } from './types';
+import { workspacePathInScope, workspaceScopeClause } from './logWorkspaceScope';
 
 // ── Constants ────────────────────────────────────────────────────────────────
 
@@ -53,6 +54,15 @@ export const MAX_EVENTS_PER_QUERY = 5000;
 
 /** Default number of rows returned when the caller omits `limit`. */
 export const DEFAULT_EVENTS_PER_QUERY = 200;
+
+/**
+ * Ids fetched per follow-up statement.
+ *
+ * `getEvents` orders and pages on a narrow `id` projection and then loads the
+ * rows for that page, so a page never drags every payload through the sorter.
+ * The chunks stay well below the oldest SQLite bind-parameter limits.
+ */
+const MAX_IDS_PER_FETCH = 900;
 
 // ── Common store contract ────────────────────────────────────────────────────
 
@@ -295,6 +305,17 @@ private _prepareStatements(): void {
      * Query normalized events, intersecting every provided filter field (AND).
      * Returns the matching events ordered by timestamp (default: newest first)
      * and capped at `MAX_EVENTS_PER_QUERY`.
+     *
+     * The workspace scope (`workspacePaths`) is translated into SQL rather than
+     * left to the caller: filtering it in memory after the query would make the
+     * cap apply to the whole store, and a busy neighbouring repository would
+     * then push the active workspace's rows out of the result.
+     *
+     * The read is two-phase — order/page over ids, then load the rows of that
+     * page — because a sorter carrying whole payloads made a 5 000-row page
+     * take about a second once the store held a few tens of thousands of
+     * events. The panels refresh on a debounce, so that cost was paid
+     * repeatedly while an agent was working.
      */
     getEvents(filter: LogEventFilter = {}): LogEvent[] {
         if (!this.db) { this.open(); }
@@ -332,6 +353,12 @@ private _prepareStatements(): void {
             params.push(filter.workspaceId);
         }
 
+        const scope = workspaceScopeClause(filter.workspacePaths);
+        if (scope) {
+            where.push(scope.clause);
+            params.push(...scope.params);
+        }
+
         if (filter.from) {
             where.push('timestamp >= ?');
             params.push(filter.from);
@@ -351,11 +378,36 @@ private _prepareStatements(): void {
         const order = filter.order === 'asc' ? 'ASC' : 'DESC';
 
         const whereSql = where.length > 0 ? `WHERE ${where.join(' AND ')}` : '';
-        const sql = `SELECT * FROM agent_events ${whereSql} ORDER BY timestamp ${order} LIMIT ? OFFSET ?`;
-        params.push(limit, offset);
 
-        const rows = this.db.prepare(sql).all(...params) as DbLogEventRow[];
-        return rows.map(rowToEvent);
+        // Order + page on a narrow projection first. Sorting the full rows made
+        // a 5 000-row page take ~1 s on a store of a few tens of thousands of
+        // events, because every payload travelled through the sorter; ids do
+        // the same job in a fraction of the time.
+        const ids = this.db
+            .prepare(`SELECT id FROM agent_events ${whereSql} ORDER BY timestamp ${order} LIMIT ? OFFSET ?`)
+            .all(...params, limit, offset) as Array<{ id: string }>;
+        if (ids.length === 0) { return []; }
+
+        // Load the rows for that page (primary-key lookups) and restore the
+        // requested order, which `IN (...)` does not preserve.
+        const rows = new Map<string, DbLogEventRow>();
+        for (let start = 0; start < ids.length; start += MAX_IDS_PER_FETCH) {
+            const chunk = ids.slice(start, start + MAX_IDS_PER_FETCH).map((row) => row.id);
+            const placeholders = chunk.map(() => '?').join(', ');
+            const statement = this.db.prepare(
+                `SELECT * FROM agent_events WHERE id IN (${placeholders})`
+            );
+            for (const row of statement.all(...chunk) as DbLogEventRow[]) {
+                rows.set(row.id, row);
+            }
+        }
+
+        const events: LogEvent[] = [];
+        for (const { id } of ids) {
+            const row = rows.get(id);
+            if (row) { events.push(rowToEvent(row)); }
+        }
+        return events;
     }
 
     /** Total number of stored events. */
@@ -560,6 +612,7 @@ function matchesFilter(event: LogEvent, filter: LogEventFilter): boolean {
 
     if (filter.filePath && getEventFilePath(event) !== filter.filePath) { return false; }
     if (filter.workspaceId && event.workspaceId !== filter.workspaceId) { return false; }
+    if (!workspacePathInScope(event.workspacePath, filter.workspacePaths)) { return false; }
     if (filter.from && event.timestamp < filter.from) { return false; }
     if (filter.to && event.timestamp > filter.to) { return false; }
 

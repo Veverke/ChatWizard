@@ -27,6 +27,8 @@ export * from './logService';
 export * from './projectSessionToEvents';
 export * from './diffText';
 export * from './logFilters';
+export * from './logWorkspaceScope';
+export * from './scopedEventQuery';
 export * from './logStats';
 export { classifyAgentTool, normalizeToolName, fileOperationOf } from '../parsers/agentToolMapping';
 export type { AgentToolKind, AgentFileOperation } from '../parsers/agentToolMapping';

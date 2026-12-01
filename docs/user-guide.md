@@ -203,9 +203,13 @@ replacement text only (additions-only patches), while Cline and Aider patches ca
   calls, errors, planner steps). Use the filter icon (or
   `Chat Wizard: Filter Unified Timeline…`) to focus on failures, diffs, or commands only.
   Tool-call rows carry the same `toolName [target]` label as the LLM Tool Calls section.
-- **Diff Explorer** lists every changed file **alphabetically** — each file expands into its
-  change rows **newest first**, so you keep the edit timeline of that file (`create`,
-  `diff`, `move`, `rename`, …), interleaved as they actually happened. Double-click a change
+- **Diff Explorer** lists every chat that changed files (**newest chat first**), each chat expands
+  into its changed files (**alphabetical**), and each file into its change rows **newest first**
+  (`create`, `diff`, `move`, `rename`, …) — so the section answers *"what did this conversation
+  change"* like the other three sections do, and a file's row only holds the edits of *that*
+  chat. A file edited by three chats appears under each of them (the section subtitle counts
+  distinct files, so it is not counted three times). Right-click a chat row → **Open Chat** to
+  jump to the conversation. Double-click a change
   (or use
   `Open Visual Diff`) to see it in VS Code's native diff editor — side-by-side or inline,
   with coloured rows, word-level highlighting and "collapse unchanged regions", exactly like
@@ -244,6 +248,16 @@ The underlying event store is a read-only SQLite database
 (`chatwizard-log-events.db`, colocated with the session cache); events are re-indexed
 automatically whenever a Copilot session file, Cline/Roo Code task, Aider history file or
 Windsurf workspace database is created or rewritten by the tool.
+
+**Why a section can show `· capped`.** Every section is scoped to the workspace folder(s)
+the window has open, and the scope is applied *inside* the query — so the row budget
+(2000 rows for the three lists, 5000 for the Unified Timeline, and at most 2000 change rows
+for the Diff Explorer) is spent on this repository instead of on whichever repository was
+busiest. When a section fills that budget, older rows of *this* workspace exist but are not
+rendered, and the section subtitle says `· capped` rather than implying the history starts
+there. Nested repositories count as part of their root, and a folder written with either
+path separator or either casing (Windows) is the same folder. Narrow the view with the
+search box or the agent filter to reach further back.
 
 Each panel can also be opened as a standalone editor tab:
 

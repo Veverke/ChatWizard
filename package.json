@@ -904,6 +904,11 @@
         "category": "Chat Wizard"
       },
       {
+        "command": "chatwizard.logs.diffs.openSession",
+        "title": "Open Chat",
+        "category": "Chat Wizard"
+      },
+      {
         "command": "chatwizard.showDiffExplorer",
         "title": "Show Diff Explorer",
         "category": "Chat Wizard",
@@ -1266,6 +1271,11 @@
           "command": "chatwizard.logs.timeline.openDiff",
           "when": "viewItem == logsEvent.diff",
           "group": "1_logs@3"
+        },
+        {
+          "command": "chatwizard.logs.diffs.openSession",
+          "when": "viewItem == logsDiffSession",
+          "group": "1_logs@0"
         },
         {
           "command": "chatwizard.logs.diff.viewDiff",
@@ -1938,6 +1948,10 @@
         },
         {
           "command": "chatwizard.logs.timeline.openDiff",
+          "when": "false"
+        },
+        {
+          "command": "chatwizard.logs.diffs.openSession",
           "when": "false"
         },
         {

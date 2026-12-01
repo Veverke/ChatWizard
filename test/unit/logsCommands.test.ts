@@ -338,6 +338,7 @@ suite('logsCommands — registration', () => {
             'chatwizard.logs.timeline.showDetails',
             'chatwizard.showDiffExplorer',
             'chatwizard.logs.diffs.refresh',
+            'chatwizard.logs.diffs.openSession',
             'chatwizard.logs.diff.viewDiff',
             'chatwizard.logs.diff.openPatch',
             'chatwizard.logs.diff.copy',
@@ -874,6 +875,14 @@ suite('logsCommands — diffs', () => {
     test('refresh refreshes the diff explorer', () => {
         h.run('chatwizard.logs.diffs.refresh');
         assert.strictEqual(h.diffs.refresh.calledOnce, true);
+    });
+
+    test('openSession forwards the chat row session', () => {
+        h.run('chatwizard.logs.diffs.openSession', { sessionId: 'sess-diffs' });
+
+        const last = h.executed.at(-1);
+        assert.strictEqual(last?.command, 'chatwizard.openSession');
+        assert.deepStrictEqual(last?.args, [{ id: 'sess-diffs' }]);
     });
 
     test('viewDiff requires a change row', async () => {

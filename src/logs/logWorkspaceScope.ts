@@ -1,0 +1,121 @@
+/**
+ * src/logs/logWorkspaceScope.ts
+ *
+ * One definition of "this event belongs to that workspace root".
+ *
+ * The Commands view is scoped to the open workspace(s) — a structural scope,
+ * not a user filter (see `src/logs/logFilters.ts`). Until this module existed
+ * the scope only lived as a *post-query* predicate: every section pulled the
+ * newest N rows of the whole store and then dropped the rows belonging to the
+ * other repositories. A busy neighbouring workspace therefore ate the row
+ * budget and the active workspace looked almost empty (the Diff Explorer
+ * showing a few hundred changes from the last hour while a whole day of edits
+ * was missing, because another repo had produced the newest rows).
+ *
+ * The two halves below must agree:
+ *
+ *   - `workspacePathInScope` — authoritative predicate (in-memory store +
+ *     `matchesWorkspaceScope`, applied again as a safety net after a query);
+ *   - `workspaceScopeClause` — its SQL translation, so the store's row cap
+ *     applies to the *scoped* set instead of the whole store.
+ *
+ * The SQL side is deliberately a superset (SQLite's `LIKE` is case-insensitive
+ * for ASCII, and both path separators are accepted); the predicate then trims
+ * whatever the SQL matched too generously, so no event of the active workspace
+ * is ever hidden by the pre-filter.
+ */
+
+import * as path from 'path';
+
+/** Windows paths are compared case-insensitively, POSIX paths are not. */
+const CASE_INSENSITIVE = process.platform === 'win32';
+
+/**
+ * Normalize a workspace path for prefix comparison: one separator flavour,
+ * no trailing separator and (on Windows) lower-cased.
+ */
+export function normalizeWorkspacePath(workspacePath: string): string {
+    const normalized = path.normalize((workspacePath ?? '').replace(/[\\/]/g, path.sep));
+    // `C:\src\_\ChatWizard\` and `C:\src\_\ChatWizard` are the same root: a
+    // trailing separator would make every prefix test fail.
+    const trimmed = normalized.replace(/[\\/]+$/, '');
+    const canonical = trimmed.length > 0 ? trimmed : normalized;
+    return CASE_INSENSITIVE ? canonical.toLowerCase() : canonical;
+}
+
+/**
+ * Whether an event's workspace path belongs to one of the given roots.
+ *
+ * Semantics (shared with `matchesWorkspaceScope`):
+ *   - no roots → no restriction at all;
+ *   - an event without a workspace cannot be attributed → kept (hiding it
+ *     would silently drop unsessioned rows that may well belong to the root);
+ *   - otherwise the event path must equal a root or sit below it.
+ */
+export function workspacePathInScope(
+    workspacePath: string | undefined,
+    workspacePaths: readonly string[] | undefined
+): boolean {
+    if (!workspacePaths || workspacePaths.length === 0) { return true; }
+    if (!workspacePath || workspacePath.length === 0) { return true; }
+
+    const normalized = normalizeWorkspacePath(workspacePath);
+    return workspacePaths.some((root) => {
+        const normalizedRoot = normalizeWorkspacePath(root);
+        if (normalizedRoot.length === 0) { return false; }
+        return normalized === normalizedRoot
+            || normalized.startsWith(`${normalizedRoot}${path.sep}`);
+    });
+}
+
+/** Escape the LIKE metacharacters (`\`, `%`, `_`) for an `ESCAPE '\'` pattern. */
+function escapeLike(literal: string): string {
+    return literal.replace(/[\\%_]/g, (match) => `\\${match}`);
+}
+
+/**
+ * SQL translation of `workspacePathInScope` for the `agent_events` table.
+ *
+ * Returns `undefined` when no scope is set (callers then skip the clause).
+ * Each root contributes an exact match plus a "below this root" prefix match,
+ * in both separator flavours, because the store keeps paths exactly as the
+ * agent tool wrote them (`c:\src\selling`, `C:\src\selling`, `c:/src/selling`
+ * are all in the wild).
+ */
+export function workspaceScopeClause(
+    workspacePaths: readonly string[] | undefined,
+    column = 'workspace_path'
+): { clause: string; params: string[] } | undefined {
+    if (!workspacePaths || workspacePaths.length === 0) { return undefined; }
+
+    const roots: string[] = [];
+    const seen = new Set<string>();
+    for (const root of workspacePaths) {
+        const normalized = normalizeWorkspacePath(root);
+        if (normalized.length === 0 || seen.has(normalized)) { continue; }
+        seen.add(normalized);
+        roots.push(normalized);
+    }
+    if (roots.length === 0) { return undefined; }
+
+    // Unattributable rows are kept, exactly like the predicate does.
+    const tests: string[] = [`${column} IS NULL`, `${column} = ''`];
+    const params: string[] = [];
+
+    for (const root of roots) {
+        const variants: Array<{ text: string; separator: string }> = [
+            { text: root, separator: path.sep },
+        ];
+        const forward = root.replace(/\\/g, '/');
+        if (forward !== root) { variants.push({ text: forward, separator: '/' }); }
+
+        for (const variant of variants) {
+            tests.push(`${column} LIKE ? ESCAPE '\\'`);
+            params.push(escapeLike(variant.text));
+            tests.push(`${column} LIKE ? ESCAPE '\\'`);
+            params.push(`${escapeLike(variant.text)}${escapeLike(variant.separator)}%`);
+        }
+    }
+
+    return { clause: `(${tests.join(' OR ')})`, params };
+}
