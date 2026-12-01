@@ -278,6 +278,38 @@ function firstLine(text: string): string {
 }
 
 /**
+ * Reads the raw `workspace.yaml` metadata of an agent-host session.
+ *
+ * Returns an empty object when the file is missing or unreadable — a chat
+ * started seconds ago may only have its transcript.
+ *
+ * @param sessionDir Absolute path of `…/session-state/<sessionId>`.
+ */
+export function readCopilotAgentWorkspaceMeta(sessionDir: string): Record<string, string> {
+    try {
+        return parseCopilotAgentWorkspaceYaml(
+            fs.readFileSync(path.join(sessionDir, 'workspace.yaml'), 'utf8')
+        );
+    } catch {
+        return {};
+    }
+}
+
+/**
+ * The chat title carried by `workspace.yaml`, or `undefined` when it has none.
+ *
+ * This is the *only* place a user rename shows up: renaming a chat in Copilot
+ * rewrites `workspace.yaml` (`name: <new title>` plus `user_named: true`) and
+ * appends nothing to `events.jsonl`, so the transcript never changes. Exported
+ * so the live/warm-start title refresh uses the exact rule this parser applies
+ * and cannot drift from it.
+ */
+export function copilotAgentTitleFromMeta(meta: Record<string, string>): string | undefined {
+    const title = firstLine(meta['name'] ?? '');
+    return title.length > 0 ? title : undefined;
+}
+
+/**
  * Normalizes a `content` value: Copilot writes a plain string today, but a
  * future/other producer may send the multimodal `[{type:'text', text}]` array
  * shape (as Cline 4.x does) — accept both.
@@ -398,15 +430,11 @@ export function parseCopilotAgentSession(sessionDir: string, workspaceId?: strin
     const errors: string[] = [];
     const sessionId = path.basename(sessionDir);
     const eventsFile = path.join(sessionDir, 'events.jsonl');
-    const workspaceFile = path.join(sessionDir, 'workspace.yaml');
 
     // ── workspace.yaml (optional) ────────────────────────────────────────────
-    let meta: Record<string, string> = {};
-    try {
-        meta = parseCopilotAgentWorkspaceYaml(fs.readFileSync(workspaceFile, 'utf8'));
-    } catch {
-        // Optional — a session started seconds ago may not have it yet.
-    }
+    // Absent for a session started seconds ago; never fatal. This is also the
+    // only place a chat *rename* is recorded (see `copilotAgentTitleFromMeta`).
+    const meta: Record<string, string> = readCopilotAgentWorkspaceMeta(sessionDir);
 
     const emptySession = (): Session => ({
         id: sessionId,
@@ -586,7 +614,8 @@ export function parseCopilotAgentSession(sessionDir: string, workspaceId?: strin
     const firstUser = messages.find(m => m.role === 'user')?.content ?? '';
     // `name` may be a whole multi-line prompt (block scalar / escaped \r\n);
     // the chat's title is its first line. Never surface the raw `|-` marker.
-    const title = firstLine(meta['name'] ?? '') || firstLine(firstUser) || 'Untitled Session';
+    // A user rename rewrites `name` only — hence the title refresh in the watcher.
+    const title = copilotAgentTitleFromMeta(meta) ?? (firstLine(firstUser) || 'Untitled Session');
 
     let createdAt = meta['created_at'] || firstTs;
     let updatedAt = meta['updated_at'] || lastTs;

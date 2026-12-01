@@ -14,6 +14,7 @@ import { removeTempDir } from '../helpers/fsCleanup';
 import { ChatWizardWatcher } from '../../src/watcher/fileWatcher';
 import { WorkspaceScopeManager, ExtensionContextLike } from '../../src/watcher/workspaceScope';
 import { SessionIndex } from '../../src/index/sessionIndex';
+import { parseCopilotSession } from '../../src/parsers/copilot';
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -566,3 +567,113 @@ suite('ChatWizardWatcher — collectAntigravitySessionsAsync', () => {
         assert.ok(calls.length >= 2);
     });
 });
+
+// ---------------------------------------------------------------------------
+// Copilot agent-host chat renames
+//
+// A rename rewrites `workspace.yaml` only (name + user_named) — `events.jsonl`
+// stays byte-identical. The warm start restores the title from the SQLite cache
+// and the reconcile pass compares paths, so before `refreshSessionTitlesAsync()`
+// the Sessions view kept the old title forever.
+// ---------------------------------------------------------------------------
+
+suite('ChatWizardWatcher.refreshSessionTitlesAsync', () => {
+    const SESSION_ID = 'a1b2c3d4-0000-4000-8000-000000000001';
+    let root: string;
+    let index: SessionIndex;
+    let watcher: ChatWizardWatcher;
+
+    function makeWatcher(): ChatWizardWatcher {
+        const channel = makeChannel();
+        const { context } = makeContext([]);
+        const scopeManager = new WorkspaceScopeManager(context);
+        return new ChatWizardWatcher(index, channel as unknown as import('vscode').OutputChannel, scopeManager);
+    }
+
+    /** `<root>/<id>/{events.jsonl,workspace.yaml}` — the agent-host layout. */
+    function writeAgentSession(name: string): string {
+        const dir = path.join(root, SESSION_ID);
+        fs.mkdirSync(dir, { recursive: true });
+        const events = [
+            { type: 'session.start', data: { sessionId: SESSION_ID, selectedModel: 'gpt-6-luna', context: { cwd: root } }, id: 'e1', timestamp: '2026-11-12T23:23:18.820Z' },
+            { type: 'user.message', data: { content: 'original prompt' }, id: 'e2', timestamp: '2026-11-12T23:23:49.070Z' },
+            { type: 'assistant.message', data: { content: 'sure' }, id: 'e3', timestamp: '2026-11-12T23:23:55.000Z' },
+        ];
+        fs.writeFileSync(
+            path.join(dir, 'events.jsonl'),
+            events.map(e => JSON.stringify(e)).join('\n') + '\n',
+            'utf8'
+        );
+        fs.writeFileSync(
+            path.join(dir, 'workspace.yaml'),
+            [
+                `id: ${SESSION_ID}`,
+                `cwd: ${root}`,
+                `name: ${name}`,
+                'user_named: true',
+                'created_at: 2026-11-12T23:23:17.872Z',
+                'updated_at: 2026-11-12T23:23:47.027Z',
+                '',
+            ].join('\n'),
+            'utf8'
+        );
+        return dir;
+    }
+
+    setup(async () => {
+        root = fs.mkdtempSync(path.join(os.tmpdir(), 'cw-title-refresh-'));
+        index = new SessionIndex();
+        watcher = makeWatcher();
+        // Simulate the warm start: the transcript is indexed with the old title.
+        writeAgentSession('original prompt');
+        index.batchUpsert(await watcher.collectCopilotAgentSessionsAsync(undefined, root));
+    });
+
+    teardown(() => { removeTempDir(root); });
+
+    test('re-indexes a chat whose only change is the title in workspace.yaml', async () => {
+        assert.strictEqual(index.getTitleFor(SESSION_ID), 'original prompt');
+
+        // Copilot renames the chat: workspace.yaml is rewritten, events.jsonl is not.
+        writeAgentSession('renamed in Copilot');
+
+        const refreshed = await watcher.refreshSessionTitlesAsync();
+
+        assert.strictEqual(refreshed, 1);
+        assert.strictEqual(index.getTitleFor(SESSION_ID), 'renamed in Copilot');
+    });
+
+    test('is a no-op when no title moved (no re-parse churn)', async () => {
+        const versionBefore = index.version;
+
+        const refreshed = await watcher.refreshSessionTitlesAsync();
+
+        assert.strictEqual(refreshed, 0);
+        assert.strictEqual(index.version, versionBefore, 'the index must not be touched');
+    });
+
+    test('ignores sessions whose title comes from the transcript', async () => {
+        // A legacy `chatSessions/*.jsonl` session: `filePath` is the transcript
+        // itself, so the regular watcher already covers a title change and this
+        // pass must leave it alone.
+        index.clear();
+        const legacyFile = path.join(root, 'chatSessions', `${SESSION_ID}.jsonl`);
+        fs.mkdirSync(path.dirname(legacyFile), { recursive: true });
+        const snapshot = {
+            kind: 0,
+            v: {
+                sessionId: SESSION_ID,
+                creationDate: 1_760_000_000_000,
+                customTitle: 'legacy title',
+                requests: [{ requestId: 'r1', timestamp: 1_760_000_001_000, message: { text: 'legacy prompt' }, response: [] }],
+            },
+        };
+        fs.writeFileSync(legacyFile, JSON.stringify(snapshot) + '\n', 'utf8');
+        const legacy = parseCopilotSession(legacyFile, 'workspace-hash-1');
+        index.upsert(legacy.session);
+        assert.strictEqual(index.getTitleFor(SESSION_ID), 'legacy title');
+
+        assert.strictEqual(await watcher.refreshSessionTitlesAsync(), 0);
+    });
+});
+

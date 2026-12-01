@@ -21,6 +21,8 @@ import {
     parseCopilotAgentSession,
     parseCopilotAgentWorkspaceYaml,
     stripCopilotAgentPreamble,
+    readCopilotAgentWorkspaceMeta,
+    copilotAgentTitleFromMeta,
 } from '../../src/parsers/copilotAgent';
 
 const SESSION_ID = 'eafa37da-58b9-401e-94c0-15fdd56a42d1';
@@ -397,5 +399,64 @@ suite('Copilot agent-host — parseCopilotAgentSession', () => {
         const dir = writeSession(root, SESSION_ID, EVENTS);
         const { session } = parseCopilotAgentSession(dir, 'workspace-hash-123');
         assert.strictEqual(session.workspaceId, 'workspace-hash-123');
+    });
+});
+
+suite('Copilot agent-host — chat renames', () => {
+    let root: string;
+
+    setup(() => { root = tmpDir(); });
+    teardown(() => { fs.rmSync(root, { recursive: true, force: true }); });
+
+    test('readCopilotAgentWorkspaceMeta exposes name + user_named', () => {
+        const dir = writeSession(root, SESSION_ID, EVENTS);
+
+        const meta = readCopilotAgentWorkspaceMeta(dir);
+
+        assert.strictEqual(meta['name'], 'testing - today is  nov 13rd');
+        assert.strictEqual(meta['user_named'], 'false');
+    });
+
+    test('readCopilotAgentWorkspaceMeta returns {} when workspace.yaml is missing', () => {
+        const dir = writeSession(root, SESSION_ID, EVENTS, null);
+        assert.deepStrictEqual(readCopilotAgentWorkspaceMeta(dir), {});
+    });
+
+    test('copilotAgentTitleFromMeta is undefined without a name', () => {
+        assert.strictEqual(copilotAgentTitleFromMeta({}), undefined);
+        assert.strictEqual(copilotAgentTitleFromMeta({ name: '   ' }), undefined);
+        assert.strictEqual(copilotAgentTitleFromMeta({ name: 'Review PR comments' }), 'Review PR comments');
+    });
+
+    // The exact Copilot behaviour: a rename rewrites `name` + `user_named: true`
+    // and appends nothing to events.jsonl, so re-parsing must pick up the new
+    // title from the metadata alone.
+    test('a rename is picked up from workspace.yaml with an untouched transcript', () => {
+        const dir = writeSession(root, SESSION_ID, EVENTS);
+        const before = parseCopilotAgentSession(dir).session;
+        assert.strictEqual(before.title, 'testing - today is  nov 13rd');
+
+        const eventsFile = path.join(dir, 'events.jsonl');
+        const transcriptBefore = fs.readFileSync(eventsFile, 'utf8');
+        fs.writeFileSync(
+            path.join(dir, 'workspace.yaml'),
+            [
+                `id: ${SESSION_ID}`,
+                'cwd: C:\\Repos\\Mine\\ChatWizard',
+                'name: Review PR comments',
+                'user_named: true',
+                'created_at: 2026-11-12T23:23:17.872Z',
+                'updated_at: 2026-11-13T09:00:00.000Z',
+                '',
+            ].join('\n'),
+            'utf8'
+        );
+
+        const after = parseCopilotAgentSession(dir).session;
+
+        assert.strictEqual(fs.readFileSync(eventsFile, 'utf8'), transcriptBefore, 'transcript must be unchanged');
+        assert.strictEqual(after.title, 'Review PR comments');
+        assert.strictEqual(after.updatedAt, '2026-11-13T09:00:00.000Z');
+        assert.deepStrictEqual(after.messages.map(m => m.content), before.messages.map(m => m.content));
     });
 });
