@@ -16,6 +16,8 @@
  * re-classifies tool names).
  */
 
+import { diffBlockFilePath } from '../logs/diffText';
+
 /** What a tool invocation means for the watch-logs schema. */
 export type AgentToolKind = 'command' | 'fileOp' | 'diff' | 'tool';
 
@@ -24,7 +26,22 @@ export function normalizeToolName(name: string | undefined): string {
     return (name ?? '').trim().toLowerCase();
 }
 
-/** Tools that execute a shell command. */
+/**
+ * Tools that execute a shell command.
+ *
+ * Two vocabularies live here because two Copilot artifacts do:
+ *
+ *   - the VS Code chat transcript (`run_in_terminal`, `execute_command`, …), and
+ *   - the **agent host** (`~/.copilot/session-state/<id>/events.jsonl`), whose
+ *     tool set is named after the shell it drives: `powershell` on Windows,
+ *     `bash` / `sh` / `zsh` elsewhere.
+ *
+ * Missing the agent-host names is not cosmetic: an unclassified tool becomes a
+ * generic `tool` block, which projects to a `toolCall` event and **no**
+ * `command` event — so Terminal Commands reads 0 for every agent-host session
+ * while the Unified Timeline still lists the calls (measured on this machine:
+ * 1 216 `powershell` calls in one Selling chat, 0 command events).
+ */
 const COMMAND_TOOLS = new Set([
     'run_commands',
     'run_command',
@@ -35,16 +52,31 @@ const COMMAND_TOOLS = new Set([
     'terminal',
     'shell',
     'bash',
+    'sh',
+    'zsh',
+    'pwsh',
+    'powershell',
     'run_terminal_cmd',
     'runterminalcmd',
     'execute_terminal_command',
     'run_terminal_command',
+    'run_powershell',
+    'run_shell_command',
+    'shell_command',
+    'execute_shell_command',
 ]);
 
 export type AgentFileOperation = 'create' | 'delete' | 'move' | 'rename' | 'mkdir' | 'patch';
 
 /** Tools that mutate the file system without an explicit patch payload. */
 const FILE_OP_TOOLS: Readonly<Record<string, AgentFileOperation>> = {
+    // Copilot agent host (`~/.copilot/session-state/<id>/events.jsonl`) names its
+    // editor tools after the verbs a model uses: `create { path, file_text }`
+    // and `edit { path, old_str, new_str }`. Both were landing as generic `tool`
+    // blocks, so a Selling chat with 567 `edit` + 136 `create` calls produced
+    // zero file operations and zero diffs (i.e. an empty Diff Explorer).
+    create: 'create',
+    edit: 'patch',
     write_to_file: 'patch',
     writefile: 'patch',
     create_new_file: 'create',
@@ -148,6 +180,23 @@ export function extractFilePath(input: unknown): string | undefined {
     );
 }
 
+/**
+ * File path a file-mutating tool invocation targets.
+ *
+ * Prefers an explicit path argument (`create { path, file_text }`,
+ * `edit { path, old_str, new_str }`, `write_to_file { path }`). A patch-only
+ * call carries the target inside the patch text instead — Copilot's agent host
+ * `apply_patch` passes `*** Begin Patch` as the whole argument — so the patch
+ * header is the fallback. Without it every such change is grouped under
+ * `(unknown)` in the Diff Explorer, hiding the file the patch names.
+ */
+export function extractFileEditPath(input: unknown): string | undefined {
+    const explicit = extractFilePath(input);
+    if (explicit) { return explicit; }
+    const patch = extractPatch(input);
+    return patch ? diffBlockFilePath(patch) : undefined;
+}
+
 /** Extract the working directory a command ran in, when logged. */
 export function extractCwd(input: unknown): string | undefined {
     const args = asRecord(input);
@@ -188,11 +237,22 @@ export function extractSearchReplace(input: unknown): { search: string; replace:
     return { search: search ?? '', replace: replace ?? '' };
 }
 
-/** Extract a whole-file `content` payload (create/write tools). */
+/**
+ * Extract a whole-file `content` payload (create/write tools).
+ *
+ * `file_text` is the Copilot agent-host spelling (`create { path, file_text }`);
+ * the rest are the VS Code chat / Cline / Windsurf spellings.
+ */
 export function extractContent(input: unknown): string | undefined {
     const args = asRecord(input);
     if (!args) { return undefined; }
-    return firstString(args['content'], args['contents'], args['text'], args['new_text']);
+    return firstString(
+        args['content'],
+        args['contents'],
+        args['file_text'],
+        args['text'],
+        args['new_text'],
+    );
 }
 
 /** Cap a captured output string (keeps stored payloads small). */

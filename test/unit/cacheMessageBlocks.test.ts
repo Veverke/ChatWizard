@@ -185,4 +185,41 @@ suite('CacheManager — message blocks (schema v4)', () => {
             upgraded.close();
         }
     });
+
+    test('upgrading from v5 re-parses once so agent-host calls become commands and edits', () => {
+        cache.close();
+
+        // A v5 cache holds blocks parsed *before* the tool vocabulary learned the
+        // Copilot agent host's names (`powershell`, `edit`, `create`,
+        // `apply_patch`): those calls were stored as generic `tool` blocks, which
+        // project to a `toolCall` event only — Terminal Commands and the Diff
+        // Explorer read 0 for the workspace. Only a re-parse can fix the stored
+        // blocks, so the bump must clear `parse_state`.
+        const raw = new BetterSqlite3(path.join(dir, 'chatwizard-cache.db'));
+        raw.pragma('user_version = 5');
+        raw.prepare(`INSERT INTO sessions (id, source, workspace_id, title, file_path, created_at, updated_at)
+                     VALUES (?, ?, ?, ?, ?, ?, ?)`)
+            .run('s8', 'copilot', 'ws1', 'Agent host chat', '/ws1/s8.jsonl', '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z');
+        raw.prepare('INSERT INTO tags (session_id, label, created_at) VALUES (?, ?, ?)')
+            .run('s8', 'keep-me', '2026-01-01T00:00:00.000Z');
+        raw.prepare('INSERT INTO parse_state (file_path, source, last_mtime, last_size, last_offset) VALUES (?, ?, ?, ?, ?)')
+            .run('/ws1/s8.jsonl', 'copilot', 1, 10, 10);
+        raw.close();
+
+        const upgraded = new CacheManager(dir);
+        upgraded.open();
+        try {
+            const check = new BetterSqlite3(path.join(dir, 'chatwizard-cache.db'));
+            const version = check.pragma('user_version', { simple: true }) as number;
+            const parseState = check.prepare('SELECT COUNT(*) AS cnt FROM parse_state').get() as { cnt: number };
+            const tags = check.prepare('SELECT label FROM tags').all() as { label: string }[];
+            check.close();
+
+            assert.strictEqual(version, CACHE_SCHEMA_VERSION);
+            assert.strictEqual(parseState.cnt, 0, 'every chat must be re-parsed once after the bump');
+            assert.deepStrictEqual(tags.map((tag) => tag.label), ['keep-me'], 'user data survives');
+        } finally {
+            upgraded.close();
+        }
+    });
 });

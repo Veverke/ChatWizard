@@ -27,7 +27,14 @@
  *       Payloads — including the raw edit text nested in `fileEdit.edits` — are
  *       now shortened first, so every chip survives. `parse_state` is cleared so
  *       each cached session is re-parsed once and regains its chips.
+ *   6 — Agent-host tool vocabulary. Copilot's agent host writes `powershell`,
+ *       `edit`, `create` and `apply_patch` instead of the VS Code chat ids, so
+ *       its calls were cached as generic `tool` blocks: no `command` /
+ *       `fileEdit` blocks, hence 0 rows in Terminal Commands and the Diff
+ *       Explorer for a whole workspace. `parse_state` is cleared so each cached
+ *       session is re-parsed once with the fixed vocabulary (ids are stable, so
+ *       `agent_events` is upserted, never duplicated).
  * */
 
 /** Current schema version. */
-export const CACHE_SCHEMA_VERSION = 5;
+export const CACHE_SCHEMA_VERSION = 6;

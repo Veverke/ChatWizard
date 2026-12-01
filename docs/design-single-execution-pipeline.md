@@ -74,6 +74,15 @@ Consequences actually observed in this repo:
 4. Every session file is read and replayed **twice** (2.4 MB ×2 for the reference session),
    with two copies of the snapshot+patch replay (`deepSet` / `replayDeepSet`), two copies of
    the SEC-7 limits, and two copies of the terminal-notification regex.
+5. **The agent-host vocabulary was missing from the shared table.** Copilot's agent host
+   (`~/.copilot/session-state/<id>/events.jsonl`) names its tools after the shell and the verbs
+   a model uses — `powershell`, `create`, `edit`, `apply_patch` — and `agentToolMapping` only
+   knew the VS Code chat ids. Every one of those calls fell through to a generic `tool` block,
+   so the workspace produced `toolCall` events and **nothing else**: *Terminal Commands* and the
+   *Diff Explorer* read 0 while *LLM Tool Calls* and the *Unified Timeline* listed the same
+   count. Measured: `c:\src\selling` 1 425 `powershell` + 707 `edit` + 178 `create`, `c:\src\devops`
+   793 + 1 462 + 298 — the same chat then produced 105 `command`, 99 `fileOperation` and 71 `diff`
+   events. §5.1 is the contract that prevents it; `test/unit/agentToolMapping.test.ts` is the guard.
 
 That is the maintenance tax: **format knowledge duplicated above the "interpret a persisted
 record" line**. Everything below that line (facets, SQL filtering, cross-session aggregation,
@@ -233,8 +242,11 @@ export interface MessageFileEditBlock {
 | Source | tool id (as persisted) | Block kind |
 |---|---|---|
 | Copilot | `run_in_terminal`, `runCommand`, `executeCommand` | `command` |
+| Copilot (agent host) | `powershell`, `pwsh`, `bash`, `sh`, `zsh` (one per shell it drives) | `command` |
 | Copilot | `copilot_createFile` (create), `copilot_replaceString` / `copilot_multiReplaceString` / `copilot_insertEdit` (patch), `copilot_deleteFile` (delete), `copilot_createDirectory` (mkdir) | `fileEdit` |
+| Copilot (agent host) | `create { path, file_text }` (create), `edit { path, old_str, new_str }` (patch), `apply_patch` (patch, target from the `*** Begin Patch` header) | `fileEdit` |
 | Copilot | `manage_todo_list`, `copilot_search*`, MCP tools | `tool` |
+| Copilot (agent host) | `view`, `grep` / `rg` / `glob`, `task`, `read_powershell` / `stop_powershell`, MCP tools | `tool` |
 | Copilot | `textEditGroup` response part | **both** — fenced code stays in the prose (content parity) **and** a `fileEdit` block carries the raw `edits` for Diff Explorer |
 | Cline / Roo | `run_commands` / `execute_command` (input `commands[]` — one block **per command**) | `command` |
 | Cline / Roo | `editor` (diff payload), `write_to_file`, `create_file` | `fileEdit` |

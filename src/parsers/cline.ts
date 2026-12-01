@@ -17,7 +17,7 @@ import {
     classifyAgentTool,
     extractCommands,
     extractCwd,
-    extractFilePath,
+    extractFileEditPath,
     extractPatch,
     extractSearchReplace,
     fileOperationOf,
@@ -171,7 +171,7 @@ function blocksFromToolCall(
     }
 
     if (kind === 'fileOp' || kind === 'diff') {
-        const filePath = extractFilePath(input) ?? '(unknown)';
+        const filePath = extractFileEditPath(input) ?? '(unknown)';
         const operation: MessageFileEditOperation = kind === 'diff'
             ? 'patch'
             : fileOperationOf(toolName);

@@ -34,11 +34,12 @@ import {
 import {
     classifyAgentTool,
     extractCwd,
-    extractFilePath,
+    extractFileEditPath,
+    extractPatch,
     extractShell,
     fileOperationOf,
 } from './agentToolMapping';
-import { countEditLines } from '../logs/diffText';
+import { countEditLines, countPatchLines, diffBlockFilePath } from '../logs/diffText';
 import {
     BlockPayloadLimits,
     DEFAULT_MAX_BLOCK_PAYLOAD_CHARS,
@@ -732,7 +733,7 @@ export function commandBlockFromInvocation(
 
 /** File path an invocation mutated, preferring arguments over UI-message URIs. */
 function invocationFilePath(invocation: CopilotToolInvocation): string | undefined {
-    return extractFilePath(invocation.args)
+    return extractFileEditPath(invocation.args)
         ?? invocation.filePaths[invocation.filePaths.length - 1];
 }
 
@@ -767,6 +768,19 @@ export function fileEditBlockFromInvocation(
     if (operation === 'move' || operation === 'rename') {
         const oldPath = invocationOldPath(invocation);
         if (oldPath) { block.oldPath = oldPath; }
+    }
+    // A patch tool that hands over its patch text (Copilot agent mode's
+    // `apply_patch`, Cline's `apply_diff`) carries the change itself. Without
+    // this the block is a `patch` file operation with no diff — and the Diff
+    // Explorer deliberately hides `patch` operations that already have a diff
+    // event, so the change would be invisible there. The payload must actually
+    // look like a patch: a whole-file `content` argument is not a diff.
+    const payload = operation === 'patch' ? extractPatch(invocation.args) : undefined;
+    if (payload && diffBlockFilePath(payload) !== undefined) {
+        block.diffText = payload;
+        const counts = countPatchLines(payload);
+        block.addedLines = counts.added;
+        block.removedLines = counts.removed;
     }
     return block;
 }

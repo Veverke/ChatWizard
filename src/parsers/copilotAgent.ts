@@ -36,8 +36,9 @@ import {
     capOutput,
     classifyAgentTool,
     extractCommands,
+    extractContent,
     extractCwd,
-    extractFilePath,
+    extractFileEditPath,
     extractPatch,
     extractSearchReplace,
     extractShell,
@@ -397,10 +398,13 @@ function blocksFromInvocation(
     }
 
     if (kind === 'fileOp' || kind === 'diff') {
-        const filePath = extractFilePath(input) ?? '(unknown)';
+        // A patch-only call (`apply_patch` with `*** Begin Patch` as its whole
+        // argument) names its target inside the patch, not in an argument.
+        const filePath = extractFileEditPath(input) ?? '(unknown)';
+        const operation = kind === 'diff' ? 'patch' : fileOperationOf(toolName);
         const block: MessageFileEditBlock = {
             kind: 'fileEdit',
-            operation: kind === 'diff' ? 'patch' : fileOperationOf(toolName),
+            operation,
             filePath,
             toolId: toolName,
         };
@@ -417,6 +421,15 @@ function blocksFromInvocation(
                 const counts = countSearchReplaceLines(searchReplace.search, searchReplace.replace);
                 block.addedLines = counts.added;
                 block.removedLines = counts.removed;
+            }
+        }
+        // A whole-file create has no pre-image to diff, but its size is worth
+        // showing on the chip (`✎ Created notes.md +42`).
+        if (operation === 'create' && block.addedLines === undefined) {
+            const content = extractContent(input);
+            if (content) {
+                block.addedLines = content.split('\n').length;
+                block.removedLines = 0;
             }
         }
         blocks.push(block);

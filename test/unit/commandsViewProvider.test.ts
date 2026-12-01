@@ -18,7 +18,7 @@ import * as vscode from 'vscode';
 import { LogService } from '../../src/logs/logService';
 import { createDefaultLogSourceRegistry } from '../../src/logs/logSourceRegistry';
 import { ExecutedCommandsProvider, ExecCommandsGroupItem, ExecCommandsLeafItem } from '../../src/logs/executedCommandsProvider';
-import { ToolCallsProvider, ToolCallsGroupItem, ToolCallLeafItem } from '../../src/logs/toolCallsProvider';
+import { ToolCallsProvider, ToolCallsGroupItem, ToolCallLeafItem, ToolCallRunItem } from '../../src/logs/toolCallsProvider';
 import { UnifiedTimelineProvider, TimelineGroupItem, TimelineEventItem } from '../../src/logs/unifiedTimelineProvider';
 import { DiffExplorerProvider, DiffEventLeafItem, DiffFileGroupItem } from '../../src/logs/diffExplorerProvider';
 import {
@@ -235,6 +235,38 @@ suite('CommandsViewProvider — composite tree', () => {
         assertAllCollapsed(provider.getChildren(toolCallsSection), 'LLM Tool Calls sessions after refresh');
         assertAllCollapsed(provider.getChildren(timelineSection), 'Unified Timeline sessions after refresh');
         assertAllCollapsed(provider.getChildren(diffsSection), 'Diff Explorer files after refresh');
+    });
+
+    test('a run of identical tool calls is one row the composite can walk', () => {
+        const ts = (minutes: number): string => new Date(2026, 0, 1, 10, minutes, 0).toISOString();
+        service.ingestEvents([
+            makeToolCall({ id: 't1', timestamp: ts(3) }),
+            makeToolCall({ id: 't2', timestamp: ts(2) }),
+            makeToolCall({ id: 't3', timestamp: ts(1), toolName: 'grep', arguments: { query: 'registerLogCommands' } }),
+        ]);
+
+        const toolCallsSection = (provider.getChildren() as CommandsSectionItem[])
+            .find((section) => section.subView === 'toolCalls') as CommandsSectionItem;
+        const [group] = provider.getChildren(toolCallsSection) as ToolCallsGroupItem[];
+
+        const rows = provider.getChildren(group);
+        assert.strictEqual(rows.length, 2, 'two identical calls collapse; the third stays a row');
+
+        const run = rows[0] as ToolCallRunItem;
+        assert.ok(run instanceof ToolCallRunItem);
+        assert.strictEqual(run.label, 'view [src/extension.ts] × 2');
+        assert.strictEqual(subViewOfCommandsNode(run), 'toolCalls');
+        assert.strictEqual(eventOfCommandsNode(run), undefined, 'a run is not a single event');
+
+        const leaves = provider.getChildren(run) as ToolCallLeafItem[];
+        assert.deepStrictEqual(leaves.map((leaf) => leaf.event.id), ['t1', 't2']);
+
+        // The parent chain is real, so `reveal()` and the context menus work.
+        assert.strictEqual(provider.getParent(run), group);
+        assert.strictEqual(provider.getParent(leaves[0]), run);
+
+        // The section count stays a count of calls, not of rows.
+        assert.strictEqual(provider.counts().toolCalls, 3);
     });
 
     test('sections delegate to their provider and count their rows', () => {

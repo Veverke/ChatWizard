@@ -310,8 +310,11 @@ export class CacheManager implements ICacheManager {
      * Drops the parse-state bookkeeping on a schema bump.
      *
      * A bump means the **parser output** may differ from what is cached, not just
-     * the shape of the tables: version 4 added `messages.blocks`, and version 5
-     * changed how a message's block list is bounded (chips are no longer dropped).
+     * the shape of the tables: version 4 added `messages.blocks`, version 5
+     * changed how a message's block list is bounded (chips are no longer dropped),
+     * and version 6 taught the shared tool vocabulary the Copilot agent host's own
+     * tool names (`powershell` / `edit` / `create` / `apply_patch` → `command` and
+     * `fileEdit` blocks instead of anonymous `tool` blocks).
      * Without this reset a cached session would keep serving its old, poorer parse
      * forever, because its source file has not changed — the exact "I still see no
      * reasoning / edit chips after upgrading" report. One extra parse per chat,

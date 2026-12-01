@@ -173,13 +173,43 @@ export function countSearchReplaceLines(search: string, replace: string): { adde
 }
 
 /**
- * File path a unified diff block applies to — the `+++ b/<path>` (or
- * `--- a/<path>`) header, with git's `a/`/`b/` prefix and any timestamp
- * stripped. Returns `undefined` when the block has no recognisable header.
+ * File path a patch block applies to.
+ *
+ * Understands the three header families ChatWizard's sources actually write:
+ *
+ *   - unified diff — `--- a/<path>` / `+++ b/<path>` (git's `a/`/`b/` prefix and
+ *     any trailing timestamp stripped);
+ *   - `diff --git a/<path> b/<path>`;
+ *   - the **`*** Begin Patch`** format Copilot's agent host (and Codex) use, whose
+ *     per-file headers are `*** Add File: <path>`, `*** Update File: <path>`,
+ *     `*** Delete File: <path>` and `*** Move to: <path>`.
+ *
+ * Returning the path instead of `undefined` matters for the Diff Explorer: an
+ * `apply_patch` call carrying only patch text has no `path` argument, so every
+ * such change used to be grouped under `(unknown)` — 4 of them in one Selling
+ * chat, with the real file named in the patch header.
+ *
+ * Returns `undefined` when the block has no recognisable header.
  */
 export function diffBlockFilePath(diffText: string): string | undefined {
     for (const rawLine of (diffText ?? '').split('\n')) {
         const line = rawLine.trimEnd();
+
+        // `*** Add File: src/a.ts` / `*** Update File:` / `*** Delete File:` /
+        // `*** Move to:` (Copilot agent host, Codex).
+        const marker = /^\*{3}\s+(?:Add File|Update File|Delete File|Move to|Rename to)\s*:\s*(.+)$/.exec(line.trim());
+        if (marker) {
+            const value = marker[1].trim();
+            if (value.length > 0 && value !== '/dev/null') { return value; }
+        }
+
+        // `diff --git a/src/a.ts b/src/a.ts` — the *old* path is the one the
+        // change is attributed to (a rename keeps resolving to the file it came from).
+        if (line.startsWith('diff --git ')) {
+            const match = /^diff --git\s+[ab]\/(.+?)\s+[ab]\/(.+)$/.exec(line.trim());
+            if (match) { return match[1].trim(); }
+        }
+
         for (const prefix of ['+++ ', '--- ']) {
             if (!line.startsWith(prefix)) { continue; }
             let value = line.slice(prefix.length);

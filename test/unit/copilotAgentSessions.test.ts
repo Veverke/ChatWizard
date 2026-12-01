@@ -24,6 +24,7 @@ import {
     readCopilotAgentWorkspaceMeta,
     copilotAgentTitleFromMeta,
 } from '../../src/parsers/copilotAgent';
+import { projectSessionToEvents } from '../../src/logs/projectSessionToEvents';
 
 const SESSION_ID = 'eafa37da-58b9-401e-94c0-15fdd56a42d1';
 
@@ -294,6 +295,93 @@ suite('Copilot agent-host — parseCopilotAgentSession', () => {
         assert.strictEqual(session.messages[0].timestamp, '2026-11-12T23:23:49.070Z');
         assert.deepStrictEqual(session.messages.map(m => m.id),
             [`${SESSION_ID}-0`, `${SESSION_ID}-1`, `${SESSION_ID}-2`]);
+    });
+
+    test('the agent-host tool vocabulary reaches the Commands view (commands, file ops, diffs)', () => {
+        // The tool names an agent host really writes: `powershell`, `edit`,
+        // `create` and a patch-only `apply_patch` (measured on this machine:
+        // 1 425 powershell / 707 edit / 178 create calls in c:\src\selling).
+        // Every one of them used to land as a generic `tool` block → a
+        // `toolCall` event and nothing else, so Terminal Commands and the Diff
+        // Explorer read 0 for the whole workspace.
+        const EVENTS_WITH_AGENT_TOOLS = [
+            {
+                type: 'user.message',
+                data: { content: 'fix the metric docs' },
+                id: 'e1',
+                timestamp: '2026-11-12T23:23:49.070Z',
+            },
+            {
+                type: 'assistant.message',
+                data: {
+                    content: '',
+                    toolRequests: [
+                        { toolCallId: 'c1', name: 'powershell', arguments: { command: 'npm test' } },
+                        { toolCallId: 'c2', name: 'view', arguments: { path: 'docs/metrics.md' } },
+                        { toolCallId: 'c3', name: 'create', arguments: { path: 'docs/new.md', file_text: '# Title\n\nbody' } },
+                        { toolCallId: 'c4', name: 'edit', arguments: { path: 'docs/metrics.md', old_str: 'old', new_str: 'new' } },
+                        {
+                            toolCallId: 'c5',
+                            name: 'apply_patch',
+                            arguments: '*** Begin Patch\n*** Update File: src/a.ts\n@@\n-old\n+new\n*** End Patch',
+                        },
+                    ],
+                },
+                id: 'e2',
+                timestamp: '2026-11-12T23:23:50.000Z',
+            },
+            {
+                type: 'tool.execution_complete',
+                data: { toolCallId: 'c1', success: true, result: 'tests passed' },
+                id: 'e3',
+                timestamp: '2026-11-12T23:24:10.000Z',
+            },
+        ];
+        const dir = writeSession(root, SESSION_ID, EVENTS_WITH_AGENT_TOOLS);
+
+        const { session } = parseCopilotAgentSession(dir);
+
+        const blocks = session.messages.find(m => m.role === 'assistant')?.blocks ?? [];
+        assert.deepStrictEqual(
+            blocks.map(b => b.kind),
+            ['command', 'tool', 'fileEdit', 'fileEdit', 'fileEdit'],
+            'a shell tool is a command, edit/create/apply_patch are file edits'
+        );
+
+        const command = blocks[0] as { commandText: string; exitCode?: number; output?: string };
+        assert.strictEqual(command.commandText, 'npm test');
+        assert.strictEqual(command.exitCode, 0, 'the completion record supplies the exit code');
+        assert.strictEqual(command.output, 'tests passed');
+
+        const create = blocks[2] as { operation: string; filePath: string; addedLines?: number };
+        assert.strictEqual(create.operation, 'create');
+        assert.strictEqual(create.filePath, 'docs/new.md');
+        assert.strictEqual(create.addedLines, 3, 'the created file keeps its size');
+
+        const edit = blocks[3] as { operation: string; filePath: string; diffText?: string };
+        assert.strictEqual(edit.operation, 'patch');
+        assert.ok(edit.diffText?.includes('+new'), String(edit.diffText));
+
+        // A patch-only call names its target inside the patch, not in an argument.
+        const patched = blocks[4] as { filePath: string; diffText?: string };
+        assert.strictEqual(patched.filePath, 'src/a.ts', 'never grouped under "(unknown)"');
+        assert.ok(patched.diffText?.startsWith('*** Begin Patch'), String(patched.diffText));
+
+        // …and the Commands view is a projection of exactly these blocks.
+        const events = projectSessionToEvents(session);
+        const byType = (type: string): number => events.filter(e => e.type === type).length;
+        assert.strictEqual(byType('command'), 1, 'Terminal Commands is no longer empty');
+        assert.strictEqual(byType('fileOperation'), 3, 'create + edit + patch');
+        assert.strictEqual(byType('diff'), 2, 'edit and patch carry a diff');
+        assert.strictEqual(
+            byType('toolCall'),
+            2,
+            'the shell command also projects its tool call, plus the plain `view` call'
+        );
+        assert.deepStrictEqual(
+            events.filter(e => e.type === 'fileOperation').map(e => (e as { filePath: string }).filePath),
+            ['docs/new.md', 'docs/metrics.md', 'src/a.ts']
+        );
     });
 
     test('falls back to the first user turn when workspace.yaml has no name', () => {

@@ -51,6 +51,7 @@ import {
     ToolCallsProvider,
     ToolCallsGroupItem,
     ToolCallLeafItem,
+    ToolCallRunItem,
     ToolCallsTreeNode,
 } from './toolCallsProvider';
 import {
@@ -203,7 +204,7 @@ export function eventOfCommandsNode(node: unknown): LogEvent | undefined {
 export function subViewOfCommandsNode(node: unknown): CommandsSubViewId | undefined {
     if (node instanceof CommandsSectionItem) { return node.subView; }
     if (node instanceof ExecCommandsGroupItem || node instanceof ExecCommandsLeafItem) { return 'executedCommands'; }
-    if (node instanceof ToolCallsGroupItem || node instanceof ToolCallLeafItem) { return 'toolCalls'; }
+    if (node instanceof ToolCallsGroupItem || node instanceof ToolCallLeafItem || node instanceof ToolCallRunItem) { return 'toolCalls'; }
     if (node instanceof TimelineGroupItem || node instanceof TimelineEventItem) { return 'timeline'; }
     if (node instanceof DiffFileGroupItem || node instanceof DiffEventLeafItem) { return 'diffs'; }
     return undefined;
@@ -329,7 +330,11 @@ export class CommandsViewProvider implements vscode.TreeDataProvider<CommandsTre
         if (element instanceof ExecCommandsGroupItem || element instanceof ExecCommandsLeafItem) {
             return this.executedCommands.getChildren(element);
         }
-        if (element instanceof ToolCallsGroupItem || element instanceof ToolCallLeafItem) {
+        if (
+            element instanceof ToolCallsGroupItem
+            || element instanceof ToolCallLeafItem
+            || element instanceof ToolCallRunItem
+        ) {
             return this.toolCalls.getChildren(element);
         }
         if (element instanceof TimelineGroupItem || element instanceof TimelineEventItem) {
@@ -359,7 +364,7 @@ export class CommandsViewProvider implements vscode.TreeDataProvider<CommandsTre
                     ? (this.executedCommands.getParent(element) ?? this.section('executedCommands'))
                     : this.section('executedCommands');
             case 'toolCalls':
-                return element instanceof ToolCallLeafItem
+                return element instanceof ToolCallLeafItem || element instanceof ToolCallRunItem
                     ? (this.toolCalls.getParent(element) ?? this.section('toolCalls'))
                     : this.section('toolCalls');
             case 'timeline':

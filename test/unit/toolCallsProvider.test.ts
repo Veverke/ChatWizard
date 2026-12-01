@@ -21,9 +21,12 @@ import {
     ToolCallsProvider,
     ToolCallsGroupItem,
     ToolCallLeafItem,
+    ToolCallRunItem,
     TOOL_CALLS_ICON,
     formatToolCallBadge,
+    groupConsecutiveToolCalls,
     toolCallDescription,
+    toolCallIdentity,
 } from '../../src/logs/toolCallsProvider';
 import { ToolCallEvent } from '../../src/logs/types';
 
@@ -253,6 +256,110 @@ suite('ToolCallsProvider — filters, scope and resilience', () => {
 
     test('the render cap is a documented constant', () => {
         assert.strictEqual(MAX_TOOL_CALLS_PER_QUERY, 2000);
+    });
+});
+
+suite('ToolCallsProvider — consecutive identical calls collapse into runs', () => {
+    // Local timestamps (the rows render local time, so the expectation must too).
+    const call = (id: string, minutes: number, overrides: Partial<ToolCallEvent> = {}): ToolCallEvent =>
+        makeToolCall({
+            id,
+            timestamp: new Date(2026, 0, 1, 10, minutes, 0).toISOString(),
+            ...overrides,
+        });
+
+    test('only neighbours merge — an interleaved call starts a new run', () => {
+        const runs = groupConsecutiveToolCalls([
+            call('a', 4),
+            call('b', 3),
+            call('c', 2, { toolName: 'grep', arguments: { query: 'x' } }),
+            call('d', 1),
+        ]);
+
+        assert.deepStrictEqual(
+            runs.map((run) => run.events.map((event) => event.id)),
+            [['a', 'b'], ['c'], ['d']],
+            'view a, view a, grep x, view a is three runs'
+        );
+    });
+
+    test('identity is the tool plus its identifying argument', () => {
+        const atFile = call('a', 2);
+        const atOtherFile = call('b', 1, { arguments: { path: 'src/other.ts' } });
+        const otherTool = call('c', 0, { toolName: 'read_file' });
+
+        assert.strictEqual(toolCallIdentity(atFile), toolCallIdentity(call('d', 5)));
+        assert.notStrictEqual(toolCallIdentity(atFile), toolCallIdentity(atOtherFile));
+        assert.notStrictEqual(toolCallIdentity(atFile), toolCallIdentity(otherTool));
+    });
+
+    test('a repeated call renders as one row that carries the count in its title', () => {
+        const events = [
+            call('a', 4, { success: true }),
+            call('b', 3, { success: true }),
+            call('c', 2, { success: true }),
+        ];
+        const group = new ToolCallsGroupItem('s1', 'Chat', events, '/repo');
+
+        const children = group.children();
+        assert.strictEqual(children.length, 1, 'three identical calls are one row');
+
+        const run = children[0];
+        assert.ok(run instanceof ToolCallRunItem);
+        assert.strictEqual(run.label, 'view [src/extension.ts] × 3');
+        assert.strictEqual(run.description, '✓ ok · 10:02–10:04', 'newest-first time span');
+        assert.strictEqual(run.contextValue, 'toolCallRun');
+        assert.strictEqual(run.collapsibleState, vscode.TreeItemCollapsibleState.Collapsed);
+        assert.strictEqual((run.iconPath as vscode.ThemeIcon).id, TOOL_CALLS_ICON);
+        assert.strictEqual((run.iconPath as vscode.ThemeIcon).color, undefined, 'all succeeded');
+    });
+
+    test('a run containing a failure says so and turns red', () => {
+        const run = new ToolCallRunItem([call('a', 2), call('b', 1, { success: false })]);
+
+        assert.strictEqual(run.description, '✗ 1 failed · 10:01–10:02');
+        assert.ok((run.iconPath as vscode.ThemeIcon).color, 'a merged run must not hide the red row');
+    });
+
+    test('singleton calls stay flat rows (grouping only adds a level where there is repetition)', () => {
+        const group = new ToolCallsGroupItem('s1', 'Chat', [
+            call('a', 2),
+            call('b', 1, { toolName: 'grep', arguments: { query: 'x' } }),
+        ], '/repo');
+
+        const children = group.children();
+        assert.deepStrictEqual(children.map((node) => node.constructor.name), ['ToolCallLeafItem', 'ToolCallLeafItem']);
+        assert.deepStrictEqual(children.map((node) => node.label), ['view [src/extension.ts]', 'grep [x]']);
+    });
+
+    test('expanding a run lists its calls newest first, and its parent chain resolves', () => {
+        const events = [call('a', 3), call('b', 2), call('c', 1)];
+        const group = new ToolCallsGroupItem('s1', 'Chat', events, '/repo');
+        const run = group.children()[0] as ToolCallRunItem;
+
+        const leaves = run.events.map((event) => new ToolCallLeafItem(event));
+        assert.deepStrictEqual(leaves.map((leaf) => leaf.event.id), ['a', 'b', 'c']);
+        assert.strictEqual(leaves[0].command?.command, 'chatwizard.logs.toolCalls.showDetails');
+
+        // The provider reports the row's real parent so `reveal()` can walk it.
+        const provider = new ToolCallsProvider(
+            { getEvents: () => events } as unknown as LogService
+        );
+        const providerGroup = provider.getChildren()[0] as ToolCallsGroupItem;
+        const providerRun = provider.getChildren(providerGroup)[0] as ToolCallRunItem;
+        const providerLeaf = provider.getChildren(providerRun)[0] as ToolCallLeafItem;
+
+        assert.strictEqual(provider.getParent(providerLeaf), providerRun);
+        assert.strictEqual(provider.getParent(providerRun), providerGroup);
+    });
+
+    test('the section count still counts calls, not rows', () => {
+        const events = [call('a', 3), call('b', 2), call('c', 1), call('d', 0, { toolName: 'grep', arguments: { query: 'x' } })];
+        const group = new ToolCallsGroupItem('s1', 'Chat', events, '/repo');
+
+        assert.strictEqual(group.children().length, 2, 'one run + one call');
+        assert.strictEqual(group.events.length, 4, 'the count is unchanged by grouping');
+        assert.strictEqual(group.description, '4 tool calls · /repo');
     });
 });
 
