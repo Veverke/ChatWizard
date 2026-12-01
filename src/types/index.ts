@@ -57,6 +57,8 @@ export interface MessageThinkingBlock {
     startedAt?: string;
     /** Reasoning duration in milliseconds, when logged. */
     durationMs?: number;
+    /** True when the reasoning text was shortened by ChatWizard's size caps. */
+    truncated?: boolean;
 }
 
 /** Status of a tool invocation at the time the session was persisted. */
@@ -87,6 +89,12 @@ export interface MessageToolBlock {
     completedAt?: string;
     /** True when the source tool attached this call to the preceding thinking block. */
     attachedToThinking?: boolean;
+    /**
+     * True when a payload in this block was shortened by ChatWizard's size caps
+     * (`input` / `result`), i.e. the persisted payload is *not* complete. Surfaced
+     * in the reader's header metadata so truncation is never silent.
+     */
+    truncated?: boolean;
 }
 
 /** Kinds of non-prose notices a chat source persists alongside the answer. */
@@ -110,6 +118,8 @@ export interface MessageNoticeBlock {
     /** Short heading, when the source provided one. */
     title?: string;
     text: string;
+    /** True when the notice text was shortened by ChatWizard's size caps. */
+    truncated?: boolean;
 }
 
 /** A single turn in a conversation */

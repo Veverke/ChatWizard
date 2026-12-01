@@ -14,6 +14,7 @@ import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import { parseCopilotSession } from '../../src/parsers/copilot';
+import { DEFAULT_MAX_BLOCK_PAYLOAD_CHARS, toolPartToBlock } from '../../src/parsers/copilotBlocks';
 import { Message, MessageBlock } from '../../src/types/index';
 
 function snapshotLine(sessionId: string, creationDate = 1705400000000): string {
@@ -282,6 +283,69 @@ suite('parseCopilotSession — reasoning / tool / notice blocks', () => {
 
         const kinds = blocksOf(messages[1]).map((block) => block.kind);
         assert.deepStrictEqual(kinds, ['text']);
+    });
+
+    test('marks a capped tool payload as truncated so the header can say so', () => {
+        const huge = { filePath: 'src/a.ts', content: 'x'.repeat(20_000) };
+        const messages = parse([
+            snapshotLine('s12'),
+            turnLine('r1', 1705400005000, 'big write', [
+                toolPart({ toolId: 'copilot_createFile', invocation: 'Creating', past: 'Created', args: huge }),
+            ]),
+        ]);
+
+        const tool = blocksOf(messages[1]).find((block) => block.kind === 'tool') as {
+            input?: string; truncated?: boolean;
+        };
+        assert.strictEqual(tool.truncated, true, 'capped payload must be flagged');
+        assert.ok((tool.input ?? '').includes('… (truncated)'), 'head/tail kept with a marker');
+        assert.ok((tool.input ?? '').length < 20_000);
+    });
+
+    test('a small payload is not flagged as truncated', () => {
+        const messages = parse([
+            snapshotLine('s13'),
+            turnLine('r1', 1705400005000, 'small', [
+                toolPart({ toolId: 'run_in_terminal', invocation: 'Running', past: 'Ran', args: { command: 'npm test' } }),
+            ]),
+        ]);
+        const tool = blocksOf(messages[1]).find((block) => block.kind === 'tool') as { truncated?: boolean };
+        assert.strictEqual(tool.truncated, undefined);
+    });
+
+    test('honours a configured payload cap instead of the default', () => {
+        const filePath = writeJsonl([
+            snapshotLine('s14'),
+            turnLine('r1', 1705400005000, 'cap it', [
+                toolPart({
+                    toolId: 'copilot_createFile',
+                    invocation: 'Creating',
+                    past: 'Created',
+                    args: { content: 'y'.repeat(5_000) },
+                }),
+            ]),
+        ]);
+
+        const { session } = parseCopilotSession(filePath, 'ws', undefined, { maxBlockPayloadChars: 1_000 });
+        const tool = (session.messages[1].blocks ?? []).find((block) => block.kind === 'tool') as {
+            input?: string; truncated?: boolean;
+        };
+        assert.strictEqual(tool.truncated, true, 'a 1 000-char cap must bite on a 5 000-char payload');
+        assert.ok((tool.input ?? '').length < 1_200, `expected ~1000 chars, got ${(tool.input ?? '').length}`);
+        assert.ok((tool.input ?? '').includes('… (truncated)'));
+    });
+
+    test('the default cap matches the chatwizard.maxBlockPayloadChars default', () => {
+        assert.strictEqual(DEFAULT_MAX_BLOCK_PAYLOAD_CHARS, 8_000);
+    });
+
+    test('caps below the documented minimum fall back to the default', () => {
+        const block = toolPartToBlock(
+            toolPart({ toolId: 'x', invocation: 'i', past: 'p', args: { a: 'z'.repeat(9_000) } }) as never,
+            { maxBlockPayloadChars: 10 }
+        );
+        assert.strictEqual(block?.truncated, true, '9 000 chars exceed the 8 000 default');
+        assert.ok((block?.input ?? '').length > 1_000, 'the default (not 10) was applied');
     });
 
     test('still splices textEditGroup code into a fenced block', () => {

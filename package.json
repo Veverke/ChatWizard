@@ -2048,6 +2048,12 @@
             "minimum": 10000,
             "description": "Maximum character length of a single JSONL line when parsing Claude sessions. Lines exceeding this limit are shown as a notice placeholder in the session viewer instead of being silently dropped. Increase this if large messages are being truncated; lower it to reduce memory usage when indexing."
           },
+          "chatwizard.maxBlockPayloadChars": {
+            "type": "integer",
+            "default": 8000,
+            "minimum": 500,
+            "description": "Maximum characters kept for a single reasoning/tool payload (tool arguments, tool results, command output) recorded as a message block. Longer payloads are shortened to their head and tail and marked as truncated; the session reader then shows \"Truncated: N payloads\" in its header metadata. Raise this to keep complete payloads at the cost of a larger cache and a heavier session viewer, lower it on very large histories."
+          },
           "chatwizard.enablePersistentCache": {
             "type": "boolean",
             "default": true,

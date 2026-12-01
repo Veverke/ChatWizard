@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+### Session reader — a truncated parse now says so
+
+- **Silent caps are gone — and the cap is yours to change.** Payload caps are now a setting, `chatwizard.maxBlockPayloadChars` (default **8 000**, the value that used to be hard-coded; minimum 500), read per parse pass so a change applies without reloading. When it bites, the block is flagged (`truncated: true`) and the reader's **header metadata** shows `⚠ Truncated: N payloads — payloads shortened by chatwizard.maxBlockPayloadChars` with a **change limit** link that opens that exact setting (`workbench.action.openSettings`). The count is derived in memory (`countTruncatedBlocks()`), so no schema change and no cache growth; truncation is deliberately **not** reported as a `parseError` (those stay reserved for real read/parse failures).
+- **Long payloads keep their tail.** `truncate()` now keeps head **and** tail (7 000 + 1 000 chars at the default cap) with a `… (truncated)` marker between the halves, because error text and command summaries usually live at the end. Applies to tool arguments today; the Phase-B block kinds derive their caps from the same setting (`command.output` = ½, per-message block JSON = 32 × — see `docs/design-single-execution-pipeline.md` §6.3).
+- **Bug found while wiring the note:** `_rerender()` (the path taken after a turn is removed) still used the pre-chip visibility filter, so a chip-only assistant turn — the aborted-run case — disappeared from the reader until the panel was reopened. Both render paths now call one rule, `isVisibleMessage()` in `utils/messageBlocks.ts`, and `test/unit/sessionRenderer.blocks.test.ts` locks the four cases (chip-only visible, empty hidden, removed hidden, skipped-line placeholder visible).
+
 ### Commands view — Copilot tool calls that the current format writes without a `value` payload
 
 - **What went wrong.** `copilotLogAdapter` read a tool invocation only from `value` — the JSON string `{"tool":"run_in_terminal","arguments":{…}}` that older Copilot builds wrote. Current builds write `{ kind:"toolInvocationSerialized", toolId, invocationMessage, pastTenseMessage, toolSpecificData, resultError, isComplete }` and **no** `value`, so the adapter emitted nothing: on the aborted `ChanGem` session it produced **0 tool calls, 0 commands and 0 file operations from the 55 invocations in the file** (only the `textEditGroup` diffs survived). Commands → Tool Calls was empty for every chat written by a current vsix.

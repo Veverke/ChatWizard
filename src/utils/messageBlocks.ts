@@ -57,3 +57,34 @@ export function formatBlockDuration(durationMs: number): string {
 export function hasVisibleBlocks(blocks: MessageBlock[] | undefined): boolean {
     return !!blocks && blocks.some((block) => block.kind !== 'text' || block.text.trim() !== '');
 }
+
+/**
+ * True when a message belongs in the reader.
+ *
+ * **Single rule** shared by the initial render and every re-render (`_rerender`
+ * after a turn removal), so a chip-only assistant turn — prose absent, blocks
+ * present — can never vanish from one path and survive in the other.
+ */
+export function isVisibleMessage(msg: {
+    content: string;
+    skipped?: boolean;
+    removed?: boolean;
+    blocks?: MessageBlock[];
+}): boolean {
+    if (msg.removed) { return false; }
+    return msg.content.trim() !== '' || !!msg.skipped || hasVisibleBlocks(msg.blocks);
+}
+
+/**
+ * How many blocks carry a payload shortened by ChatWizard's size caps.
+ * Shown in the reader's header metadata so truncation is never silent.
+ */
+export function countTruncatedBlocks(messages: { blocks?: MessageBlock[] }[]): number {
+    let count = 0;
+    for (const msg of messages) {
+        for (const block of msg.blocks ?? []) {
+            if (block.kind !== 'text' && block.truncated) { count++; }
+        }
+    }
+    return count;
+}

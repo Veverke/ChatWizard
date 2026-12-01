@@ -5,6 +5,7 @@ import * as path from 'path';
 import { Session, Message, CodeBlock, ParseResult, MessageRole, MessageBlock } from '../types/index';
 import { normalizeLanguage } from './claude';
 import {
+    BlockPayloadLimits,
     confirmationPartToBlock,
     mcpPartToBlock,
     progressPartToBlock,
@@ -139,7 +140,8 @@ export function extractCodeBlocks(
 export function parseCopilotSession(
     filePath: string,
     workspaceId: string,
-    workspacePath?: string
+    workspacePath?: string,
+    options?: BlockPayloadLimits
 ): ParseResult {
     const errors: string[] = [];
 
@@ -324,7 +326,7 @@ export function parseCopilotSession(
                 continue;
             }
             if (item.kind === 'toolInvocationSerialized') {
-                const block = toolPartToBlock(item);
+                const block = toolPartToBlock(item, options);
                 if (block) { blocks.push(block); }
                 continue;
             }
@@ -378,7 +380,7 @@ export function parseCopilotSession(
         // Emit the assistant turn whenever there is anything to show — prose *or*
         // chips. The rule lives in `turnProducesMessage` so the Commands view's log
         // adapter numbers messages identically (it stamps `LogEvent.messageIndex`).
-        if (turnProducesMessage(responseItems, turn.result, turn.contentReferences)) {
+        if (turnProducesMessage(responseItems, turn.result, turn.contentReferences, options)) {
             const asstMsgIndex = messages.length;
             messages.push({
                 id: `${requestId ?? sessionId}-response`,

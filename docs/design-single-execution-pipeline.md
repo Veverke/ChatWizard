@@ -199,6 +199,7 @@ export interface MessageCommandBlock {
     startedAt?: string;
     completedAt?: string;
     toolId?: string;              // run_in_terminal, execute_command, …
+    truncated?: boolean;          // a payload was shortened by the size caps (§6.3)
 }
 
 /** A structured file mutation (create/delete/move/rename/mkdir/patch) with its raw edits. */
@@ -212,8 +213,13 @@ export interface MessageFileEditBlock {
     addedLines?: number;
     removedLines?: number;
     toolId?: string;
+    truncated?: boolean;          // a payload was shortened by the size caps (§6.3)
 }
 ```
+
+`truncated` already exists on `MessageToolBlock`, `MessageThinkingBlock` and
+`MessageNoticeBlock` (shipped), and is set whenever a cap bites.
+
 
 `MessageNoticeBlock.variant` gains `'terminal'` (exit code / notification notice) and keeps
 `'error' | 'limit' | 'progress' | 'confirmation' | 'mcp' | 'reference'`.
@@ -330,16 +336,34 @@ cache and the reader's DOM. Caps, applied **at parse time**, before anything is 
 
 | Payload | Cap | Truncation |
 |---|---|---|
-| tool arguments (`tool.input`) | 8,000 chars (already implemented) | `… (truncated)` |
-| tool result (`tool.result`) | 8,000 chars, first 6,000 + last 2,000 | marker between halves |
-| command output (`command.output`) | 4,000 chars, first 3,000 + last 1,000 | marker between halves |
+| tool arguments (`tool.input`) | `chatwizard.maxBlockPayloadChars` (default 8 000) — **shipped** | head 7 000 / tail 1 000 + `… (truncated)` |
+| tool result (`tool.result`) | same setting | head + tail, same marker |
+| command output (`command.output`) | ½ of the setting (4 000 at default) | head + tail, same marker |
 | `fileEdit.edits` | 400 edit groups per block | oldest dropped, `… N more edits` |
-| one message's total block JSON | 256 KB | remaining blocks truncated, `notice` added |
+| one message's total block JSON | 32 × the setting (256 KB at default) | remaining blocks truncated, `notice` added |
 
 Rationale: keep the *head and tail* of long outputs (errors and summaries usually live there),
 keep the reader responsive, keep the SQLite cache proportional to the transcript (the Cline chat's
-2.3 MB transcript must not become a 4 MB cache row). Caps are constants in
-`parsers/<source>Blocks.ts`, not settings — revisit only if users ask.
+2.3 MB transcript must not become a 4 MB cache row). One knob, read per parse pass
+(`CopilotSourceWatcher._blockLimits()`), so a change applies without reloading the extension; the
+other caps are derived from it rather than exposing six numbers nobody can reason about.
+
+**Truncation is surfaced, never silent (D9).**
+
+* The block that got cut sets `truncated: true` (implemented for tool arguments today —
+  head 7,000 / tail 1,000 chars plus a `… (truncated)` marker).
+* The reader's **header metadata** shows `⚠ Truncated: N payloads`, styled with the warning
+  colour next to `Removed:`, and **names the setting**:
+  *"payloads shortened by `chatwizard.maxBlockPayloadChars` — open the chip to see how far it
+  goes"* followed by a **change limit** link that opens that setting
+  (`postMessage({ type: 'openSetting', key })` → `workbench.action.openSettings`). The count is
+  **derived in memory** (`countTruncatedBlocks(session.messages)`), so no schema change and no
+  cache growth.
+* Exported Markdown/HTML keep the `… (truncated)` markers, so a shared transcript cannot
+  masquerade as complete.
+* Truncation is **not** a parse error: it does not appear in `parseErrors` (reserved for real
+  read/parse failures) — it is a first-class, visibly-counted condition instead.
+
 
 ### 6.4 Who calls the projector
 
@@ -367,11 +391,12 @@ Behavioural decisions that follow (also approved by "your recommendations"):
 | **D1** | Reasoning is **never** an event; only the reader shows it | your rule — reasoning is not a command |
 | **D2** | Events carry the Session's `messageIndex` | one numbering; kills the chip-drift class of bug |
 | **D3** | Commands view keeps its four sub-views, filters, commands, view ids | no UI churn; only the data source changes |
-| **D4** | Payload caps of §6.3 are constants, not settings | bounded cache/DOM; tunable later |
+| **D4** | Payload caps are **settings** — `chatwizard.maxBlockPayloadChars` (default **8 000**, the value previously hard-coded). Derived caps (`command.output` = ½, per-message block JSON = 32×) follow the same value | user-tunable; the truncation note names the setting and links to it |
 | **D5** | Analytics keep counting **text-bearing** messages for message/token stats (`toSummary()` unchanged), even though chip-only turns now exist | avoids inflating "assistant messages" for 529 tool-only turns in one Cline chat |
 | **D6** | Full-text search stays **content-only**; commands/outputs are not indexed | keeps FTS size and ranking stable; searching reasoning is a non-goal |
 | **D7** | `removed_turns` (Feature 51) also stores the removed message's `blocks` JSON | otherwise "Original full conversation" loses the chips it now shows |
 | **D8** | Sources without blocks emit no events (§6.2) — no regex fallback | predictable, and each phase can ship independently |
+| **D9** | Payload truncation is **surfaced**, never silent: per-block `truncated` flag + `⚠ Truncated: N payloads` in the reader's header metadata (derived in memory, no schema change); not a `parseError` | a shortened parse must not look complete (your request) |
 
 
 ---
@@ -413,6 +438,13 @@ independently.
 7. Caps honoured: a 1 MB tool result persists ≤ 8,000 chars, and one Cline message's block JSON
    stays ≤ 256 KB (spy on the cached row).
 8. `agent_events` contains no rows with the pre-cutover id format after the first activation.
+9. Truncation is visible and actionable (D4/D9): a session over the configured cap reports
+   `countTruncatedBlocks() > 0`, the block carries `truncated: true`, the reader's header shows
+   `⚠ Truncated: 1 payload` **naming `chatwizard.maxBlockPayloadChars`** with a *change limit*
+   link, and `parseErrors` stays empty. A configured cap (`{ maxBlockPayloadChars: 1000 }`) is
+   honoured, and a sub-minimum value falls back to the default.
+10. Reader visibility rule is single-sourced (D‑regression): the initial render and `_rerender`
+    both call `isVisibleMessage()`, so a chip-only turn survives a turn removal.
 
 
 ---
@@ -498,7 +530,7 @@ only things outside it are derived duplicates (tool-owned indexes), edit pre-ima
 
 | # | Item | Options | Default if you don't answer |
 |---|---|---|---|
-| **O1** | **Truncation caps** in §6.3 (8 K tool result · 4 K command output · 256 KB per message) | keep · raise · make a setting | keep as written |
+| ~~**O1**~~ | ~~Truncation caps~~ — **resolved**: exposed as `chatwizard.maxBlockPayloadChars` (default 8 000) with the header note naming it and a *change limit* link; other caps derive from it (§6.3) | — | shipped |
 | **O2** | **Aider / Windsurf depth** — Phase D targets parity only (commands, file ops, diffs). Aider has no exit codes; Windsurf persists no executions. | parity only · synthesise exit codes/outputs from surrounding prose | parity only |
 | **O3** | **Antigravity events** — its parser already reads the agent log (`overview.txt`), so Phase E could give it Commands coverage it never had | add in Phase E · leave out of scope | add (cheap win, no new artifact) |
 | **O4** | **Edit ledger / checkpoint shadow-git** (§3a) — pre-images, accept/reject state, survival of pruned transcripts | future artifact source · never | future, not now |

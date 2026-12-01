@@ -16,7 +16,7 @@ import {
     markdownToHtml,
 } from './sessionRenderer';
 import { buildEntityTypeGroups } from './sessionEntities';
-import { hasVisibleBlocks } from '../utils/messageBlocks';
+import { countTruncatedBlocks, isVisibleMessage } from '../utils/messageBlocks';
 import { buildCommandChipHtml } from './sessionCommandChips';
 import type { LogEvent, LogEventFilter } from '../logs/types';
 
@@ -172,16 +172,15 @@ export class SessionWebviewPanel {
         // removed — Feature 51). `origIdx` keeps pointing at the original index
         // so bookmarks / annotations / code blocks stay aligned.
         // A turn may have no prose but still carry reasoning / tool-call chips
-        // (aborted runs) — those must stay visible.
+        // (aborted runs) — those must stay visible. `isVisibleMessage` is the one
+        // rule, shared with `_rerender`.
         const visibleMessages: VisibleMessage[] = session.messages
             .map((msg, origIdx) => ({
                 msg,
                 origIdx,
                 nextRemoved: session.messages[origIdx + 1]?.removed === true,
             }))
-            .filter(({ msg }) =>
-                !msg.removed &&
-                (msg.content.trim() !== '' || !!msg.skipped || hasVisibleBlocks(msg.blocks)));
+            .filter(({ msg }) => isVisibleMessage(msg));
 
         const total     = visibleMessages.length;
         const initialSz = INITIAL_WINDOW;
@@ -284,6 +283,12 @@ export class SessionWebviewPanel {
                     const errMsg = `[ChatWizard] Webview IIFE error for session ${session.id}: ${(msg as any).message}`;
                     SessionWebviewPanel._channel?.appendLine(errMsg);
                     console.error(errMsg);
+                } else if ((msg as any).type === 'openSetting' && (msg as any).key) {
+                    // Jump to a specific ChatWizard setting (payload caps, …).
+                    void vscode.commands.executeCommand(
+                        'workbench.action.openSettings',
+                        String((msg as any).key)
+                    );
                 } else if (msg.type === 'revealInTree') {
                     void vscode.commands.executeCommand('chatwizard.revealInSessionsTree', session.id);
                 } else if ((msg as any).type === 'bookmarkMessage') {
@@ -397,6 +402,9 @@ export class SessionWebviewPanel {
             // Feature 51 — how many turns the user removed + whether removal is
             // available at all (it needs the SQLite chat DB to persist).
             removedTurnCount: session.messages.filter(m => m.removed === true).length,
+            // Blocks whose payload was shortened by ChatWizard's size caps — shown in
+            // the header so a truncated parse is never silent.
+            truncatedBlockCount: countTruncatedBlocks(session.messages),
             canRemove:        !!SessionWebviewPanel._cacheStore,
             createdAt:        session.createdAt,
             model:            friendlyModelName(session.model),
@@ -1356,6 +1364,10 @@ export class SessionWebviewPanel {
     body.cw-no-remove .cw-remove-btn { display: none !important; }
     .cw-ctx-danger { color: var(--vscode-errorForeground, #f14c4c); }
     .session-meta .cw-meta-removed { color: var(--vscode-gitDecoration-deletedResourceForeground, #f14c4c); }
+    .session-meta .cw-meta-truncated { color: var(--vscode-editorWarning-foreground, #c8a800); }
+    .session-meta .cw-meta-truncated-hint { opacity: 0.7; font-size: 0.92em; }
+    .session-meta .cw-meta-truncated code { font-family: var(--vscode-editor-font-family, monospace); opacity: 0.9; }
+    .session-meta .cw-meta-truncated a { color: var(--vscode-textLink-foreground, #3794ff); text-decoration: underline; }
     .session-meta .cw-meta-removed a { color: var(--vscode-textLink-foreground, #3794ff); text-decoration: underline; }
     .session-meta .cw-meta-removed a:hover { color: var(--vscode-textLink-activeForeground, #3794ff); }
   </style>
@@ -1376,6 +1388,8 @@ export class SessionWebviewPanel {
     <span id="session-branch-field" class="cw-meta-branch" style="display:none"><span id="session-branch-icon" style="opacity:0.6">⎇</span> <span class="cw-meta-label">Branch:</span> <span id="session-branch"></span></span>
     <span class="meta-sep" style="display:none" id="session-removed-sep"> &nbsp;·&nbsp; </span>
     <span id="session-removed-field" class="cw-meta-removed" style="display:none"><span class="cw-meta-label">Removed:</span> <span id="session-removed-count"></span> &nbsp;<a href="#" id="session-original-link" title="Open the complete conversation as it was before any turn was removed">original full conversation</a></span>
+    <span class="meta-sep" style="display:none" id="session-truncated-sep"> &nbsp;·&nbsp; </span>
+    <span id="session-truncated-field" class="cw-meta-truncated" style="display:none"><span class="cw-meta-label">&#9888; Truncated:</span> <span id="session-truncated-count"></span> &nbsp;<span class="cw-meta-truncated-hint">payloads shortened by <code>chatwizard.maxBlockPayloadChars</code> &mdash; open the chip to see how far it goes</span> &nbsp;<a href="#" id="session-truncated-settings" title="Open the chatwizard.maxBlockPayloadChars setting">change limit</a></span>
     <span class="meta-sep" style="display:none" id="session-reveal-sep"> &nbsp;·&nbsp; </span>
     <span id="session-reveal-field" class="cw-meta-location" style="display:none"><a href="#" id="session-reveal-link" title="Open the folder containing this chat session, with the session file selected">&#128194; Reveal in Explorer</a></span>
   </div>
@@ -1741,6 +1755,16 @@ ${cwInteractiveJs()}
       e.preventDefault();
       e.stopPropagation();
       vscode.postMessage({ type: 'openOriginalConversation' });
+    });
+  }
+
+  // ── "Change limit" — jump straight to the payload-cap setting ──────────────
+  var truncSettingsLink = document.getElementById('session-truncated-settings');
+  if (truncSettingsLink) {
+    truncSettingsLink.addEventListener('click', function(e) {
+      e.preventDefault();
+      e.stopPropagation();
+      vscode.postMessage({ type: 'openSetting', key: 'chatwizard.maxBlockPayloadChars' });
     });
   }
 
@@ -2284,6 +2308,9 @@ ${cwInteractiveJs()}
       var removedField = document.getElementById('session-removed-field');
       var removedCount = document.getElementById('session-removed-count');
       var removedSep   = document.getElementById('session-removed-sep');
+      var truncatedField = document.getElementById('session-truncated-field');
+      var truncatedCount = document.getElementById('session-truncated-count');
+      var truncatedSep   = document.getElementById('session-truncated-sep');
       var showModel   = data.model && data.model !== 'Unknown';
       var showReq     = data.userRequestCount !== undefined;
       var showBranch  = !!data.branch;
@@ -2291,9 +2318,12 @@ ${cwInteractiveJs()}
       // Feature 51 — "Removed: N turns · original full conversation"
       var removedN    = data.removedTurnCount || 0;
       var showRemoved = removedN > 0;
+      // Payload caps — "⚠ Truncated: N payloads …" (never let a shortened parse look complete)
+      var truncatedN    = data.truncatedBlockCount || 0;
+      var showTruncated = truncatedN > 0;
       // "Reveal in Explorer" — open the folder holding this session file
       var showReveal  = !!data.filePath;
-      if (metaEl && (showModel || showReq || showBranch || showDate || showRemoved || showReveal)) {
+      if (metaEl && (showModel || showReq || showBranch || showDate || showRemoved || showTruncated || showReveal)) {
         if (showDate && dateField && dateEl) {
           var d = new Date(data.createdAt);
           dateEl.textContent = isNaN(d.getTime()) ? data.createdAt : d.toLocaleDateString(undefined, { year: 'numeric', month: 'short', day: 'numeric' });
@@ -2321,10 +2351,22 @@ ${cwInteractiveJs()}
           var beforeRemoved = (showModel ? 1 : 0) + (showReq ? 1 : 0) + (showBranch ? 1 : 0) + (showDate ? 1 : 0);
           removedSep.style.display = (showRemoved && beforeRemoved >= 1) ? 'inline' : 'none';
         }
+        // Payload caps — number of blocks whose payload ChatWizard shortened
+        if (showTruncated && truncatedField && truncatedCount) {
+          truncatedCount.textContent = truncatedN + (truncatedN === 1 ? ' payload' : ' payloads');
+          truncatedField.style.display = 'inline';
+        } else if (truncatedField) {
+          truncatedField.style.display = 'none';
+        }
+        if (truncatedSep) {
+          var beforeTruncated = (showModel ? 1 : 0) + (showReq ? 1 : 0) + (showBranch ? 1 : 0)
+            + (showDate ? 1 : 0) + (showRemoved ? 1 : 0);
+          truncatedSep.style.display = (showTruncated && beforeTruncated >= 1) ? 'inline' : 'none';
+        }
         // "Reveal in Explorer" link — always last, so it trails the other fields
         var revealField = document.getElementById('session-reveal-field');
         var revealSepEl = document.getElementById('session-reveal-sep');
-        var beforeReveal = (showModel ? 1 : 0) + (showReq ? 1 : 0) + (showBranch ? 1 : 0) + (showDate ? 1 : 0) + (showRemoved ? 1 : 0);
+        var beforeReveal = (showModel ? 1 : 0) + (showReq ? 1 : 0) + (showBranch ? 1 : 0) + (showDate ? 1 : 0) + (showRemoved ? 1 : 0) + (showTruncated ? 1 : 0);
         if (revealField) { revealField.style.display = showReveal ? 'inline' : 'none'; }
         if (revealSepEl) { revealSepEl.style.display = (showReveal && beforeReveal >= 1) ? 'inline' : 'none'; }
         if (dateSep) { dateSep.style.display = (showDate && ((showModel ? 1 : 0) + (showReq ? 1 : 0) + (showBranch ? 1 : 0) >= 1)) ? 'inline' : 'none'; }
@@ -2789,7 +2831,7 @@ ${cwInteractiveJs()}
                 origIdx,
                 nextRemoved: session.messages[origIdx + 1]?.removed === true,
             }))
-            .filter(({ msg }) => !msg.removed && (msg.content.trim() !== '' || !!msg.skipped));
+            .filter(({ msg }) => isVisibleMessage(msg));
 
         const total = visibleMessages.length;
         const renderedMessages = new Array<string | null>(total).fill(null);

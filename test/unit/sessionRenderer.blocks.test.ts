@@ -12,6 +12,7 @@ import {
     renderMessage,
     renderMessageBlocks,
 } from '../../src/views/sessionRenderer';
+import { countTruncatedBlocks, isVisibleMessage } from '../../src/utils/messageBlocks';
 import { Message, MessageBlock } from '../../src/types/index';
 
 function assistant(blocks: MessageBlock[], content = ''): Message {
@@ -126,4 +127,41 @@ suite('humanizeToolLabel', () => {
     test('keeps labels without links unchanged', () => {
         assert.strictEqual(humanizeToolLabel('Starting: Create domain layer files (4/6)'), 'Starting: Create domain layer files (4/6)');
     });
+
+suite('isVisibleMessage — one rule for first render and re-render', () => {
+    test('a chip-only assistant turn is visible (prose absent)', () => {
+        assert.strictEqual(isVisibleMessage({ content: '', blocks: [{ kind: 'thinking', text: 'plan' }] }), true);
+    });
+
+    test('a turn with neither prose nor chips is not visible', () => {
+        assert.strictEqual(isVisibleMessage({ content: '   ' }), false);
+    });
+
+    test('removed turns stay hidden even with chips', () => {
+        assert.strictEqual(
+            isVisibleMessage({ content: '', removed: true, blocks: [{ kind: 'thinking', text: 'plan' }] }),
+            false
+        );
+    });
+
+    test('skipped-line placeholders are visible', () => {
+        assert.strictEqual(isVisibleMessage({ content: '', skipped: true }), true);
+    });
+});
+
+suite('countTruncatedBlocks — header metadata', () => {
+    const truncatedTool: MessageBlock = {
+        kind: 'tool', toolId: 'run_in_terminal', label: 'Ran npm test', truncated: true,
+    };
+    const plainTool: MessageBlock = { kind: 'tool', toolId: 'read_file', label: 'Read a.ts' };
+
+    test('counts blocks whose payload was capped', () => {
+        assert.strictEqual(countTruncatedBlocks([{ blocks: [truncatedTool, plainTool] }]), 1);
+    });
+
+    test('is zero for sessions without truncation', () => {
+        assert.strictEqual(countTruncatedBlocks([{ blocks: [plainTool] }, {}]), 0);
+    });
+});
+
 });

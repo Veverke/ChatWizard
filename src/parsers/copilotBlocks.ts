@@ -34,8 +34,29 @@ export interface RawResponsePart {
     [key: string]: unknown;
 }
 
-/** Cap on pretty-printed tool arguments kept per block (arguments can embed files). */
+/** Cap on pretty-printed tool arguments kept per block, when the caller passes no limit. */
 const MAX_INPUT_CHARS = 8_000;
+
+/**
+ * Default cap for a single block payload. Mirrors the `chatwizard.maxBlockPayloadChars`
+ * setting default; parsers receive the configured value, this is the fallback used by
+ * unit tests and by any caller that does not pass options.
+ */
+export const DEFAULT_MAX_BLOCK_PAYLOAD_CHARS = MAX_INPUT_CHARS;
+
+/** Optional limits accepted by the block builders. */
+export interface BlockPayloadLimits {
+    /** Max characters kept per tool/reasoning payload (head + tail). */
+    maxBlockPayloadChars?: number;
+}
+
+/** Resolve the effective cap from caller options. */
+function payloadCap(limits?: BlockPayloadLimits): number {
+    const configured = limits?.maxBlockPayloadChars;
+    return typeof configured === 'number' && Number.isFinite(configured) && configured >= 500
+        ? Math.floor(configured)
+        : DEFAULT_MAX_BLOCK_PAYLOAD_CHARS;
+}
 
 function asNonEmptyString(value: unknown): string | undefined {
     if (typeof value !== 'string') { return undefined; }
@@ -124,8 +145,19 @@ export function describeToolSpecificData(data: unknown): string | undefined {
 }
 
 
-function truncate(text: string, limit: number): string {
-    return text.length > limit ? `${text.slice(0, limit)}\n… (truncated)` : text;
+/**
+ * Shorten `text` to `limit` chars, keeping the head **and** the tail (errors and
+ * summaries usually live at one end). Reports whether it cut anything so the
+ * caller can flag the block as truncated.
+ */
+function truncate(text: string, limit: number): { text: string; truncated: boolean } {
+    if (text.length <= limit) { return { text, truncated: false }; }
+    const tail = Math.min(1_000, Math.floor(limit / 4));
+    const head = limit - tail;
+    return {
+        text: `${text.slice(0, head)}\n… (truncated)\n${text.slice(-tail)}`,
+        truncated: true,
+    };
 }
 
 /**
@@ -136,7 +168,10 @@ function truncate(text: string, limit: number): string {
  * continuous), `pastTenseMessage` (what the chip shows once finished),
  * `toolSpecificData`, `resultDetails`, `resultError`, `isComplete`.
  */
-export function toolPartToBlock(part: RawResponsePart): MessageToolBlock | undefined {
+export function toolPartToBlock(
+    part: RawResponsePart,
+    limits?: BlockPayloadLimits
+): MessageToolBlock | undefined {
     let call: { tool?: unknown; name?: unknown; arguments?: unknown } | undefined;
     if (typeof part.value === 'string') {
         try {
@@ -173,7 +208,11 @@ export function toolPartToBlock(part: RawResponsePart): MessageToolBlock | undef
         } catch {
             pretty = String(args);
         }
-        if (pretty && pretty !== '{}') { block.input = truncate(pretty, MAX_INPUT_CHARS); }
+        if (pretty && pretty !== '{}') {
+            const capped = truncate(pretty, payloadCap(limits));
+            block.input = capped.text;
+            if (capped.truncated) { block.truncated = true; }
+        }
     }
 
     const result = describeToolSpecificData(part.toolSpecificData)
@@ -362,7 +401,8 @@ export function textEditGroupContent(
 export function turnProducesMessage(
     parts: unknown[],
     result?: unknown,
-    contentReferences?: unknown
+    contentReferences?: unknown,
+    limits?: BlockPayloadLimits
 ): boolean {
     if (requestResultToNotices(result).length > 0) { return true; }
     if (requestReferencesToBlock({ contentReferences })) { return true; }
@@ -382,7 +422,7 @@ export function turnProducesMessage(
                 if (thinkingPartToBlock(part)) { return true; }
                 break;
             case 'toolInvocationSerialized':
-                if (toolPartToBlock(part)) { return true; }
+                if (toolPartToBlock(part, limits)) { return true; }
                 break;
             case 'confirmation':
                 if (confirmationPartToBlock(part)) { return true; }
