@@ -861,6 +861,60 @@ suite('Per-message block budget (design §6.3)', () => {
         assert.strictEqual((capped[0] as { truncated?: boolean }).truncated, undefined);
     });
 
+    test('a turn with hundreds of large edits keeps every chip instead of dropping them', () => {
+        // The ChanGem specimen: one assistant turn carried 145 file edits, 33
+        // reasoning blocks and 13 tool calls. The raw edit payloads (nested, so
+        // invisible to a top-level-only shrinker) pushed the message over 32 × the
+        // payload cap, and the old fallback popped blocks off the end — the chat
+        // was stored with "… 111 more payloads omitted", i.e. the reasoning and
+        // edit chips the user was looking for were gone.
+        const blocks = [
+            { kind: 'text' as const, text: 'x'.repeat(60_000) },
+            ...Array.from({ length: 120 }, (_, index) => ({
+                kind: 'fileEdit' as const,
+                operation: 'patch' as const,
+                filePath: `src/file-${index}.ts`,
+                edits: Array.from({ length: 4 }, (_, group) => ({
+                    startLine: group + 1,
+                    endLine: group + 2,
+                    text: 'y'.repeat(2_000),
+                })),
+            })),
+            ...Array.from({ length: 40 }, (_, index) => ({
+                kind: 'thinking' as const,
+                text: 'z'.repeat(1_500),
+                title: `Reviewed file-${index}.ts`,
+            })),
+        ];
+
+        const cloned = JSON.parse(JSON.stringify(blocks)) as typeof blocks;
+        const capped = capMessageBlocks(cloned);
+
+        const omitted = capped.filter((block) => {
+            const typed = block as { kind: string; title?: string };
+            return typed.kind === 'notice' && typed.title === 'Payload limit';
+        });
+        assert.strictEqual(omitted.length, 0, 'no block may be dropped to satisfy the budget');
+        assert.strictEqual(
+            capped.filter((block) => block.kind === 'thinking').length, 40,
+            'every reasoning chip survives'
+        );
+        assert.strictEqual(
+            capped.filter((block) => block.kind === 'fileEdit').length, 120,
+            'every edit chip survives'
+        );
+        assert.ok(
+            JSON.stringify(capped).length <= 8_000 * 32,
+            `expected ≤ ${8_000 * 32} chars, got ${JSON.stringify(capped).length}`
+        );
+        const shortened = capped.filter((block) => (block as { truncated?: boolean }).truncated === true);
+        assert.ok(shortened.length > 0, 'what was shortened is flagged');
+        assert.ok(
+            shortened.some((block) => block.kind === 'fileEdit'),
+            'the nested edit payloads are what got shortened'
+        );
+    });
+
     test('a fileEdit keeps at most 400 raw edit groups and says how many were dropped', () => {
         const edits = Array.from({ length: 450 }, (_, index) => ({
             startLine: index + 1,

@@ -21,7 +21,13 @@
  *       and notices are preserved instead of being flattened away. The column is
  *       added in place by `_ensureSchema()`'s column migration, so tags,
  *       bookmarks, notes and folders survive the upgrade.
+ *   5 — Block-budget fix. A message's block list used to be bounded by *dropping
+ *       trailing blocks*, which silently deleted reasoning / tool / edit chips
+ *       from a huge turn (the ChanGem chat stored "111 more payloads omitted").
+ *       Payloads — including the raw edit text nested in `fileEdit.edits` — are
+ *       now shortened first, so every chip survives. `parse_state` is cleared so
+ *       each cached session is re-parsed once and regains its chips.
  * */
 
 /** Current schema version. */
-export const CACHE_SCHEMA_VERSION = 4;
+export const CACHE_SCHEMA_VERSION = 5;

@@ -300,9 +300,30 @@ export class CacheManager implements ICacheManager {
             // Build schema from scratch
             this.db.exec(SCHEMA_SQL);
             this._migrateColumns();
+            this._resetParseState();
             this.db.pragma(`user_version = ${CACHE_SCHEMA_VERSION}`);
         }
         // If userVersion === CACHE_SCHEMA_VERSION, schema is already up-to-date
+    }
+
+    /**
+     * Drops the parse-state bookkeeping on a schema bump.
+     *
+     * A bump means the **parser output** may differ from what is cached, not just
+     * the shape of the tables: version 4 added `messages.blocks`, and version 5
+     * changed how a message's block list is bounded (chips are no longer dropped).
+     * Without this reset a cached session would keep serving its old, poorer parse
+     * forever, because its source file has not changed — the exact "I still see no
+     * reasoning / edit chips after upgrading" report. One extra parse per chat,
+     * once.
+     */
+    private _resetParseState(): void {
+        if (!this.db) { return; }
+        try {
+            this.db.exec('DELETE FROM parse_state');
+        } catch {
+            // `parse_state` may not exist yet on a partially built DB.
+        }
     }
 
     /**
@@ -324,15 +345,10 @@ export class CacheManager implements ICacheManager {
             } catch {
                 // Column already added by a concurrent IDE sharing the cache — safe to ignore.
             }
-            // Every cached session predates block capture. Drop the parse-state
-            // bookkeeping so they are re-parsed once (and their reasoning /
-            // tool-call blocks materialize) instead of loading `blocks = NULL`
-            // forever because the source file has not changed.
-            try {
-                this.db.exec('DELETE FROM parse_state');
-            } catch {
-                // `parse_state` may not exist yet on a partially built DB.
-            }
+            // Every cached session predates block capture; `_resetParseState()` (run
+            // on the same version bump) makes them re-parse once so their reasoning /
+            // tool-call blocks materialize instead of loading `blocks = NULL` forever
+            // because the source file has not changed.
         }
     }
 

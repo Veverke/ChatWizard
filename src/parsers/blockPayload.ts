@@ -79,19 +79,69 @@ export const MESSAGE_BLOCK_BUDGET_FACTOR = 32;
 /** Keys whose string value is a payload the budget may shorten. */
 const PAYLOAD_KEYS = ['input', 'result', 'error', 'output', 'errorText', 'text', 'diffText'] as const;
 
+/** Payloads at or below this size are not worth shortening. */
+const MIN_SHRINK_CHARS = 1_000;
+
+/** Upper bound on shrink iterations, so a pathological message cannot spin. */
+const MAX_SHRINK_ROUNDS = 64;
+
+/** One string the budget may shorten, plus the block that must flag it. */
+interface PayloadSlot {
+    /** Object that owns the string (`block`, or an entry of `block.edits`). */
+    host: Record<string, unknown>;
+    key: string;
+    /** The block the reader inspects for `truncated` / `omittedEditGroups`. */
+    owner: Record<string, unknown>;
+}
+
+/**
+ * Every payload string a message's blocks carry.
+ *
+ * Top-level payloads are only half the story: a `fileEdit` block keeps the raw
+ * edit payloads in `edits[].text`, i.e. **one level down**. Leaving those out is
+ * what made the budget ineffective for Copilot chats — a turn with 145 edits
+ * looked unsinkable, so the fallback (dropping blocks) ran even though the real
+ * weight was in the nested edit text.
+ */
+function payloadSlots(blocks: unknown[]): PayloadSlot[] {
+    const slots: PayloadSlot[] = [];
+    for (const block of blocks) {
+        if (!block || typeof block !== 'object') { continue; }
+        const owner = block as Record<string, unknown>;
+        for (const key of PAYLOAD_KEYS) {
+            if (typeof owner[key] === 'string') { slots.push({ host: owner, key, owner }); }
+        }
+        const edits = owner['edits'];
+        if (!Array.isArray(edits)) { continue; }
+        for (const edit of edits) {
+            if (!edit || typeof edit !== 'object') { continue; }
+            const host = edit as Record<string, unknown>;
+            if (typeof host['text'] === 'string') { slots.push({ host, key: 'text', owner }); }
+        }
+    }
+    return slots;
+}
+
 /**
  * Keep one message's block list within the payload budget (design §6.3).
  *
  * A single Cline message can hold dozens of tool calls, and the specimen chat
  * carried 1.26 MB of tool output: per-payload caps alone do not bound a message.
- * Two rules apply, both marking what they cut so the reader can say
- * `⚠ Truncated: N payloads` instead of pretending the parse was complete:
+ * Three rules apply, in this order, and each marks what it cut so the reader can
+ * say `⚠ Truncated: N payloads` instead of pretending the parse was complete:
  *
  *   1. a `fileEdit` keeps at most `MAX_EDITS_PER_BLOCK` raw edit groups (oldest
- *      dropped, the remainder noted in `detail`-style text);
- *   2. if the whole block array still exceeds `MESSAGE_BLOCK_BUDGET_FACTOR × cap`
- *      chars of JSON, the largest payload strings are halved until it fits, and
- *      an omitted-blocks notice is appended when even that is not enough.
+ *      dropped, the remainder noted on the chip);
+ *   2. payload strings — including the raw edit text nested in `edits[].text` —
+ *      are shortened largest-first until the block array fits `MESSAGE_BLOCK_BUDGET_FACTOR
+ *      × cap` chars of JSON;
+ *   3. only if that is not enough, the raw edit payloads are shed (the chip keeps
+ *      its file path, line stats and diff text and reports `+N edits omitted`),
+ *      and finally trailing blocks are dropped with a notice.
+ *
+ * Rule 3 used to be rule 2's only fallback, which is why a Copilot turn with
+ * hundreds of edits lost its trailing reasoning / tool / edit chips before the
+ * bulky payloads that caused the overflow were touched at all.
  */
 export function capMessageBlocks<T>(blocks: T[], limits?: BlockPayloadLimits): T[] {
     for (const block of blocks) {
@@ -111,32 +161,52 @@ export function capMessageBlocks<T>(blocks: T[], limits?: BlockPayloadLimits): T
     };
     if (sizeOf() <= budget) { return blocks; }
 
-    // Shorten the largest payload strings first, one round at a time, so a single
-    // 1 MB result is capped before a dozen 20 KB arguments are touched.
-    for (let round = 0; round < 4 && sizeOf() > budget; round++) {
-        let target: { host: Record<string, unknown>; key: string } | undefined;
+    // Shorten payloads first, largest first, so a single 1 MB result is capped
+    // before a dozen 20 KB arguments are touched. A payload is the *body* of an
+    // action; the block is the compact record of that action, so shrinking is
+    // always preferable to dropping blocks.
+    const slots = payloadSlots(blocks);
+    for (let round = 0; round < MAX_SHRINK_ROUNDS && sizeOf() > budget; round++) {
+        let target: PayloadSlot | undefined;
         let largest = 0;
-        for (const block of blocks) {
-            const host = block as unknown as Record<string, unknown>;
-            for (const key of PAYLOAD_KEYS) {
-                const value = host[key];
-                if (typeof value === 'string' && value.length > largest && value.length > 1_000) {
-                    largest = value.length;
-                    target = { host, key };
-                }
+        for (const slot of slots) {
+            const value = slot.host[slot.key] as string;
+            if (value.length > largest && value.length > MIN_SHRINK_CHARS) {
+                largest = value.length;
+                target = slot;
             }
         }
         if (!target) { break; }
         const value = target.host[target.key] as string;
-        const halved = truncatePayload(value, Math.max(1_000, Math.floor(value.length / 2)));
-        target.host[target.key] = halved.text;
-        target.host['truncated'] = true;
+        const limit = Math.min(payloadCap(limits), Math.max(MIN_SHRINK_CHARS, Math.floor(value.length / 2)));
+        target.host[target.key] = truncatePayload(value, limit).text;
+        target.owner['truncated'] = true;
     }
-
     if (sizeOf() <= budget) { return blocks; }
 
-    // Still over budget: drop blocks from the end and say so, rather than shipping
-    // a message the reader cannot render. The notice also carries `truncated`, so
+    // Still over budget: shed the raw edit payloads (the reader keeps the file
+    // path, the line stats and any `diffText`, and the chip says how many groups
+    // it lost). This is what keeps a turn with hundreds of edits from dragging
+    // every *other* chip down with it.
+    const editableBlocks = blocks
+        .filter((block) => {
+            const typed = block as unknown as { kind?: string; edits?: unknown };
+            return typed.kind === 'fileEdit' && Array.isArray(typed.edits) && (typed.edits as unknown[]).length > 0;
+        })
+        .sort((a, b) => JSON.stringify(b).length - JSON.stringify(a).length);
+    for (const block of editableBlocks) {
+        if (sizeOf() <= budget) { break; }
+        const typed = block as unknown as { edits?: unknown[]; truncated?: boolean; omittedEditGroups?: number };
+        const groups = typed.edits?.length ?? 0;
+        if (groups === 0) { continue; }
+        typed.edits = [];
+        typed.truncated = true;
+        typed.omittedEditGroups = (typed.omittedEditGroups ?? 0) + groups;
+    }
+    if (sizeOf() <= budget) { return blocks; }
+
+    // Last resort: drop blocks from the end and say so, rather than shipping a
+    // message the reader cannot render. The notice also carries `truncated`, so
     // the reader's `⚠ Truncated: N payloads` header counts it.
     if (blocks.length === 0) { return blocks; }
     const originalLength = blocks.length;

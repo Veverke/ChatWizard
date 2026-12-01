@@ -2,7 +2,8 @@
  * test/unit/cacheMessageBlocks.test.ts
  *
  * Cache round-trip for `Message.blocks` (schema v4) and the in-place
- * `messages.blocks` column migration that keeps user data on upgrade.
+ * `messages.blocks` column migration that keeps user data on upgrade, plus the
+ * v5 bump that re-parses chats whose blocks were cut by the old block budget.
  */
 
 import * as assert from 'assert';
@@ -11,6 +12,7 @@ import * as os from 'os';
 import * as path from 'path';
 import BetterSqlite3 from 'better-sqlite3';
 import { CacheManager } from '../../src/cache/cacheManager';
+import { CACHE_SCHEMA_VERSION } from '../../src/cache/schemaVersion';
 import { Session, MessageBlock } from '../../src/types/index';
 
 const BLOCKS: MessageBlock[] = [
@@ -138,11 +140,47 @@ suite('CacheManager — message blocks (schema v4)', () => {
             raw.close();
 
             assert.ok(names.includes('blocks'), 'blocks column must be added');
-            assert.strictEqual(version, 4);
+            assert.strictEqual(version, CACHE_SCHEMA_VERSION);
             assert.deepStrictEqual(tags.map((tag) => tag.label), ['keep-me']);
             // Parse state is cleared so existing sessions are re-parsed once and
             // gain their reasoning / tool blocks.
             assert.strictEqual(parseState.cnt, 0);
+        } finally {
+            upgraded.close();
+        }
+    });
+
+    test('upgrading from v4 clears parse state so previously-capped chats are re-parsed', () => {
+        cache.close();
+
+        // A v4 cache already has `messages.blocks`, but its rows may hold a
+        // *poorer* parse: the old per-message budget dropped trailing chips
+        // ("… 111 more payloads omitted"). A bump must re-parse those chats even
+        // though their source file never changed — otherwise the missing
+        // reasoning / edit chips survive the upgrade forever.
+        const raw = new BetterSqlite3(path.join(dir, 'chatwizard-cache.db'));
+        raw.pragma('user_version = 4');
+        raw.prepare(`INSERT INTO sessions (id, source, workspace_id, title, file_path, created_at, updated_at)
+                     VALUES (?, ?, ?, ?, ?, ?, ?)`)
+            .run('s7', 'copilot', 'ws1', 'Capped chat', '/ws1/s7.jsonl', '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z');
+        raw.prepare('INSERT INTO tags (session_id, label, created_at) VALUES (?, ?, ?)')
+            .run('s7', 'keep-me', '2026-01-01T00:00:00.000Z');
+        raw.prepare('INSERT INTO parse_state (file_path, source, last_mtime, last_size, last_offset) VALUES (?, ?, ?, ?, ?)')
+            .run('/ws1/s7.jsonl', 'copilot', 1, 10, 10);
+        raw.close();
+
+        const upgraded = new CacheManager(dir);
+        upgraded.open();
+        try {
+            const check = new BetterSqlite3(path.join(dir, 'chatwizard-cache.db'));
+            const version = check.pragma('user_version', { simple: true }) as number;
+            const parseState = check.prepare('SELECT COUNT(*) AS cnt FROM parse_state').get() as { cnt: number };
+            const tags = check.prepare('SELECT label FROM tags').all() as { label: string }[];
+            check.close();
+
+            assert.strictEqual(version, CACHE_SCHEMA_VERSION);
+            assert.strictEqual(parseState.cnt, 0, 'every chat must be re-parsed once after the bump');
+            assert.deepStrictEqual(tags.map((tag) => tag.label), ['keep-me'], 'user data survives');
         } finally {
             upgraded.close();
         }

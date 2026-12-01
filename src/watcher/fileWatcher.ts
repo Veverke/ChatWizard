@@ -5,9 +5,12 @@ import { SessionIndex } from '../index/sessionIndex';
 import { parseCopilotSession } from '../parsers/copilot';
 import {
     parseCopilotAgentSession,
-    readCopilotAgentWorkspaceMeta,
-    copilotAgentTitleFromMeta,
+    readCopilotAgentSourceTitle,
 } from '../parsers/copilotAgent';
+import {
+    getCopilotAgentHostDbPaths,
+    primeCopilotAgentHostTitlesAsync,
+} from '../readers/copilotAgentHostDb';
 import { parseClaudeSession, DEFAULT_MAX_LINE_CHARS } from '../parsers/claude';
 import {
     discoverCopilotWorkspaces,
@@ -63,6 +66,8 @@ export class ChatWizardWatcher implements vscode.Disposable {
     private _nodeWatchers: fs.FSWatcher[] = [];
     /** Per-file debounce timers for native watcher events. */
     private _nodeDebounceMap = new Map<string, ReturnType<typeof setTimeout>>();
+    /** Debounce timer for agent-host database (chat title) changes. */
+    private _agentHostDbTimer: ReturnType<typeof setTimeout> | undefined;
     /** Fingerprints of already-logged parse warnings — suppresses duplicate noise from live updates. */
     private _loggedParseWarnings = new Set<string>();
     /** Optional live session tracker — fed by every live (non-batch) upsert. */
@@ -285,12 +290,17 @@ export class ChatWizardWatcher implements vscode.Disposable {
                 this.disposables.push(agentWatcher);
 
                 // Supplemental native watcher: the agent root lives outside every
-                // workspace folder, where VS Code's watcher can lag by seconds — and
-                // a chat *rename* rewrites only `workspace.yaml`, never the
-                // transcript. Without this the Sessions view keeps the old title
-                // until the chat is written to again.
+                // workspace folder, where VS Code's watcher can lag by seconds — a
+                // transcript append must not wait for a poll.
                 this._watchCopilotAgentRootFast(agentRoot);
             }
+
+            // Chat *titles* do not live in the session directory at all: a rename
+            // rewrites only VS Code's agent-host database (`globalStorage/
+            // agent-host.db`, `chats_v2.metadata.summary`), see
+            // `readers/copilotAgentHostDb.ts`. Watch that database so a rename
+            // reaches the Sessions view without a restart.
+            this._watchCopilotAgentHostDbFast();
         }
 
         if (indexCline) {
@@ -515,6 +525,10 @@ this.index.remove(taskId);
         this._nodeWatchers = [];
         for (const t of this._nodeDebounceMap.values()) { clearTimeout(t); }
         this._nodeDebounceMap.clear();
+        if (this._agentHostDbTimer) {
+            clearTimeout(this._agentHostDbTimer);
+            this._agentHostDbTimer = undefined;
+        }
     }
 
     /**
@@ -573,6 +587,47 @@ this.index.remove(taskId);
             this._nodeWatchers.push(w);
         } catch {
             // Recursive fs.watch not supported here — the VS Code watcher still applies.
+        }
+    }
+
+    /**
+     * Native watcher over the folder holding VS Code's agent-host database.
+     *
+     * A **rename never touches the session directory**: Copilot rewrites
+     * `chats_v2.metadata.summary` in `<userData>/globalStorage/agent-host.db`
+     * and leaves `events.jsonl` and `workspace.yaml` byte-identical. Neither the
+     * transcript watcher nor the warm-start path comparison can therefore see
+     * it, so the only way a rename reaches the Sessions view is to watch the
+     * database itself. The directory is watched (not the file) because SQLite
+     * writes through `agent-host.db-wal` and may replace/truncate it; every
+     * `agent-host.db*` event is debounced into one title refresh.
+     */
+    private _watchCopilotAgentHostDbFast(): void {
+        for (const dbPath of getCopilotAgentHostDbPaths()) {
+            const dir = path.dirname(dbPath);
+            const base = path.basename(dbPath);
+            // The database and its write-ahead log only. `-shm` is the shared
+            // WAL index and is touched by mere readers (including our own), so
+            // watching it would feed this refresh its own reads.
+            const watched = new Set([base, `${base}-wal`]);
+            try {
+                const w = fs.watch(dir, { persistent: false }, (_event, filename) => {
+                    if (!filename) { return; }
+                    if (!watched.has(filename.toString())) { return; }
+                    if (this._agentHostDbTimer) { clearTimeout(this._agentHostDbTimer); }
+                    this._agentHostDbTimer = setTimeout(() => {
+                        this._agentHostDbTimer = undefined;
+                        // `refreshSessionTitlesAsync` primes the title cache from
+                        // the database first, so this picks up the new title.
+                        void this.refreshSessionTitlesAsync();
+                    }, 500);
+                });
+                w.on('error', () => { /* swallow — watcher unavailable here */ });
+                this._nodeWatchers.push(w);
+            } catch {
+                // Directory unreadable / watch handles exhausted — the warm-start
+                // refresh still runs on every activation.
+            }
         }
     }
 
@@ -694,10 +749,12 @@ this.index.remove(taskId);
      * Re-reads the *title carrier* of every session whose title is not stored in
      * the transcript, and re-parses the ones that were renamed.
      *
-     * Renaming a chat in GitHub Copilot rewrites
-     * `<COPILOT_HOME>/session-state/<id>/workspace.yaml` (`name:` plus
-     * `user_named: true`) and leaves `events.jsonl` untouched — the rename is
-     * not an event. Nothing in the transcript path can therefore notice it:
+     * Renaming a chat in GitHub Copilot updates **only** VS Code's agent-host
+     * database (`<userData>/globalStorage/agent-host.db`,
+     * `chats_v2.metadata.summary`) — it appends nothing to `events.jsonl` and
+     * (on current builds, verified against a live 1.148 install) does not even
+     * touch `workspace.yaml`. A rename is not an event, so nothing in the
+     * transcript path can notice it:
      *
      *   - a warm start restores titles from the SQLite cache, and `loadAll` never
      *     re-validates source files;
@@ -708,10 +765,12 @@ this.index.remove(taskId);
      * The result was a rename that never reached the Sessions view — the chat
      * kept its old title until something appended to its transcript.
      *
-     * Cheap by construction: one small file read per candidate session, and a
-     * full re-parse only for the sessions whose title actually moved. A title
-     * the user set in Chat Wizard (`chatwizard.renameSession`, sidecar
-     * `customTitle`) always wins over the source's, so this never overwrites it.
+     * Cheap by construction: one read of a ~100-row table per changed database
+     * (`primeCopilotAgentHostTitlesAsync` is stamp-cached on the db + WAL), one
+     * small file read per candidate session, and a full re-parse only for the
+     * sessions whose title actually moved. A title the user set in Chat Wizard
+     * (`chatwizard.renameSession`, sidecar `customTitle`) always wins over the
+     * source's, so this never overwrites it.
      *
      * @returns the number of sessions whose title was refreshed.
      */
@@ -723,6 +782,12 @@ this.index.remove(taskId);
         const started = Date.now();
         let candidates = 0;
         let refreshed = 0;
+
+        // Titles live in the agent-host database; load them before comparing.
+        const titles = await primeCopilotAgentHostTitlesAsync();
+        for (const error of titles.errors) {
+            this.channel.appendLine(`[warn] Copilot agent-host titles: ${error}`);
+        }
 
         for (const summary of this.index.getSummariesBySource('copilot')) {
             // `getSummariesBySource` (not `getAllSummaries`) on purpose: the latter
@@ -750,18 +815,20 @@ this.index.remove(taskId);
         if (refreshed > 0) {
             this.channel.appendLine(
                 `[title] Refreshed ${refreshed} renamed session(s) from source metadata ` +
-                `(${candidates} candidate(s) checked, ${Date.now() - started}ms).`
+                `(${candidates} candidate(s) checked, ${titles.titles.size} agent-host title(s), ` +
+                `${Date.now() - started}ms).`
             );
         }
         return refreshed;
     }
 
     /**
-     * Locates the file that carries a session's title when that is *not* the
+     * Locates the source that carries a session's title when that is *not* the
      * transcript already indexed as `session.filePath`.
      *
      * Today only the Copilot agent-host layout qualifies: the transcript is
-     * `events.jsonl` while the title lives in the sibling `workspace.yaml`.
+     * `events.jsonl` while the title lives in VS Code's agent-host database
+     * (renames) or the sibling `workspace.yaml` (first prompt).
      * Returning `undefined` means "the transcript is authoritative" — for those
      * sources the regular watcher and reconcile paths already cover a change.
      */
@@ -776,7 +843,7 @@ this.index.remove(taskId);
         const sessionDir = path.dirname(filePath);
         // Same rule the parser applies — the two must never disagree, otherwise
         // every warm start would see a phantom rename.
-        const title = copilotAgentTitleFromMeta(readCopilotAgentWorkspaceMeta(sessionDir));
+        const title = readCopilotAgentSourceTitle(sessionDir);
         if (!title) { return undefined; }
 
         return {
@@ -1096,6 +1163,22 @@ this.index.remove(taskId);
             const infos = await discoverCopilotAgentSessionsAsync(sessionStateRootOverride);
             const total = infos.length;
             let current = 0;
+
+            // Chat titles — including renames, which touch nothing but this
+            // database — live in VS Code's agent-host DB; the parser is
+            // synchronous, so load them once up front. Skipped when the caller
+            // points at another root (tests), because then the machine's real
+            // database is not the source of truth.
+            if (sessionStateRootOverride === undefined) {
+                try {
+                    const snapshot = await primeCopilotAgentHostTitlesAsync();
+                    for (const error of snapshot.errors) {
+                        this.channel.appendLine(`[warn] Copilot agent-host titles: ${error}`);
+                    }
+                } catch (err) {
+                    this.channel.appendLine(`[warn] Copilot agent-host titles unavailable: ${err}`);
+                }
+            }
 
             const results = await Promise.all(infos.map(async (info) => {
                 if (this._isKnownFile(info.eventsFile)) {

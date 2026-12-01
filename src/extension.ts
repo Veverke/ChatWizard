@@ -591,6 +591,26 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     SessionWebviewPanel._onSessionMutated = (session: import('./types/index').Session) => {
         index.upsert(session);
     };
+    // A re-parse that *adds information without touching the transcript* — the
+    // block pass that fills `messages[].blocks`, a changed
+    // `chatwizard.maxBlockPayloadChars`, a re-projection after the execution
+    // pipeline cutover — leaves `session.updatedAt` byte-identical. An already
+    // open reader would then keep showing the prose-only transcript it rendered
+    // before the upgrade (the exact complaint: "still no Thought / Edited /
+    // Updated chips"). `refreshSession` compares a render signature and re-streams
+    // the panel only when the rendered output can actually differ; for every
+    // session without an open reader it is a single `Map` lookup.
+    context.subscriptions.push(
+        index.addTypedChangeListener((event) => {
+            if (event.type === 'upsert') {
+                SessionWebviewPanel.refreshSession(event.session);
+            } else if (event.type === 'batch') {
+                for (const session of event.sessions) {
+                    SessionWebviewPanel.refreshSession(session);
+                }
+            }
+        })
+    );
 
     // Migrate legacy pin state from globalState → sidecarStore (run once, version-gated).
     if (context.globalState.get<string>('chatwizard.sidecarMigrationVersion') !== '1') {

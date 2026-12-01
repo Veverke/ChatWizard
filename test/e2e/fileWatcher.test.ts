@@ -15,6 +15,13 @@ import { ChatWizardWatcher } from '../../src/watcher/fileWatcher';
 import { WorkspaceScopeManager, ExtensionContextLike } from '../../src/watcher/workspaceScope';
 import { SessionIndex } from '../../src/index/sessionIndex';
 import { parseCopilotSession } from '../../src/parsers/copilot';
+import {
+    resetCopilotAgentHostTitleCache,
+    setCopilotAgentHostDbPathsOverride,
+} from '../../src/readers/copilotAgentHostDb';
+
+// eslint-disable-next-line @typescript-eslint/no-require-imports
+const Database = require('better-sqlite3') as typeof import('better-sqlite3');
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -571,15 +578,18 @@ suite('ChatWizardWatcher — collectAntigravitySessionsAsync', () => {
 // ---------------------------------------------------------------------------
 // Copilot agent-host chat renames
 //
-// A rename rewrites `workspace.yaml` only (name + user_named) — `events.jsonl`
-// stays byte-identical. The warm start restores the title from the SQLite cache
-// and the reconcile pass compares paths, so before `refreshSessionTitlesAsync()`
-// the Sessions view kept the old title forever.
+// A rename updates **only** VS Code's agent-host database (`agent-host.db`,
+// `chats_v2.metadata.summary`): `events.jsonl` and `workspace.yaml` stay
+// byte-identical (the yaml keeps the first prompt and `user_named: false`).
+// The warm start restores the title from the SQLite cache and the reconcile
+// pass compares paths, so before `refreshSessionTitlesAsync()` the Sessions view
+// kept the old title forever.
 // ---------------------------------------------------------------------------
 
 suite('ChatWizardWatcher.refreshSessionTitlesAsync', () => {
     const SESSION_ID = 'a1b2c3d4-0000-4000-8000-000000000001';
     let root: string;
+    let dbPath: string;
     let index: SessionIndex;
     let watcher: ChatWizardWatcher;
 
@@ -620,8 +630,43 @@ suite('ChatWizardWatcher.refreshSessionTitlesAsync', () => {
         return dir;
     }
 
+    /**
+     * VS Code's agent-host database, reduced to the `chats_v2` columns the
+     * reader uses — rewritten wholesale to model one rename.
+     */
+    function writeAgentHostDb(title: string, titleSource: string = 'user'): void {
+        fs.rmSync(dbPath, { force: true });
+        fs.rmSync(`${dbPath}-wal`, { force: true });
+        fs.rmSync(`${dbPath}-shm`, { force: true });
+        fs.mkdirSync(path.dirname(dbPath), { recursive: true });
+        const db = new Database(dbPath);
+        db.pragma('journal_mode = WAL');
+        db.exec(`
+            CREATE TABLE chats_v2 (
+                chat_uri TEXT, owner_session_uri TEXT, chat_order INTEGER DEFAULT 0,
+                provider_data TEXT, metadata TEXT,
+                archived INTEGER DEFAULT 0, tombstoned INTEGER DEFAULT 0
+            )
+        `);
+        db.prepare(
+            'INSERT INTO chats_v2 (chat_uri, owner_session_uri, chat_order, provider_data, metadata, archived, tombstoned) ' +
+            'VALUES (?, ?, 0, ?, ?, 0, 0)'
+        ).run(
+            `ahp-chat://default/${SESSION_ID}`,
+            `copilotcli:/${SESSION_ID}`,
+            JSON.stringify({ sdkSessionId: SESSION_ID, model: { id: 'auto' } }),
+            JSON.stringify({ data: { summary: title, titleSource }, metadataVersion: 1 })
+        );
+        db.close();
+    }
+
     setup(async () => {
         root = fs.mkdtempSync(path.join(os.tmpdir(), 'cw-title-refresh-'));
+        dbPath = path.join(root, 'globalStorage', 'agent-host.db');
+        // Titles come from the agent-host DB — never from the machine running
+        // this test.
+        setCopilotAgentHostDbPathsOverride([dbPath]);
+        resetCopilotAgentHostTitleCache();
         index = new SessionIndex();
         watcher = makeWatcher();
         // Simulate the warm start: the transcript is indexed with the old title.
@@ -629,18 +674,47 @@ suite('ChatWizardWatcher.refreshSessionTitlesAsync', () => {
         index.batchUpsert(await watcher.collectCopilotAgentSessionsAsync(undefined, root));
     });
 
-    teardown(() => { removeTempDir(root); });
+    teardown(() => {
+        setCopilotAgentHostDbPathsOverride(null);
+        resetCopilotAgentHostTitleCache();
+        removeTempDir(root);
+    });
 
-    test('re-indexes a chat whose only change is the title in workspace.yaml', async () => {
+    test('re-indexes a chat whose title changed only in the agent-host database', async () => {
+        assert.strictEqual(index.getTitleFor(SESSION_ID), 'original prompt');
+        const yamlBefore = fs.readFileSync(path.join(root, SESSION_ID, 'workspace.yaml'), 'utf8');
+        const eventsBefore = fs.readFileSync(path.join(root, SESSION_ID, 'events.jsonl'), 'utf8');
+
+        // The user renames the chat in the Copilot chat list: only the database moves.
+        writeAgentHostDb('XLR-51005 Metrics Pilot: selling-service');
+
+        const refreshed = await watcher.refreshSessionTitlesAsync();
+
+        assert.strictEqual(refreshed, 1);
+        assert.strictEqual(index.getTitleFor(SESSION_ID), 'XLR-51005 Metrics Pilot: selling-service');
+        assert.strictEqual(fs.readFileSync(path.join(root, SESSION_ID, 'workspace.yaml'), 'utf8'), yamlBefore);
+        assert.strictEqual(fs.readFileSync(path.join(root, SESSION_ID, 'events.jsonl'), 'utf8'), eventsBefore);
+    });
+
+    test('still honours a rename written to workspace.yaml (older Copilot builds)', async () => {
         assert.strictEqual(index.getTitleFor(SESSION_ID), 'original prompt');
 
-        // Copilot renames the chat: workspace.yaml is rewritten, events.jsonl is not.
         writeAgentSession('renamed in Copilot');
 
         const refreshed = await watcher.refreshSessionTitlesAsync();
 
         assert.strictEqual(refreshed, 1);
         assert.strictEqual(index.getTitleFor(SESSION_ID), 'renamed in Copilot');
+    });
+
+    test('the database wins when both carriers disagree', async () => {
+        writeAgentHostDb('Copilot Fusion test');
+        writeAgentSession('this is a test in copilot fusion');
+
+        const refreshed = await watcher.refreshSessionTitlesAsync();
+
+        assert.strictEqual(refreshed, 1);
+        assert.strictEqual(index.getTitleFor(SESSION_ID), 'Copilot Fusion test');
     });
 
     test('is a no-op when no title moved (no re-parse churn)', async () => {

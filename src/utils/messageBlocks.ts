@@ -94,6 +94,74 @@ export function isVisibleMessage(msg: {
 }
 
 /**
+ * Minimal session shape {@link sessionRenderSignature} reads.
+ * Structural on purpose: the helper stays importable by tests and by callers
+ * that only have a message list at hand.
+ */
+export interface RenderSignatureInput {
+    messages: ReadonlyArray<{
+        content?: string;
+        skipped?: boolean;
+        removed?: boolean;
+        codeBlocks?: ReadonlyArray<unknown>;
+        blocks?: MessageBlock[];
+    }>;
+}
+
+/** Payload characters of a block that the reader prints, when it has any. */
+function renderedTextLength(block: MessageBlock): number {
+    switch (block.kind) {
+        case 'text': return block.text.length;
+        case 'thinking': return block.text.length + (block.title?.length ?? 0);
+        case 'tool': return block.label.length + (block.result?.length ?? 0);
+        case 'command': return block.commandText.length + (block.output?.length ?? 0);
+        case 'fileEdit': return block.filePath.length;
+        case 'notice': return block.text.length;
+        default: return 0;
+    }
+}
+
+/**
+ * Fingerprint of everything the reader's rendered HTML depends on.
+ *
+ * The reader caches one HTML string per message, and that cache used to be keyed
+ * on `session.updatedAt` alone. `updatedAt` comes from the *transcript's* own
+ * timestamps, so it does not move when the **parser** gains information: the
+ * block pass that filled `messages[].blocks` for already-cached chats, a changed
+ * `chatwizard.maxBlockPayloadChars`, or a re-projection after the execution
+ * pipeline cutover all leave it byte-identical. The reader therefore kept serving
+ * the prose-only HTML it had rendered before the upgrade — reopening the chat
+ * re-used the stale entry, and only a window reload cleared it.
+ *
+ * Counting messages, blocks, visible payload characters and the message flags is
+ * O(messages + blocks) with no allocations of the payloads themselves, and it
+ * changes exactly when the rendered output can change.
+ */
+export function sessionRenderSignature(session: RenderSignatureInput): string {
+    const messages = session?.messages ?? [];
+    let blocks = 0;
+    let nonTextBlocks = 0;
+    let chars = 0;
+    let codeBlocks = 0;
+    let skipped = 0;
+    let removed = 0;
+
+    for (const message of messages) {
+        chars += message.content?.length ?? 0;
+        codeBlocks += message.codeBlocks?.length ?? 0;
+        if (message.skipped) { skipped++; }
+        if (message.removed) { removed++; }
+        for (const block of message.blocks ?? []) {
+            blocks++;
+            if (block.kind !== 'text') { nonTextBlocks++; }
+            chars += renderedTextLength(block);
+        }
+    }
+
+    return `m${messages.length}.b${blocks}.n${nonTextBlocks}.c${chars}.k${codeBlocks}.s${skipped}.r${removed}`;
+}
+
+/**
  * How many blocks carry a payload shortened by ChatWizard's size caps.
  * Shown in the reader's header metadata so truncation is never silent.
  */

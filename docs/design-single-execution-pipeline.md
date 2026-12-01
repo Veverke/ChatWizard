@@ -341,7 +341,16 @@ cache and the reader's DOM. Caps, applied **at parse time**, before anything is 
 | tool result (`tool.result`) | same setting | head + tail, same marker |
 | command output (`command.output`) | ½ of the setting (4 000 at default) | head + tail, same marker |
 | `fileEdit.edits` | 400 edit groups per block | oldest dropped, `… N more edits` |
-| one message's total block JSON | 32 × the setting (256 KB at default) | remaining blocks truncated, `notice` added |
+| one message's total block JSON | 32 × the setting (256 KB at default) | **payloads shortened first** (incl. `edits[].text`), then `edits` shed, then — only as a last resort — trailing blocks dropped with a `Payload limit` notice |
+
+**Order matters (amended 2026-12-01).** The budget's second step used to be "pop trailing
+blocks", and because the raw edit payloads in `fileEdit.edits[].text` were invisible to the
+shrinker, a Copilot turn with hundreds of edits fell straight through to it: the ChanGem
+specimen was persisted with `… 111 more payloads omitted`, i.e. **111 reasoning / tool / edit
+chips deleted** while the bulky payloads that caused the overflow stayed. A chip is the compact
+record of what the agent did; a payload is the body of that action. The budget therefore
+shortens payloads (nested ones included) until it fits, then sheds raw edit payloads (keeping
+the chip, flagging `+N edits omitted`), and only drops blocks when nothing else is left.
 
 Rationale: keep the *head and tail* of long outputs (errors and summaries usually live there),
 keep the reader responsive, keep the SQLite cache proportional to the transcript (the Cline chat's

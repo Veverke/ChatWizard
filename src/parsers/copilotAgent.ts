@@ -50,6 +50,7 @@ import {
     countSearchReplaceLines,
 } from '../logs/diffText';
 import { capMessageBlocks, capPayload } from './blockPayload';
+import { getCopilotAgentHostTitle } from '../readers/copilotAgentHostDb';
 
 /** Cap on the stdout/stderr summary attached to a command block. */
 const MAX_OUTPUT_CHARS = 4_000;
@@ -298,15 +299,59 @@ export function readCopilotAgentWorkspaceMeta(sessionDir: string): Record<string
 /**
  * The chat title carried by `workspace.yaml`, or `undefined` when it has none.
  *
- * This is the *only* place a user rename shows up: renaming a chat in Copilot
- * rewrites `workspace.yaml` (`name: <new title>` plus `user_named: true`) and
- * appends nothing to `events.jsonl`, so the transcript never changes. Exported
- * so the live/warm-start title refresh uses the exact rule this parser applies
- * and cannot drift from it.
+ * Copilot writes the *first prompt* here (`name`) and only rewrites it on older
+ * builds, so this is the second-ranked carrier: the VS Code agent-host database
+ * is where a rename actually lands today (see `copilotAgentSourceTitle`).
+ * Exported so the live/warm-start title refresh uses the exact rule this parser
+ * applies and cannot drift from it.
  */
 export function copilotAgentTitleFromMeta(meta: Record<string, string>): string | undefined {
     const title = firstLine(meta['name'] ?? '');
     return title.length > 0 ? title : undefined;
+}
+
+/**
+ * The title a Copilot agent-host session is *shown with*, without parsing the
+ * transcript.
+ *
+ * Two carriers, in priority order:
+ *
+ *   1. the VS Code agent-host database (`globalStorage/agent-host.db`) — the
+ *      title the Copilot chat list shows, and **the only place a rename lands**:
+ *      renaming a chat rewrites neither `workspace.yaml` nor `events.jsonl`;
+ *   2. `workspace.yaml`'s `name` — the first prompt; authoritative only on
+ *      builds that predate the agent-host database (or when the database has no
+ *      row for this chat yet).
+ *
+ * `undefined` means "the transcript decides" — the caller falls back to the
+ * first user message, which is what a chat without either carrier shows.
+ *
+ * Both the parser and the watcher's title refresh go through this function, so
+ * the two can never disagree (a disagreement shows up as a phantom rename).
+ */
+export function copilotAgentSourceTitle(
+    sessionId: string,
+    meta: Record<string, string>
+): string | undefined {
+    const hostTitle = getCopilotAgentHostTitle(sessionId);
+    if (hostTitle) {
+        const normalized = firstLine(hostTitle);
+        if (normalized.length > 0) { return normalized; }
+    }
+    return copilotAgentTitleFromMeta(meta);
+}
+
+/**
+ * `copilotAgentSourceTitle` for a session directory: reads the ~300-byte
+ * `workspace.yaml` and consults the (already primed) agent-host title cache.
+ *
+ * @param sessionDir Absolute path of `…/session-state/<sessionId>`.
+ */
+export function readCopilotAgentSourceTitle(sessionDir: string): string | undefined {
+    return copilotAgentSourceTitle(
+        path.basename(sessionDir),
+        readCopilotAgentWorkspaceMeta(sessionDir)
+    );
 }
 
 /**
@@ -612,10 +657,12 @@ export function parseCopilotAgentSession(sessionDir: string, workspaceId?: strin
 
     const workspacePath = meta['cwd'] || meta['git_root'] || cwd;
     const firstUser = messages.find(m => m.role === 'user')?.content ?? '';
-    // `name` may be a whole multi-line prompt (block scalar / escaped \r\n);
-    // the chat's title is its first line. Never surface the raw `|-` marker.
-    // A user rename rewrites `name` only — hence the title refresh in the watcher.
-    const title = copilotAgentTitleFromMeta(meta) ?? (firstLine(firstUser) || 'Untitled Session');
+    // Title rule, in one place (see `copilotAgentSourceTitle`): the title the
+    // Copilot chat list shows (agent-host DB — the only carrier a *rename*
+    // updates), else `workspace.yaml`'s `name` (possibly a whole multi-line
+    // prompt — block scalar or escaped \r\n — of which only the first line is
+    // the title; never surface the raw `|-` marker), else the first user turn.
+    const title = copilotAgentSourceTitle(sessionId, meta) ?? (firstLine(firstUser) || 'Untitled Session');
 
     let createdAt = meta['created_at'] || firstTs;
     let updatedAt = meta['updated_at'] || lastTs;

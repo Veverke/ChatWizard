@@ -16,7 +16,7 @@ import {
     markdownToHtml,
 } from './sessionRenderer';
 import { buildEntityTypeGroups } from './sessionEntities';
-import { countTruncatedBlocks, isVisibleMessage } from '../utils/messageBlocks';
+import { countTruncatedBlocks, isVisibleMessage, sessionRenderSignature } from '../utils/messageBlocks';
 import { buildCommandChipHtml } from './sessionCommandChips';
 import type { LogEvent, LogEventFilter } from '../logs/types';
 
@@ -39,6 +39,14 @@ interface PanelMsgState {
     session:          Session;
     visibleMessages:  VisibleMessage[];
     renderedMessages: (string | null)[]; // null = not yet rendered
+    /**
+     * Fingerprint of what this panel currently renders
+     * (`sessionRenderSignature`). A re-parse that adds blocks — the block pass,
+     * a changed payload cap, a re-projection — leaves `session.updatedAt`
+     * untouched, so the signature is what tells a re-render apart from a
+     * no-op `refreshSession()` (see `refreshSession`).
+     */
+    renderSignature:  string;
     windowStart:      number;            // first index currently in webview
     windowEnd:        number;            // exclusive end currently in webview
     streamVersion:    number;            // bumped to abort stale streams
@@ -89,6 +97,104 @@ export class SessionWebviewPanel {
             }
         }
         SessionWebviewPanel._renderCache.set(key, value);
+    }
+
+    /**
+     * Cache key of a session's rendered-HTML array.
+     *
+     * `updatedAt` alone is not enough: it is derived from the transcript's own
+     * timestamps, so a **re-parse** that adds information the earlier parse did
+     * not have (the block pass that fills `messages[].blocks`, a changed
+     * `chatwizard.maxBlockPayloadChars`, a re-projection after the execution
+     * pipeline cutover) leaves it byte-identical. Keying on `updatedAt` then
+     * served the pre-upgrade, prose-only HTML forever — even on reopen, because
+     * the entry never expired. `sessionRenderSignature` closes that hole and is
+     * the same value `refreshSession()` compares to decide whether an open
+     * reader must re-render.
+     */
+    static _renderCacheKey(session: Session): string {
+        return `${session.id}::${session.updatedAt}::${sessionRenderSignature(session)}`;
+    }
+
+    /**
+     * Retires every cached render of a session.
+     * Called when a session's signature changed: the old HTML can never be
+     * correct again, and keeping it would only consume the LRU budget.
+     */
+    static _renderCacheForget(sessionId: string): void {
+        const prefix = `${sessionId}::`;
+        for (const key of [...SessionWebviewPanel._renderCache.keys()]) {
+            if (key.startsWith(prefix)) { SessionWebviewPanel._renderCache.delete(key); }
+        }
+    }
+
+    /**
+     * The messages the reader shows, in order, each keeping its original index
+     * (`origIdx`) so bookmarks / annotations / code blocks stay aligned.
+     *
+     * A turn may have no prose but still carry reasoning / tool-call chips
+     * (aborted runs) — those must stay visible. `isVisibleMessage` is the one
+     * rule, shared by `show()`, `refreshSession()` and `_rerender()`.
+     */
+    static _visibleMessagesOf(session: Session): VisibleMessage[] {
+        return session.messages
+            .map((msg, origIdx) => ({
+                msg,
+                origIdx,
+                nextRemoved: session.messages[origIdx + 1]?.removed === true,
+            }))
+            .filter(({ msg }) => isVisibleMessage(msg));
+    }
+
+    /**
+     * Re-renders an **open** reader after its session was re-parsed.
+     *
+     * Wired to the session index's typed `upsert`/`batch` events, so a chat that
+     * gained blocks while it was already on screen shows its reasoning / tool /
+     * edit chips without a window reload. When the signature did not change
+     * (a retitle, a bookmark, a tag) nothing is posted, so live indexing stays
+     * free of re-renders.
+     */
+    static refreshSession(session: Session): void {
+        const state = SessionWebviewPanel._panelState.get(session.id);
+        if (!state) { return; }   // no reader open — the cache key covers the next open
+
+        const signature = sessionRenderSignature(session);
+        if (signature === state.renderSignature) {
+            // Same rendered content: adopt the newer object (new title, new
+            // blocks-less metadata) without disturbing the transcript.
+            state.session = session;
+            return;
+        }
+
+        const visibleMessages = SessionWebviewPanel._visibleMessagesOf(session);
+        state.session = session;
+        state.visibleMessages = visibleMessages;
+        state.renderedMessages = new Array<string | null>(visibleMessages.length).fill(null);
+        state.renderSignature = signature;
+        state.windowStart = 0;
+        state.windowEnd = Math.min(INITIAL_WINDOW, visibleMessages.length);
+        state.streamVersion += 1;
+
+        SessionWebviewPanel._renderCacheForget(session.id);
+        SessionWebviewPanel._renderCacheSet(
+            SessionWebviewPanel._renderCacheKey(session), state.renderedMessages
+        );
+
+        // The per-response Commands chips are a projection of the same session.
+        const { commandChips, logEvents } = SessionWebviewPanel._buildCommandChips(session);
+        state.commandChips = commandChips;
+        state.logEvents = logEvents;
+
+        const config = vscode.workspace.getConfiguration('chatwizard');
+        const userColor = config.get<string>('userMessageColor', '#007acc') || '#007acc';
+        void SessionWebviewPanel._startStream(
+            session.id,
+            state.streamVersion,
+            userColor,
+            undefined,
+            { targetMsgIdx: null, targetBlockIdx: null, highlightColor: null, shouldScroll: false }
+        );
     }
 
     /** Per-panel window / streaming state */
@@ -174,13 +280,7 @@ export class SessionWebviewPanel {
         // A turn may have no prose but still carry reasoning / tool-call chips
         // (aborted runs) — those must stay visible. `isVisibleMessage` is the one
         // rule, shared with `_rerender`.
-        const visibleMessages: VisibleMessage[] = session.messages
-            .map((msg, origIdx) => ({
-                msg,
-                origIdx,
-                nextRemoved: session.messages[origIdx + 1]?.removed === true,
-            }))
-            .filter(({ msg }) => isVisibleMessage(msg));
+        const visibleMessages: VisibleMessage[] = SessionWebviewPanel._visibleMessagesOf(session);
 
         const total     = visibleMessages.length;
         const initialSz = INITIAL_WINDOW;
@@ -198,10 +298,16 @@ export class SessionWebviewPanel {
             }
         }
 
-        // Render cache keyed on sessionId + updatedAt
-        const cacheKey = `${session.id}::${session.updatedAt}`;
+        // Render cache keyed on the session id, its content timestamp **and** a
+        // signature of what is actually rendered: a re-parse that adds blocks (or
+        // changes their payloads) cannot move `updatedAt`, and reusing the old
+        // HTML would keep the pre-upgrade, prose-only transcript on screen.
+        const renderSignature = sessionRenderSignature(session);
+        const cacheKey = SessionWebviewPanel._renderCacheKey(session);
         let renderedMessages = SessionWebviewPanel._renderCache.get(cacheKey);
         if (!renderedMessages) {
+            // The key changed, so every older render of this session is dead weight.
+            SessionWebviewPanel._renderCacheForget(session.id);
             renderedMessages = new Array<string | null>(total).fill(null);
             SessionWebviewPanel._renderCacheSet(cacheKey, renderedMessages);
         }
@@ -228,6 +334,7 @@ export class SessionWebviewPanel {
             const newVersion = (prev?.streamVersion ?? 0) + 1;
             SessionWebviewPanel._panelState.set(session.id, {
                 session, visibleMessages, renderedMessages,
+                renderSignature,
                 windowStart, windowEnd: initialWindowEnd,
                 streamVersion: newVersion,
                 assistantLabel, tags, entities, summary, status, bookmarks, annotations, panel: existing,
@@ -250,6 +357,7 @@ export class SessionWebviewPanel {
 
         SessionWebviewPanel._panelState.set(session.id, {
             session, visibleMessages, renderedMessages,
+            renderSignature,
             windowStart, windowEnd: initialWindowEnd,
             streamVersion: 0,
                 assistantLabel, tags, entities, summary, panel,
@@ -2792,6 +2900,12 @@ ${cwInteractiveJs()}
 
         message.removed = true;
 
+        // Keep the panel's render signature in step *before* re-publishing: the
+        // re-publish reaches the reader's `refreshSession()` hook, and the removal
+        // path re-renders itself a few lines below. Without this the hook would
+        // start a second, redundant render of the same removal.
+        st.renderSignature = sessionRenderSignature(st.session);
+
         // The turn's bookmark / annotation described a turn that is gone.
         const sidecar = SessionWebviewPanel._sidecarStore;
         if (sidecar) {
@@ -2816,26 +2930,24 @@ ${cwInteractiveJs()}
     /**
      * Rebuilds the whole reader window from the current session state.
      *
-     * Used after a turn is removed: the render cache is keyed on
-     * `updatedAt` (unchanged by a removal), so the per-message HTML must be
-     * rebuilt against the new visible-message list.
+     * Used after a turn is removed: the per-message HTML cache is keyed on what
+     * the session renders, and a removal drops a visible message from the list,
+     * so the whole window must be rebuilt against the new visible-message list.
      */
     private static async _rerender(sessionId: string): Promise<void> {
         const st = SessionWebviewPanel._panelState.get(sessionId);
         if (!st) { return; }
 
         const { session, panel } = st;
-        const visibleMessages: VisibleMessage[] = session.messages
-            .map((msg, origIdx) => ({
-                msg,
-                origIdx,
-                nextRemoved: session.messages[origIdx + 1]?.removed === true,
-            }))
-            .filter(({ msg }) => isVisibleMessage(msg));
+        const visibleMessages: VisibleMessage[] = SessionWebviewPanel._visibleMessagesOf(session);
 
         const total = visibleMessages.length;
         const renderedMessages = new Array<string | null>(total).fill(null);
-        SessionWebviewPanel._renderCacheSet(`${session.id}::${session.updatedAt}`, renderedMessages);
+        const renderSignature = sessionRenderSignature(session);
+        SessionWebviewPanel._renderCacheForget(session.id);
+        SessionWebviewPanel._renderCacheSet(
+            SessionWebviewPanel._renderCacheKey(session), renderedMessages
+        );
 
         const config = vscode.workspace.getConfiguration('chatwizard');
         const userColor = config.get<string>('userMessageColor', '#007acc') || '#007acc';
@@ -2845,6 +2957,7 @@ ${cwInteractiveJs()}
             ...st,
             visibleMessages,
             renderedMessages,
+            renderSignature,
             windowStart: 0,
             windowEnd: Math.min(INITIAL_WINDOW, total),
             streamVersion: version,
