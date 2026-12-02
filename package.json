@@ -721,6 +721,11 @@
         "category": "Chat Wizard"
       },
       {
+        "command": "chatwizard.showDidYouKnowTip",
+        "title": "Show a Did You Know Tip",
+        "category": "Chat Wizard"
+      },
+      {
         "command": "chatwizard.exportToObsidian",
         "title": "Export Sessions to Obsidian",
         "category": "Chat Wizard"

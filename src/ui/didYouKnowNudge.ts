@@ -3,6 +3,9 @@
 // section headings at 15-minute intervals via the squirrel mascot.
 // At most one tip toast is on screen at a time: a tick that finds the previous
 // tip still open is skipped instead of stacking another notification.
+// The cadence is anchored on the last tip that was actually shown (persisted in
+// globalState), so a reloaded window resumes the countdown instead of
+// restarting it — a reload-heavy session used to starve the nudge entirely.
 
 import * as vscode from 'vscode';
 import * as fs from 'fs';
@@ -10,6 +13,19 @@ import * as path from 'path';
 import { BrandingStatusBarItem } from './brandingStatusBar';
 
 const DEFAULT_INTERVAL_SEC = 15 * 60; // 15 minutes
+/** Delay before the first tip after activation when the cadence is already due. */
+const FIRST_TIP_DELAY_MS = 10_000;
+/** globalState key: epoch ms of the tip that was actually shown last. */
+export const LAST_SHOWN_KEY = 'chatwizard.didYouKnow.lastShownAt';
+
+/**
+ * The slice of `vscode.Memento` the nudge needs — `context.globalState`.
+ * Narrowed so tests can pass a plain in-memory object.
+ */
+export interface DidYouKnowState {
+    get<T>(key: string): T | undefined;
+    update(key: string, value: unknown): Thenable<void>;
+}
 
 interface SectionHeading {
     text: string;
@@ -86,11 +102,37 @@ function shuffle<T>(arr: T[]): T[] {
     return copy;
 }
 
+/**
+ * Milliseconds to wait before the next tip.
+ *
+ * The cadence is anchored on the last tip that was actually shown, and that
+ * timestamp is persisted in `globalState` — reloading the window does not
+ * restart the wait from zero. Without this, a session that reloads every few
+ * minutes (extension development, an update, a crash loop) never reached a tick
+ * and the nudge looked dead.
+ *
+ * @param now          Current epoch ms.
+ * @param intervalMs   Configured interval.
+ * @param lastShownAt  Epoch ms of the last tip actually shown, if any.
+ */
+export function msUntilNextTip(now: number, intervalMs: number, lastShownAt: number | undefined): number {
+    if (typeof lastShownAt !== 'number' || !Number.isFinite(lastShownAt)) {
+        return FIRST_TIP_DELAY_MS; // nothing shown on this machine yet — a first tip shortly after start
+    }
+    const elapsed = now - lastShownAt;
+    if (elapsed >= intervalMs || elapsed < 0) {
+        return FIRST_TIP_DELAY_MS; // due (or the clock moved) — show shortly after start
+    }
+    return intervalMs - elapsed;
+}
+
 export class DidYouKnowNudge implements vscode.Disposable {
     private _items: SectionHeading[] = [];
     private _queue: SectionHeading[] = [];
+    private _firstTimer: ReturnType<typeof setTimeout> | undefined;
     private _intervalTimer: ReturnType<typeof setInterval> | undefined;
     private readonly _extensionPath: string;
+    private _intervalMs = 0;
     /**
      * True while a tip toast is still on screen. Used to enforce the
      * "never pile up nudges" rule: a user who leaves the computer for a while
@@ -104,6 +146,8 @@ export class DidYouKnowNudge implements vscode.Disposable {
         private readonly _brandingBar: BrandingStatusBarItem,
         userGuidePath: string,
         extensionPath?: string,
+        private readonly _state?: DidYouKnowState,
+        private readonly _log: (message: string) => void = () => { /* no logging */ },
     ) {
         this._extensionPath = extensionPath ?? path.dirname(path.dirname(userGuidePath));
         this._items = parseUserGuideSections(userGuidePath);
@@ -128,19 +172,53 @@ export class DidYouKnowNudge implements vscode.Disposable {
         const cfg = vscode.workspace.getConfiguration('chatwizard');
         const intervalSec = cfg.get<number>('didYouKnowInterval', DEFAULT_INTERVAL_SEC);
         if (intervalSec <= 0) {
+            this._log('DidYouKnow nudge: off (chatwizard.didYouKnowInterval = 0).');
             return; // disabled via setting
         }
-        const intervalMs = intervalSec * 1000;
-        this._intervalTimer = setInterval(() => this._showNext(), intervalMs);
+        this._intervalMs = intervalSec * 1000;
+        const delayMs = this._delayUntilNextTip();
+        this._log(
+            `DidYouKnow nudge: ${this._items.length} tips, interval ${intervalSec}s, next one in ~${Math.round(delayMs / 1000)}s.`,
+        );
+
+        // One-shot first tick, then a steady interval — so a window that was
+        // reopened can catch up instead of restarting the whole countdown.
+        this._firstTimer = setTimeout(() => {
+            this._firstTimer = undefined;
+            this._showNext();
+            if (this._disposed) { return; }
+            this._intervalTimer = setInterval(() => this._showNext(), this._intervalMs);
+        }, delayMs);
     }
 
-    private _showNext(): void {
+    /**
+     * Milliseconds to wait before the next tip — see {@link msUntilNextTip}.
+     */
+    private _delayUntilNextTip(): number {
+        return msUntilNextTip(Date.now(), this._intervalMs, this._state?.get<number>(LAST_SHOWN_KEY));
+    }
+
+    private _recordShown(): void {
+        if (!this._state) { return; }
+        try {
+            // Best effort: a rejected memento update must never break the nudge.
+            void Promise.resolve(this._state.update(LAST_SHOWN_KEY, Date.now()))
+                .then(undefined, () => { /* ignore */ });
+        } catch { /* ignore */ }
+    }
+
+    private _showNext(): boolean {
         // Never pile up toasts. If the previous tip is still on screen — the
         // typical case is the user stepped away for half an hour — skip this
         // tick entirely and leave the queue untouched, so the next tip is shown
         // once the visible one is dismissed.
         if (this._disposed || this._toastOpen) {
-            return;
+            this._log(
+                this._disposed
+                    ? 'DidYouKnow nudge: skipped (nudge is disposed).'
+                    : 'DidYouKnow nudge: skipped (previous tip still open).',
+            );
+            return false;
         }
 
         if (this._queue.length === 0) {
@@ -150,6 +228,8 @@ export class DidYouKnowNudge implements vscode.Disposable {
 
         const item = this._queue.pop()!;
         const msg = `🐿️ Want to learn about ${item.text}?`;
+        this._log(`DidYouKnow nudge: "${item.text}".`);
+        this._recordShown();
         this._brandingBar.notify(msg, 'workbench.view.extension.chatwizard');
 
         // Show notification with "Open User Guide" button (opens user-guide.md)
@@ -179,16 +259,25 @@ export class DidYouKnowNudge implements vscode.Disposable {
             // (that would silence the nudge for the rest of the session).
             this._toastOpen = false;
         });
+        return true;
     }
 
-    /** Exposed for testing: immediately show the next nudge. */
-    triggerNow(): void {
-        this._showNext();
+    /**
+     * Show the next tip right away (used by the `chatwizard.showDidYouKnowTip`
+     * command and by tests). Returns false when nothing was shown — the nudge is
+     * disposed, or the previous tip is still on screen.
+     */
+    triggerNow(): boolean {
+        return this._showNext();
     }
 
     dispose(): void {
         this._disposed = true;
         this._toastOpen = false;
+        if (this._firstTimer) {
+            clearTimeout(this._firstTimer);
+            this._firstTimer = undefined;
+        }
         if (this._intervalTimer) {
             clearInterval(this._intervalTimer);
             this._intervalTimer = undefined;
