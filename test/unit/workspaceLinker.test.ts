@@ -13,7 +13,9 @@
 //     (a rename that happened before the extension ran there leaves no identity
 //     row at all);
 //   - one fingerprint row per folder, even when the same folder is reported in
-//     two spellings (the open folder is lower-cased, discovery keeps its case).
+//     two spellings (the open folder is lower-cased, discovery keeps its case) —
+//     which only collapses into one path on a case-insensitive volume, so the
+//     platform-independent half is pinned separately.
 
 import * as assert from 'assert';
 import * as childProcess from 'child_process';
@@ -24,6 +26,7 @@ import type * as vscode from 'vscode';
 import { WorkspaceLinker } from '../../src/workspace/workspaceLinker';
 import type { ICacheManager } from '../../src/cache/cacheManager';
 import type { WorkspaceAlias, WorkspaceIdentityRecord } from '../../src/workspace/workspaceLinks';
+import { normalizePathKey } from '../../src/workspace/repoIdentity';
 import { removeTempDir } from '../helpers/fsCleanup';
 
 const GIT_AVAILABLE = (() => {
@@ -188,20 +191,67 @@ suite('WorkspaceLinker — rename detection', () => {
         assert.deepStrictEqual(fake.storedAliases, []);
     });
 
-    test('refreshIdentities stores one fingerprint per folder, not one per spelling', function () {
-        if (!GIT_AVAILABLE) { this.skip(); }
+    /**
+     * `git init` + one empty commit in `chanGem`, so the folder has a repo identity.
+     *
+     * The identity comes from `git config -c` flags rather than persisted settings:
+     * every git invocation costs ~a second on a loaded Windows machine, and these
+     * tests are the only place that needs them.
+     */
+    function initRepo(): void {
         const git = (args: string[]) => childProcess.execFileSync('git', ['-C', chanGem, ...args], {
             encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true,
         });
         git(['init', '-q']);
-        git(['config', 'user.email', 'test@example.com']);
-        git(['config', 'user.name', 'Chat Wizard Test']);
-        git(['commit', '--allow-empty', '-q', '-m', 'init']);
+        git([
+            '-c', 'user.email=test@example.com',
+            '-c', 'user.name=Chat Wizard Test',
+            'commit', '--allow-empty', '-q', '-m', 'init',
+        ]);
+    }
+
+    test('refreshIdentities stores one fingerprint per folder, not one per spelling', function () {
+        // Several git subprocesses; the default 10 s budget is tight on a loaded
+        // Windows machine.
+        this.timeout(30_000);
+        if (!GIT_AVAILABLE) { this.skip(); }
+        initRepo();
 
         const fake = makeCache();
-        linker(fake).refreshIdentities([chanGem.toLowerCase(), chanGem]);
+        const lowerCased = chanGem.toLowerCase();
+        // `getOpenFolderPaths()` reports the open folder lower-cased while the
+        // discovery path keeps its spelling. Only on a case-insensitive volume
+        // (Windows, default macOS) are those two spellings the *same* directory:
+        // on Linux the lower-cased path does not exist at all, so nothing may be
+        // stored for it and the real spelling is the one that gets fingerprinted.
+        const sameFolder = fs.existsSync(lowerCased);
+        linker(fake).refreshIdentities([lowerCased, chanGem]);
 
         assert.strictEqual(fake.storedIdentities.length, 1);
-        assert.strictEqual(fake.storedIdentities[0].path, chanGem.toLowerCase());
+        assert.strictEqual(
+            normalizePathKey(fake.storedIdentities[0].path),
+            normalizePathKey(chanGem),
+            'the single row must describe the folder that was fingerprinted',
+        );
+        if (sameFolder) {
+            // Both spellings resolve to the same directory: the first one seen wins.
+            assert.strictEqual(fake.storedIdentities[0].path, lowerCased);
+        }
+    });
+
+    test('refreshIdentities fingerprints a folder once when it arrives twice', function () {
+        this.timeout(30_000);
+        if (!GIT_AVAILABLE) { this.skip(); }
+        initRepo();
+
+        const fake = makeCache();
+        // Two spellings of one folder that both resolve on *every* platform
+        // (`normalizePathKey()` collapses the trailing separator) — this is the
+        // de-duplication itself, not the case-insensitivity of the volume.
+        linker(fake).refreshIdentities([chanGem, chanGem + path.sep]);
+
+        assert.strictEqual(fake.storedIdentities.length, 1);
+        assert.strictEqual(fake.storedIdentities[0].path, chanGem);
+        assert.ok(fake.storedIdentities[0].repoKey, 'the kept row carries the fingerprint');
     });
 });
