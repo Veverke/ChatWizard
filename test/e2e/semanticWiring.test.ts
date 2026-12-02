@@ -2,7 +2,7 @@
 //
 // Tests for the message-splitting behaviour in SemanticIndexer.scheduleSession().
 // The wiring inside activate() depends heavily on VS Code APIs and is verified
-// through manual Extension Development Host testing (see docs/).
+// through manual Extension Development Host testing.
 
 import * as assert from 'assert';
 import * as fs from 'fs';

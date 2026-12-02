@@ -419,8 +419,7 @@ export function renderEventHtml(event: LogEvent, nonce: string, description?: st
     // arrives with `nonce=""`, `script-src 'nonce-…'` matches nothing, and **every
     // inline script in this page is blocked** — which silently killed the
     // Description update below *and* the Copy / Run in Terminal / Open Session
-    // buttons. Same rule (and rationale) as the other panels in this extension; see
-    // docs/troubleshooting/search-issue-analysis.md.
+    // buttons. Same rule (and rationale) as the other panels in this extension.
     //
     // The `nonce` attribute stays on the tags for API compatibility only — it is
     // deliberately not referenced by the policy.

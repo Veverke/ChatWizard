@@ -1,8 +1,7 @@
 /**
  * test/unit/singleExecutionPipeline.test.ts
  *
- * End-to-end guard for the single execution pipeline
- * (`docs/design-single-execution-pipeline.md`).
+ * End-to-end guard for the single execution pipeline.
  *
  * These are *simulated real use cases*, not coverage padding: a chat artifact is
  * written to disk in the shape the source tool persists, parsed exactly once,

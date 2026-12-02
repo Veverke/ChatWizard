@@ -15,9 +15,9 @@ import * as vscode from 'vscode';
 import { describeMissingFiles, resolveLocalModel } from './localModelPath';
 import { SEMANTIC_MODEL_FAILURE_MARKER, SEMANTIC_MODEL_READY_MARKER } from './semanticIndexer';
 
-/** Where the troubleshooting docs live (kept in sync with docs/troubleshooting/). */
+/** Semantic-search troubleshooting guidance — the user guide is the only doc shipped/known. */
 export const MODEL_TROUBLESHOOTING_URL =
-    'https://github.com/Veverke/ChatWizard/blob/master/docs/troubleshooting/semantic-model-download.md';
+    'https://github.com/Veverke/ChatWizard/blob/master/docs/user-guide.md#semantic-search';
 
 /** Folder created by `SemanticModelInstaller` inside the model cache dir. */
 const DOWNLOAD_SUBDIR = 'downloaded';

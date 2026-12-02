@@ -36,8 +36,8 @@ function alias(oldPath: string, newPath: string, status: WorkspaceAlias['status'
     return { oldPath, newPath, status, createdAt: '2026-11-30T00:00:00.000Z' };
 }
 
-function identity(folderPath: string, repoKey?: string): WorkspaceIdentityRecord {
-    return { path: folderPath, repoKey, lastSeen: '2026-11-30T00:00:00.000Z' };
+function identity(folderPath: string, repoKey?: string, rootCommit?: string): WorkspaceIdentityRecord {
+    return { path: folderPath, repoKey, rootCommit, lastSeen: '2026-11-30T00:00:00.000Z' };
 }
 
 const CHANGE_GEM = folder('ChangeGem');
@@ -101,6 +101,12 @@ suite('alias resolution', () => {
             aliases.push(alias(folder(`step${i}`), folder(`step${i + 1}`)));
         }
         const map = activeAliasMap(aliases);
+
+        const resolved = resolveCanonicalPath(folder('step0'), map);
+        // Did not reach the end of the chain, but did not hang either.
+        assert.notStrictEqual(resolved, folder(`step${MAX_ALIAS_DEPTH + 3}`).toLowerCase());
+    });
+});
 
 // ---------------------------------------------------------------------------
 // Scope expansion — this is what makes old chats visible again
@@ -207,6 +213,103 @@ suite('findLinkCandidates', () => {
         assert.strictEqual(candidates[0].oldPathMissing, false);
     });
 
+    // Regression: renaming a folder in Explorer (or a move that fails half-way)
+    // leaves the OLD name behind as an empty directory. Reading that leftover as
+    // "the old folder is still in use" downgraded the same-repository match to a
+    // question and skipped the name fallback, so a renamed repository kept its
+    // chats invisible (`ChangeGem` → `ChanGem`, session 5e90e553).
+    test('an empty leftover old folder counts as gone → automatic link', () => {
+        const candidates = findLinkCandidates({
+            identities: [identity(CHANGE_GEM, 'r1:same'), identity(CHAN_GEM, 'r1:same')],
+            currentPaths: [CHAN_GEM],
+            aliases: [],
+            exists: present,
+            isEmptyFolder: (p) => p === CHANGE_GEM,
+        });
+        assert.strictEqual(candidates.length, 1);
+        assert.strictEqual(candidates[0].oldPath, CHANGE_GEM);
+        assert.strictEqual(candidates[0].newPath, CHAN_GEM);
+        assert.strictEqual(candidates[0].kind, 'auto');
+        assert.strictEqual(candidates[0].oldPathMissing, true);
+    });
+
+    test('an empty leftover folder also revives the name-similarity fallback', () => {
+        // No fingerprint at all (never fingerprinted while it was a checkout), but
+        // the empty leftover proves the folder is not in use any more.
+        const candidates = findLinkCandidates({
+            identities: [identity(CHANGE_GEM)],
+            currentPaths: [CHAN_GEM],
+            aliases: [],
+            exists: present,
+            isEmptyFolder: () => true,
+        });
+        assert.strictEqual(candidates.length, 1);
+        assert.strictEqual(candidates[0].reason, 'name-similarity');
+        assert.strictEqual(candidates[0].kind, 'ask');
+    });
+
+    test('a non-empty old folder that still exists keeps asking', () => {
+        const candidates = findLinkCandidates({
+            identities: [identity(CHANGE_GEM, 'r1:same'), identity(CHAN_GEM, 'r1:same')],
+            currentPaths: [CHAN_GEM],
+            aliases: [],
+            exists: present,
+            isEmptyFolder: () => false,
+        });
+        assert.strictEqual(candidates.length, 1);
+        assert.strictEqual(candidates[0].kind, 'ask');
+        assert.strictEqual(candidates[0].oldPathMissing, false);
+    });
+
+    test('the current folder fingerprinted twice still links automatically', () => {
+        // The open folder is fingerprinted lower-cased and again with its original
+        // spelling; counting the same folder twice must not look like "two clones".
+        const candidates = findLinkCandidates({
+            identities: [
+                identity(CHANGE_GEM, 'r1:same'),
+                identity(CHAN_GEM, 'r1:same'),
+                identity(CHAN_GEM.toUpperCase(), 'r1:same'),
+            ],
+            currentPaths: [CHAN_GEM],
+            aliases: [],
+            exists: gone,
+        });
+        assert.strictEqual(candidates.length, 1);
+        assert.strictEqual(candidates[0].kind, 'auto');
+    });
+
+    test('a renamed repository (remote changed) still matches through the root commit', () => {
+        // `repoKey` = sha1(remote + root commit), so renaming the repository on
+        // GitHub changes the key of every folder fingerprinted after the rename.
+        const candidates = findLinkCandidates({
+            identities: [
+                identity(CHANGE_GEM, 'r1:old-remote', 'root-commit'),
+                identity(CHAN_GEM, 'r1:new-remote', 'root-commit'),
+            ],
+            currentPaths: [CHAN_GEM],
+            aliases: [],
+            exists: gone,
+        });
+        assert.strictEqual(candidates.length, 1);
+        assert.strictEqual(candidates[0].kind, 'auto');
+        assert.strictEqual(candidates[0].reason, 'same-repo');
+        assert.strictEqual(candidates[0].newPath, CHAN_GEM);
+    });
+
+    test('an unknown remote key plus a live old folder only asks', () => {
+        const candidates = findLinkCandidates({
+            identities: [
+                identity(CHANGE_GEM, 'r1:old-remote', 'root-commit'),
+                identity(CHAN_GEM, 'r1:new-remote', 'root-commit'),
+            ],
+            currentPaths: [CHAN_GEM],
+            aliases: [],
+            exists: present,
+        });
+        assert.strictEqual(candidates.length, 1);
+        assert.strictEqual(candidates[0].kind, 'ask');
+    });
+
     test('no repository fingerprint + old folder gone + similar name → asks', () => {
         const candidates = findLinkCandidates({
             identities: [identity(CHANGE_GEM)],
@@ -276,11 +379,5 @@ suite('findLinkCandidates', () => {
         assert.strictEqual(candidates.length, 1);
         assert.strictEqual(candidates[0].kind, 'ask');
         assert.strictEqual(candidates[0].reason, 'name-similarity');
-    });
-});
-
-        const resolved = resolveCanonicalPath(folder('step0'), map);
-        // Did not reach the end of the chain, but did not hang either.
-        assert.notStrictEqual(resolved, folder(`step${MAX_ALIAS_DEPTH + 3}`).toLowerCase());
     });
 });

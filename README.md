@@ -13,7 +13,7 @@ Chat Wizard is a VS Code extension that turns the chat history your AI tools lea
 [![License: MIT + Commons Clause](https://img.shields.io/badge/license-MIT%20%2B%20Commons%20Clause-blue.svg)](LICENSE)
 [![CI](https://github.com/veverke/chatwizard/actions/workflows/ci.yml/badge.svg)](https://github.com/veverke/chatwizard/actions/workflows/ci.yml)
 
-[User Guide](docs/user-guide.md) · [Changelog](CHANGELOG.md) · [Troubleshooting](docs/troubleshooting/) · [Report an issue](https://github.com/veverke/chatwizard/issues)
+[User Guide](docs/user-guide.md) · [Changelog](CHANGELOG.md) · [Troubleshooting](docs/user-guide.md#troubleshooting) · [Report an issue](https://github.com/veverke/chatwizard/issues)
 
 </div>
 

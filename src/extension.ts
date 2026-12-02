@@ -3730,7 +3730,15 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
             // is no "current location" to link to, so nothing is proposed.
             if (openFolders.length > 0) {
                 try {
-                    const candidates = workspaceLinker.candidates(openFolders);
+                    // Folders that any chat source still knows about, even when they
+                    // were never fingerprinted (a rename that happened before Chat
+                    // Wizard ran there leaves no identity row behind). Their chats are
+                    // on disk, so they have to take part in matching — otherwise the
+                    // old chats stay invisible with nothing in the log explaining why.
+                    const observedPaths = allAvailable
+                        .map(ws => ws.workspacePath)
+                        .filter((p): p is string => typeof p === 'string' && p.trim().length > 0);
+                    const candidates = workspaceLinker.candidates(openFolders, observedPaths);
                     const linkedNow = workspaceLinker.applyCandidates(
                         candidates,
                         readFollowRenamesMode(),
