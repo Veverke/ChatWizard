@@ -169,6 +169,22 @@ export interface FindLinkCandidatesArgs {
     aliases: readonly WorkspaceAlias[];
     /** Injected so the rules stay pure; must return false for a vanished folder. */
     exists: (folderPath: string) => boolean;
+    /**
+     * Injected emptiness probe (optional), consulted only for folders that still
+     * exist.
+     *
+     * A folder rename done in Explorer — or a move that failed half-way — leaves
+     * the *old* folder name behind as an empty directory. That leftover holds no
+     * checkout (no `.git`, no files at all), so it cannot be a deliberate second
+     * clone or fork: the repository was moved, not copied. Treating it as "the
+     * old folder is still there" is what kept a renamed repository from being
+     * linked — the same-repository match was downgraded to a question and the
+     * name-similarity fallback was skipped altogether, so the chats recorded
+     * under the old name stayed invisible in the new one.
+     *
+     * When omitted, only `exists` decides (no emptiness detection).
+     */
+    isEmptyFolder?: (folderPath: string) => boolean;
     /** Levenshtein distance accepted by the name-similarity fallback (default 3). */
     similarityThreshold?: number;
 }
@@ -176,16 +192,26 @@ export interface FindLinkCandidatesArgs {
 /**
  * Matches previous folders against the current one.
  *
- * Two independent signals, in order of trust:
- *  1. **same-repo** — both folders carry the same `repoKey`. Automatic only when
- *     the old folder is gone (a still-existing second folder may be a deliberate
+ * Three signals, in order of trust:
+ *  1. **same-repo** (`repoKey`) — both folders carry the same fingerprint
+ *     (`sha1(remote + root commit)`). Automatic only when the old folder is gone
+ *     (a still-existing, *non-empty* second folder may be a deliberate
  *     clone/fork, so that asks first).
- *  2. **name-similarity** — no git, but the old folder is gone, sits in the same
+ *  2. **same-repo** (root commit) — the fingerprint also mixes in the remote URL,
+ *     so renaming the repository on GitHub (`ChangeGem` → `ChanGem`) changes the
+ *     key of every checkout that gets re-fingerprinted after the rename. The
+ *     root commit survives both a folder rename and a remote rename, so it is
+ *     consulted when the keys disagree. Same automatic/ask rule as 1.
+ *  3. **name-similarity** — no git, but the old folder is gone, sits in the same
  *     parent directory and its name is a near-miss (`ChangeGem` → `ChanGem`).
  *     Never automatic: it only ever produces an `ask` candidate.
+ *
+ * "Gone" means the folder no longer exists **or** it exists but is empty
+ * (`isEmptyFolder`): an empty leftover is the footprint of a rename, not a
+ * checkout kept alongside the new one.
  */
 export function findLinkCandidates(args: FindLinkCandidatesArgs): LinkCandidate[] {
-    const { identities, currentPaths, aliases, exists } = args;
+    const { identities, currentPaths, aliases, exists, isEmptyFolder } = args;
     const threshold = args.similarityThreshold ?? 3;
 
     /** Pairs already decided — including "no" for the whole old folder. */
@@ -199,16 +225,54 @@ export function findLinkCandidates(args: FindLinkCandidatesArgs): LinkCandidate[
         }
     }
 
-    const currentKeys = currentPaths.filter(Boolean).map(normalizePathKey);
+    const visiblePaths = currentPaths.filter(Boolean);
+    const currentKeys = visiblePaths.map(normalizePathKey);
     const currentSet = new Set(currentKeys);
-    const byRepoKey = new Map<string, string[]>();
-    for (const identity of identities) {
-        const key = normalizePathKey(identity.path);
-        if (!identity.repoKey || !currentSet.has(key)) { continue; }
-        const list = byRepoKey.get(identity.repoKey) ?? [];
-        list.push(identity.path);
-        byRepoKey.set(identity.repoKey, list);
-    }
+
+    /** Folders we can see now, grouped by a fingerprint one of their identities carries. */
+    const indexBy = (
+        pick: (identity: WorkspaceIdentityRecord) => string | undefined
+    ): Map<string, string[]> => {
+        const index = new Map<string, string[]>();
+        const counted = new Set<string>();
+        for (const identity of identities) {
+            const pathKey = normalizePathKey(identity.path);
+            if (!currentSet.has(pathKey)) { continue; }
+            const value = pick(identity);
+            if (!value) { continue; }
+            // The same folder is fingerprinted more than once when it is reported
+            // with different casing/separators (the open folder is lower-cased,
+            // the discovery path keeps its original spelling). Counting it twice
+            // would make every hit look ambiguous and downgrade an automatic link
+            // to a question.
+            const seenKey = `${value}>${pathKey}`;
+            if (counted.has(seenKey)) { continue; }
+            counted.add(seenKey);
+            const list = index.get(value) ?? [];
+            list.push(identity.path);
+            index.set(value, list);
+        }
+        return index;
+    };
+
+    /** `sha1(remote + root commit)` of the folders we can still see. */
+    const byRepoKey = indexBy(identity => identity.repoKey);
+    /**
+     * Root commits of the folders we can still see — the remote-independent half
+     * of `repoKey`, so a renamed GitHub repository does not break the match.
+     */
+    const byRootCommit = indexBy(identity => identity.rootCommit);
+
+    /**
+     * The folder behind a fingerprint hit: the single match, or — when several
+     * checkouts share it (monorepo / two clones) — only an exact folder-name
+     * match, which keeps an ambiguous fingerprint from merging live folders.
+     */
+    const pickTarget = (matches: readonly string[], oldBase: string): string | undefined => {
+        if (matches.length === 0) { return undefined; }
+        if (matches.length === 1) { return matches[0]; }
+        return matches.find(m => normalizePathKey(m).split(/[\\/]/).pop() === oldBase);
+    };
 
     const candidates: LinkCandidate[] = [];
     const seenOld = new Set<string>();
@@ -218,26 +282,26 @@ export function findLinkCandidates(args: FindLinkCandidatesArgs): LinkCandidate[
         if (!oldKey || currentSet.has(oldKey) || seenOld.has(oldKey)) { continue; }
         if (decided.has(`${oldKey}>*`)) { continue; }
 
-        const oldPathMissing = !exists(identity.path);
+        // An empty leftover directory is a rename footprint, not a live checkout.
+        const oldPathMissing = !exists(identity.path)
+            || (isEmptyFolder?.(identity.path) ?? false);
+        const oldBase = oldKey.split(/[\\/]/).pop() ?? oldKey;
         let target: string | undefined;
         let reason: LinkReason = 'same-repo';
 
         if (identity.repoKey) {
-            const matches = byRepoKey.get(identity.repoKey) ?? [];
-            if (matches.length === 1) {
-                target = matches[0];
-            } else if (matches.length > 1) {
-                // Ambiguous (monorepo / several checkouts): pair only on an exact name match.
-                const oldBase = oldKey.split(/[\\/]/).pop();
-                target = matches.find(m => normalizePathKey(m).split(/[\\/]/).pop() === oldBase);
-            }
+            target = pickTarget(byRepoKey.get(identity.repoKey) ?? [], oldBase);
+        }
+        if (!target && identity.rootCommit) {
+            // Same history, different (or newly added) remote: the repository was
+            // renamed, not copied.
+            target = pickTarget(byRootCommit.get(identity.rootCommit) ?? [], oldBase);
         }
 
         if (!target && oldPathMissing) {
             // No fingerprint (or an ambiguous one) — fall back to the rename shape:
             // same parent directory + a near-identical folder name.
             const oldParent = oldKey.replace(/[\\/][^\\/]+$/, '');
-            const oldBase = oldKey.slice(oldParent.length).replace(/^[\\/]/, '');
             const nearIndex = currentKeys.findIndex(candidate => {
                 const parent = candidate.replace(/[\\/][^\\/]+$/, '');
                 if (parent !== oldParent) { return false; }
@@ -245,7 +309,9 @@ export function findLinkCandidates(args: FindLinkCandidatesArgs): LinkCandidate[
                 return nameDistance(oldBase, base) <= threshold;
             });
             if (nearIndex >= 0) {
-                target = currentPaths[nearIndex];
+                // Indexed against `visiblePaths`, not `currentPaths`: the two lists
+                // are only aligned when no entry was empty.
+                target = visiblePaths[nearIndex];
                 reason = 'name-similarity';
             }
         }
