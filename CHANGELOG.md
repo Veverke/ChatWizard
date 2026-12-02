@@ -2,6 +2,18 @@
 
 ## [Unreleased]
 
+### Parsing — a parse error that was only ever a line in the output channel
+
+- **A Copilot chat that outgrew the parse budget disappeared instead of degrading.** `parseCopilotAgentSession` returned an *empty* session for an `events.jsonl` over 50 MB, and every caller discards an empty session — so the chat silently vanished from the Sessions view (or, if it had been cached earlier, stayed frozen at the version that still fit) with nothing but `[warn] Copilot agent session parse errors in …` in the *Chat Wizard* channel. Two of the 37 agent transcripts on a live install were in that state (101 MB and 65 MB — an agent session logs every tool event, so this is routine, not exotic). The parser now reads the first 50 MB, keeps whatever complete lines it finds, and reports `… — only the first N bytes were read, later turns are omitted` on the session, so the chat stays in the index with its warning banner.
+- **Non-fatal parse errors now travel on the session, for every source.** `Session.parseErrors` already drives the yellow ⚠ decoration, the reader's banner and the `only with warnings` filter — but only `aider`, `amazonQ`, `antigravity`, `continue`, `geminiCodeAssist`, `tabnine` and `zed` were filling it in. Claude, Copilot (legacy `chatSessions/*.jsonl` and agent host), Cline (both layouts), Cursor and Windsurf reported their problems to the output channel only, so the UI never showed them and the cache's `parse_errors` column stayed `NULL` (0 of 147 cached sessions on a live install, while the channel was reporting errors). All parsers now set it; the Claude "skipped oversized line" summarisation that lived in `fileWatcher.parseFile()` moved into the parser so every caller — batch collector, live watcher, source watcher — produces the same list.
+- **The half-written last line of an append-only transcript is no longer a parse error.** Live parses run on a 500 ms debounce *while the agent is writing*, so the final line of `events.jsonl` / `*.jsonl` is frequently mid-append and `JSON.parse` fails on it — one `Line N: invalid JSON` per write for a chat that is perfectly healthy. `isUnfinishedTailLine()` (new `src/parsers/jsonlRead.ts`, shared by the Claude, legacy Copilot and agent-host parsers) treats an unterminated last line as in-flight: it is skipped silently and picked up on the next write, while a *newline-terminated* line that fails to parse is still reported. The same module exposes `readJsonlHead()`, the bounded whole-line read used by the truncation path above.
+
+### Guards
+
+- `test/unit/jsonlRead.test.ts` — whole-line truncation, budget boundaries, and the tail rule (unterminated last line, terminated file, malformed middle line).
+- `test/unit/copilotAgentSessions.test.ts` — a half-written last line reports nothing; a terminated bad line is reported *and* attached to the session; a >50 MB transcript keeps its turns and carries the truncation error (88 ms).
+- `test/e2e/claudeParser.test.ts` — the malformed fixture's error is attached to the session, a half-written trailing line is silent, and skipped oversized lines collapse into one summary line.
+
 ### Did You Know nudge — one tip at a time, calmer cadence
 
 - **The tips no longer pile up.** Every tick called `window.showInformationMessage`, and a notification with buttons stays on screen until it is dismissed — so leaving the computer for half an hour and coming back meant a stack of "Did you know?" toasts waiting to be closed one by one. `DidYouKnowNudge` now keeps a `_toastOpen` flag: while a tip is on screen the tick returns immediately, without consuming a tip from the shuffled queue, so exactly one nudge is visible at any time and the next tip arrives once the visible one is dismissed (or its button is clicked).

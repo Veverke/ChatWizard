@@ -1016,6 +1016,9 @@ export async function parseCursorWorkspace(
                 filePath: vscdbPath,
                 createdAt,
                 updatedAt,
+                // A composer whose turns could only partly be read stays in the
+                // index with the reason attached — see the Sessions view banner.
+                ...(errors.length > 0 ? { parseErrors: errors } : {}),
             },
             errors,
         };

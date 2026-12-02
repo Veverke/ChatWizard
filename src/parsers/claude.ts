@@ -3,6 +3,7 @@
 import * as fs from 'fs';
 import * as path from 'path';
 import { Session, Message, CodeBlock, ParseResult } from '../types/index';
+import { isUnfinishedTailLine } from './jsonlRead';
 
 // SEC-7: Default maximum size of a single JSONL line (characters) before it is skipped.
 // Configurable via chatwizard.maxLineLengthChars.
@@ -209,7 +210,12 @@ export function parseClaudeSession(filePath: string, maxLineChars = DEFAULT_MAX_
         try {
             entries.push(JSON.parse(line) as RawEntry);
         } catch {
-            errors.push(`Line ${i + 1}: Invalid JSON — ${line.slice(0, 80)}`);
+            // The last line of an append-only transcript is the one the writer
+            // is still appending — a newline-terminated line that fails to parse
+            // is genuine corruption and is still reported.
+            if (!isUnfinishedTailLine(raw, lines, i)) {
+                errors.push(`Line ${i + 1}: Invalid JSON — ${line.slice(0, 80)}`);
+            }
         }
     }
 
@@ -316,6 +322,20 @@ export function parseClaudeSession(filePath: string, maxLineChars = DEFAULT_MAX_
         // ignore — optional fields
     }
 
+    // Skipped oversized lines already show up as inline placeholder messages, so
+    // listing each one in the banner would only repeat them; collapse them into a
+    // single summary line. Every other error is listed verbatim.
+    const realErrors = errors.filter(e => !e.includes('skipped — length'));
+    const skippedErrors = errors.filter(e => e.includes('skipped — length'));
+    const parseErrors = [...realErrors];
+    if (skippedErrors.length > 0) {
+        parseErrors.push(
+            `${skippedErrors.length} message(s) were not shown because their source lines exceed ` +
+            `the size limit (chatwizard.maxLineLengthChars). ` +
+            `Inline notices mark their position in the conversation.`
+        );
+    }
+
     return {
         session: {
             id: resolvedId,
@@ -329,6 +349,10 @@ export function parseClaudeSession(filePath: string, maxLineChars = DEFAULT_MAX_
             fileSizeBytes,
             createdAt: createdAt ?? fallbackTime ?? new Date(0).toISOString(),
             updatedAt: updatedAt ?? fallbackTime ?? new Date(0).toISOString(),
+            // The Sessions view renders these as a ⚠ badge + banner, and the
+            // cache persists them — a damaged transcript stays visible instead
+            // of being reported only in the output channel.
+            ...(parseErrors.length > 0 ? { parseErrors } : {}),
             // Feature 45: compacted session detection
             ...(summaryText !== undefined ? {
                 isCompacted: true,

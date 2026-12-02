@@ -51,6 +51,7 @@ import {
     countSearchReplaceLines,
 } from '../logs/diffText';
 import { capMessageBlocks, capPayload } from './blockPayload';
+import { isUnfinishedTailLine, readJsonlHead } from './jsonlRead';
 import { getCopilotAgentHostTitle } from '../readers/copilotAgentHostDb';
 
 /** Cap on the stdout/stderr summary attached to a command block. */
@@ -513,10 +514,19 @@ export function parseCopilotAgentSession(sessionDir: string, workspaceId?: strin
         const stat = fs.statSync(eventsFile);
         fileSizeBytes = stat.size;
         if (stat.size > MAX_FILE_BYTES) {
-            errors.push(`events.jsonl exceeds 50 MB size limit (${stat.size} bytes) — skipped`);
-            return { session: emptySession(), errors };
+            // A long agent session logs every tool event, so this transcript
+            // routinely outgrows the parse budget. Reading its *head* keeps the
+            // chat in the index — the truncation is reported on the session, so
+            // the reader shows a warning banner instead of the chat vanishing
+            // from the Sessions view (which is all a skipped parse used to do).
+            raw = readJsonlHead(eventsFile, MAX_FILE_BYTES);
+            errors.push(
+                `events.jsonl exceeds 50 MB size limit (${stat.size} bytes) — ` +
+                `only the first ${MAX_FILE_BYTES} bytes were read, later turns are omitted`
+            );
+        } else {
+            raw = fs.readFileSync(eventsFile, 'utf8');
         }
-        raw = fs.readFileSync(eventsFile, 'utf8');
     } catch (err: unknown) {
         const msg = err instanceof Error ? err.message : String(err);
         errors.push(`Failed to read events.jsonl: ${msg}`);
@@ -565,7 +575,12 @@ export function parseCopilotAgentSession(sessionDir: string, workspaceId?: strin
         try {
             event = JSON.parse(line) as CopilotAgentEvent;
         } catch {
-            errors.push(`Line ${i + 1}: invalid JSON`);
+            // The last line of an append-only transcript is the one the writer
+            // is still appending — this parser runs on every file change, so a
+            // half-written line is expected, not a parse failure.
+            if (!isUnfinishedTailLine(raw, lines, i)) {
+                errors.push(`Line ${i + 1}: invalid JSON`);
+            }
             continue;
         }
         if (!event || typeof event !== 'object') { continue; }
@@ -702,6 +717,11 @@ export function parseCopilotAgentSession(sessionDir: string, workspaceId?: strin
             fileSizeBytes,
             createdAt: createdAt ?? new Date(0).toISOString(),
             updatedAt: updatedAt ?? new Date(0).toISOString(),
+            // Non-fatal problems (truncation, malformed lines) belong on the
+            // session: the Sessions view renders them as a ⚠ badge + banner and
+            // the cache persists them, so a damaged transcript stays visible
+            // after a restart instead of only in the output channel.
+            ...(errors.length > 0 ? { parseErrors: errors } : {}),
         },
         errors,
     };

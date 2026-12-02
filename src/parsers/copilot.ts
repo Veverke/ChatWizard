@@ -5,6 +5,7 @@ import * as path from 'path';
 import { Session, Message, CodeBlock, ParseResult, MessageRole, MessageBlock } from '../types/index';
 import { normalizeLanguage } from './claude';
 import { capMessageBlocks } from './blockPayload';
+import { isUnfinishedTailLine } from './jsonlRead';
 import {
     BlockPayloadLimits,
     commandBlockFromInvocation,
@@ -198,7 +199,11 @@ export function parseCopilotSession(
                 patches.push(obj as PatchLine);
             }
         } catch {
-            errors.push(`Line ${i + 1}: invalid JSON`);
+            // The last line of an append-only transcript is the one the writer is
+            // still appending; a terminated line that fails to parse is real.
+            if (!isUnfinishedTailLine(raw, lines, i)) {
+                errors.push(`Line ${i + 1}: invalid JSON`);
+            }
         }
     }
 
@@ -527,6 +532,9 @@ export function parseCopilotSession(
             fileSizeBytes,
             createdAt,
             updatedAt,
+            // Non-fatal problems belong on the session so the Sessions view (and
+            // the cache) can show them; log-only reporting hides them.
+            ...(errors.length > 0 ? { parseErrors: errors } : {}),
         },
         errors,
     };
