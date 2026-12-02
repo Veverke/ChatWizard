@@ -557,10 +557,25 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     context.subscriptions.push(brandingBar);
 
     // Did-You-Know nudge — parses section headings from user-guide.md and
-    // cycles through them on the squirrel mascot every 15 minutes.
+    // cycles through them on the squirrel mascot every 15 minutes. The
+    // last-shown timestamp is persisted in globalState so a reloaded window
+    // resumes the cadence instead of restarting it from zero.
     const userGuidePath = path.join(context.extensionPath, 'docs', 'user-guide.md');
-    const didYouKnowNudge = new DidYouKnowNudge(brandingBar, userGuidePath, context.extensionPath);
-    context.subscriptions.push(didYouKnowNudge);
+    const didYouKnowNudge = new DidYouKnowNudge(
+        brandingBar,
+        userGuidePath,
+        context.extensionPath,
+        context.globalState,
+        message => channel.appendLine(`[Chat Wizard] ${message}`),
+    );
+    context.subscriptions.push(
+        didYouKnowNudge,
+        vscode.commands.registerCommand('chatwizard.showDidYouKnowTip', () => {
+            if (!didYouKnowNudge.triggerNow()) {
+                channel.appendLine('[Chat Wizard] DidYouKnow nudge: nothing to show (a tip is already open).');
+            }
+        }),
+    );
     channel.appendLine('[Chat Wizard] DidYouKnow nudge initialised.');
 
     // Sidecar metadata store — persists pins, custom titles, tags etc. outside source files.

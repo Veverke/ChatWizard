@@ -28,7 +28,7 @@ import * as path from 'path';
 import * as sinon from 'sinon';
 import * as vscode from 'vscode';
 import { BrandingStatusBarItem } from '../../src/ui/brandingStatusBar';
-import { DidYouKnowNudge } from '../../src/ui/didYouKnowNudge';
+import { DidYouKnowNudge, LAST_SHOWN_KEY, msUntilNextTip } from '../../src/ui/didYouKnowNudge';
 import { removeTempDir } from '../helpers/fsCleanup';
 
 /**
@@ -66,6 +66,27 @@ interface PendingToast {
     message: string;
     resolve: (selection: string | undefined) => void;
     reject: (reason: unknown) => void;
+}
+
+/** In-memory stand-in for `context.globalState`. */
+interface FakeState {
+    store: Map<string, unknown>;
+    get<T>(key: string): T | undefined;
+    update(key: string, value: unknown): Thenable<void>;
+}
+
+function makeState(initial: Record<string, unknown> = {}): FakeState {
+    const store = new Map<string, unknown>(Object.entries(initial));
+    return {
+        store,
+        get<T>(key: string): T | undefined {
+            return store.get(key) as T | undefined;
+        },
+        update(key: string, value: unknown): Thenable<void> {
+            store.set(key, value);
+            return Promise.resolve();
+        },
+    };
 }
 
 function makeTmpDir(): string {
@@ -110,6 +131,29 @@ const BUILT_IN_TIPS = [
     'See which files a session touched',
 ];
 
+suite('DidYouKnowNudge — cadence calculation', () => {
+    const INTERVAL_MS = 900_000; // 15 minutes
+
+    test('a machine that never showed a tip gets one shortly after start', () => {
+        assert.strictEqual(msUntilNextTip(Date.now(), INTERVAL_MS, undefined), 10_000);
+    });
+
+    test('a recent tip keeps the remainder of the interval', () => {
+        const now = Date.now();
+        assert.strictEqual(msUntilNextTip(now, INTERVAL_MS, now - 60_000), INTERVAL_MS - 60_000);
+    });
+
+    test('an overdue tip (window closed for a while) is shown shortly after start', () => {
+        const now = Date.now();
+        assert.strictEqual(msUntilNextTip(now, INTERVAL_MS, now - INTERVAL_MS - 60_000), 10_000);
+    });
+
+    test('a timestamp in the future (clock moved back) does not postpone the tip for ever', () => {
+        const now = Date.now();
+        assert.strictEqual(msUntilNextTip(now, INTERVAL_MS, now + 60_000), 10_000);
+    });
+});
+
 suite('DidYouKnowNudge — cadence, fallbacks and the guide button', () => {
     let sandbox: sinon.SinonSandbox;
     let tmpDir: string;
@@ -118,6 +162,8 @@ suite('DidYouKnowNudge — cadence, fallbacks and the guide button', () => {
     let showInfo: sinon.SinonStub;
     let configGet: sinon.SinonStub;
     let bar: { notify: sinon.SinonSpy };
+    let state: FakeState;
+    let logs: string[];
     let nudge: DidYouKnowNudge | undefined;
 
     setup(() => {
@@ -125,6 +171,8 @@ suite('DidYouKnowNudge — cadence, fallbacks and the guide button', () => {
         tmpDir = makeTmpDir();
         guidePath = writeGuide(tmpDir);
         toasts = [];
+        state = makeState();
+        logs = [];
 
         showInfo = sandbox.stub(vscode.window, 'showInformationMessage').callsFake(
             ((message: string) => new Promise<string | undefined>((resolve, reject) => {
@@ -153,6 +201,8 @@ suite('DidYouKnowNudge — cadence, fallbacks and the guide button', () => {
             bar as unknown as BrandingStatusBarItem,
             guidePath,
             tmpDir,
+            state,
+            message => logs.push(message),
         );
     }
 
@@ -161,6 +211,49 @@ suite('DidYouKnowNudge — cadence, fallbacks and the guide button', () => {
 
         assert.strictEqual(configGet.callCount, 1);
         assert.deepStrictEqual(configGet.firstCall.args, ['didYouKnowInterval', 900]);
+    });
+
+    test('a window that was reloaded after the interval elapsed catches up within seconds', () => {
+        // The cadence is anchored on the last tip actually shown, not on the
+        // moment this window happened to start — otherwise a reload-heavy
+        // session never reached a tick and the nudge looked dead.
+        state = makeState({ [LAST_SHOWN_KEY]: Date.now() - 20 * 60 * 1000 });
+        nudge = create();
+
+        assert.ok(
+            logs.some(line => line.includes('next one in ~10s')),
+            `expected a catch-up schedule, got:\n${logs.join('\n')}`,
+        );
+    });
+
+    test('a window that was reloaded mid-interval keeps the remaining wait', () => {
+        state = makeState({ [LAST_SHOWN_KEY]: Date.now() - 60 * 1000 }); // one minute ago
+        nudge = create();
+
+        assert.ok(
+            logs.some(line => line.includes('next one in ~840s')),
+            `expected the remaining 14 minutes, got:\n${logs.join('\n')}`,
+        );
+    });
+
+    test('showing a tip records when it happened for the next window', () => {
+        nudge = create();
+        assert.strictEqual(state.store.has(LAST_SHOWN_KEY), false);
+
+        const before = Date.now();
+        nudge.triggerNow();
+
+        const recorded = state.store.get(LAST_SHOWN_KEY);
+        assert.strictEqual(typeof recorded, 'number', 'the shown tip must be timestamped');
+        assert.ok((recorded as number) >= before && (recorded as number) <= Date.now());
+    });
+
+    test('triggerNow() reports whether a tip was shown', () => {
+        nudge = create();
+
+        assert.strictEqual(nudge.triggerNow(), true, 'the first call opens a tip');
+        assert.strictEqual(nudge.triggerNow(), false, 'the second one is blocked by the open tip');
+        assert.strictEqual(showInfo.callCount, 1);
     });
 
     test('shows one tip and skips further ticks while it is still on screen', () => {
@@ -295,15 +388,19 @@ suite('DidYouKnowNudge — cadence, fallbacks and the guide button', () => {
         assert.strictEqual(clock.countTimers(), 0, 'a disabled nudge must not wake up');
     });
 
-    test('a positive interval ticks by itself, without a manual trigger', () => {
+    test('a positive interval catches up, then keeps ticking by itself', () => {
         const clock = sandbox.useFakeTimers();
         configGet.callsFake(() => 30);
 
         nudge = create();
-        assert.strictEqual(clock.countTimers(), 1);
+        assert.strictEqual(clock.countTimers(), 1, 'one pending catch-up timer');
 
-        clock.tick(30_000);
-        assert.strictEqual(showInfo.callCount, 1, 'the timer shows the tip');
+        clock.tick(10_000); // the short catch-up delay after activation
+        assert.strictEqual(showInfo.callCount, 1, 'the first tip arrives shortly after start');
+
+        clock.tick(30_000); // the steady interval
+        assert.strictEqual(showInfo.callCount, 1, 'the next tick is skipped while the tip is still open');
+        assert.strictEqual(clock.countTimers(), 1, 'the steady interval stays armed');
     });
 
     test('"Open User Guide" opens the guide source at the tip line and its preview', async () => {

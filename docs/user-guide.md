@@ -1383,8 +1383,10 @@ A 🐿️ squirrel mascot in the status bar cycles through useful tips about Cha
 - The status bar shows 🐿️ **Did you know?** with a tip taken from the user guide's own section headings
 - A new tip appears every **15 minutes** (`chatwizard.didYouKnowInterval`, default `900` seconds) while you work
 - Only **one tip is shown at a time** — if the previous tip is still on screen (say, you stepped away from the computer), the next tick is skipped instead of stacking another notification
+- The cadence is anchored on the last tip you were shown and remembered across reloads: a window that starts more than 15 minutes after the previous tip (or a fresh install) gets one about 10 seconds after startup, and a window started sooner only waits the remainder
 - Clicking the squirrel opens the matching section of the user guide
 - Tips are parsed from `user-guide.md` at runtime (H2 + H3 headings, de-duplicated, TOC skipped), so they stay in sync as this guide evolves
+- Want one now? Run **Chat Wizard: Show a Did You Know Tip** from the Command Palette. The nudge also logs its schedule and every decision (`shown`, `skipped — previous tip still open`, setting `0` disables it) to the **Chat Wizard** output channel, so a tip you never saw is explainable instead of mysterious
 
 ### Fallback Tips
 
