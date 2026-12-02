@@ -221,9 +221,13 @@ export class WorkspaceScopeManager {
      * folders plus their aliased previous locations.
      */
     getEffectivePaths(): string[] {
+        // Fall back through the *public* accessor, not `_getOpenFolderPaths()`:
+        // the two must be interchangeable so a caller (or a test host) that
+        // pins the open folders via `getOpenFolderPaths()` also drives the
+        // live-watcher scope check, which reads this method.
         return this._effectivePaths.length > 0
             ? this._effectivePaths
-            : this._getOpenFolderPaths();
+            : this.getOpenFolderPaths();
     }
 }
 

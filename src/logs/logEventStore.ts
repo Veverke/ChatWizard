@@ -29,7 +29,7 @@ import {
     LogSourceTool,
     getEventFilePath,
 } from './types';
-import { workspacePathInScope, workspaceScopeClause } from './logWorkspaceScope';
+import { workspacePathSpellingInScope, workspaceScopeClause } from './logWorkspaceScope';
 
 // ── Constants ────────────────────────────────────────────────────────────────
 
@@ -612,7 +612,9 @@ function matchesFilter(event: LogEvent, filter: LogEventFilter): boolean {
 
     if (filter.filePath && getEventFilePath(event) !== filter.filePath) { return false; }
     if (filter.workspaceId && event.workspaceId !== filter.workspaceId) { return false; }
-    if (!workspacePathInScope(event.workspacePath, filter.workspacePaths)) { return false; }
+    // The store-level spelling rule, not the trimming predicate: the in-memory
+    // fallback must return the same rows the SQLite store's `LIKE` clause does.
+    if (!workspacePathSpellingInScope(event.workspacePath, filter.workspacePaths)) { return false; }
     if (filter.from && event.timestamp < filter.from) { return false; }
     if (filter.to && event.timestamp > filter.to) { return false; }
 

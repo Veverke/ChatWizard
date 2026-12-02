@@ -79,8 +79,15 @@ export function sessionSourcePath(session: Session): string | undefined {
     const filePath = session.filePath;
     if (!filePath) { return undefined; }
     if (session.source !== 'cline' && session.source !== 'roocode') { return filePath; }
-    if (path.extname(filePath).length > 0) { return filePath; }
-    return path.join(filePath, `${path.basename(filePath)}.messages.json`);
+
+    // The name is inspected with both separator flavours: a Windows transcript
+    // (`c:\Users\me\.cline\...`) is read on any host, and on POSIX `extname` /
+    // `basename` treat the whole `c:\...\1796075200555_2ly5i` string as one
+    // file name — `extname` then reports `.cline\data\…`, so the session
+    // *directory* was passed on as if it were the transcript file.
+    const name = path.basename(filePath.replace(/[\\/]/g, '/'));
+    if (path.extname(name).length > 0) { return filePath; }
+    return path.join(filePath, `${name}.messages.json`);
 }
 
 /** Stable event id for one block (and one of the events that block produces). */

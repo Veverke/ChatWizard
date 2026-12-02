@@ -52,14 +52,20 @@ suite('Antigravity Parser', () => {
         assert.strictEqual(result.session.source, 'antigravity');
     });
 
-    test('happy path: correct number of messages (2 user + 2 assistant)', () => {
+    test('happy path: correct number of messages (2 user + 3 assistant, one per MODEL step)', () => {
         const info = makeInfo('a1b2c3d4-0000-0000-0000-000000000001', path.join(FIXTURES_DIR, 'brain'));
         const result = parseAntigravityConversation(info);
 
         const userMsgs = result.session.messages.filter(m => m.role === 'user');
         const asstMsgs = result.session.messages.filter(m => m.role === 'assistant');
         assert.strictEqual(userMsgs.length, 2, 'expected 2 user messages');
-        assert.strictEqual(asstMsgs.length, 2, 'expected 2 assistant messages');
+        // Each PLANNER_RESPONSE step is a turn: two carry prose and the first one
+        // only called `view_file`. The tool-only turn is kept as a chip-only
+        // message so the reader shows the call and the Commands view numbering
+        // (which stamps the message index on every event) stays aligned.
+        assert.strictEqual(asstMsgs.length, 3, 'expected 3 assistant messages');
+        assert.strictEqual(asstMsgs[0].content, '', 'the first step produced no prose');
+        assert.ok((asstMsgs[0].blocks?.length ?? 0) > 0, 'the tool-only step keeps its chip');
     });
 
     test('happy path: first user message strips USER_REQUEST wrapper', () => {
@@ -116,9 +122,9 @@ suite('Antigravity Parser', () => {
         assert.strictEqual(result.errors.length, 0);
     });
 
-    // ── Tool-only MODEL steps are skipped ─────────────────────────────────────
+    // ── Tool-only MODEL steps are kept as chip-only turns ─────────────────────
 
-    test('tool-only MODEL steps produce no assistant messages', () => {
+    test('tool-only MODEL steps produce chip-only assistant messages', () => {
         const convDir = path.join(tmpDir, 'tool-only-conv');
         writeOverview(convDir, [
             { step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', created_at: '2026-02-01T08:00:00Z', content: '<USER_REQUEST>\nWhat files are in my project?\n</USER_REQUEST>' },
@@ -129,7 +135,12 @@ suite('Antigravity Parser', () => {
         const result = parseAntigravityConversation({ conversationId: 'tool-only-conv', overviewFile: path.join(convDir, '.system_generated', 'logs', 'overview.txt') });
 
         const asstMsgs = result.session.messages.filter(m => m.role === 'assistant');
-        assert.strictEqual(asstMsgs.length, 0, 'tool-only steps should produce no assistant messages');
+        // A step that only ran tools still did something: it becomes a message
+        // with no prose and its calls as blocks, so the reader shows them and the
+        // Commands view keeps one message index per step.
+        assert.strictEqual(asstMsgs.length, 2, 'each tool-only step is a chip-only turn');
+        assert.deepStrictEqual(asstMsgs.map(m => m.content), ['', '']);
+        assert.ok(asstMsgs.every(m => (m.blocks?.length ?? 0) > 0), 'the calls are kept as blocks');
         assert.strictEqual(result.session.messages.filter(m => m.role === 'user').length, 1);
     });
 

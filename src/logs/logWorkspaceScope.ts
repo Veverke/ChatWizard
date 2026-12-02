@@ -74,6 +74,40 @@ function escapeLike(literal: string): string {
 }
 
 /**
+ * Store-level counterpart of `workspaceScopeClause` — the in-memory translation
+ * of the SQL pre-filter.
+ *
+ * SQLite matches the scope with `LIKE`, which folds ASCII case and accepts
+ * either separator, so the clause is a deliberate **superset** of
+ * `workspacePathInScope`; the panels trim the extra rows afterwards with
+ * `matchesWorkspaceScope`. The in-memory store used the trimming predicate
+ * directly, so the two backends answered the same query differently as soon as
+ * a path was stored in another spelling: on POSIX `c:\src\x` (lower-case drive)
+ * survived in the SQLite store and was dropped by the fallback, which makes the
+ * Commands view depend on whether `better-sqlite3` could be loaded.
+ *
+ * Same rules as the clause: no scope → no restriction, an unattributable event
+ * is kept, otherwise the path must equal a root or sit below it.
+ */
+export function workspacePathSpellingInScope(
+    workspacePath: string | undefined,
+    workspacePaths: readonly string[] | undefined
+): boolean {
+    if (!workspacePaths || workspacePaths.length === 0) { return true; }
+    if (!workspacePath || workspacePath.length === 0) { return true; }
+
+    // ASCII-only folding, exactly like SQLite's `LIKE` (it does not fold `İ`→`i`).
+    const fold = (value: string): string => value.replace(/[A-Z]/g, (c) => c.toLowerCase());
+    const normalized = fold(normalizeWorkspacePath(workspacePath));
+    return workspacePaths.some((root) => {
+        const normalizedRoot = fold(normalizeWorkspacePath(root));
+        if (normalizedRoot.length === 0) { return false; }
+        return normalized === normalizedRoot
+            || normalized.startsWith(`${normalizedRoot}${path.sep}`);
+    });
+}
+
+/**
  * SQL translation of `workspacePathInScope` for the `agent_events` table.
  *
  * Returns `undefined` when no scope is set (callers then skip the clause).
