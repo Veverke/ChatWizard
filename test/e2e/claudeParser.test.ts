@@ -62,6 +62,30 @@ suite('Claude Parser — parseClaudeSession', () => {
         // Both valid messages are user messages
         assert.strictEqual(session.messages[0].role, 'user');
         assert.strictEqual(session.messages[1].role, 'user');
+
+        // …and the reason travels on the session, which is what draws the ⚠
+        // badge / banner and what the cache persists.
+        assert.deepStrictEqual(session.parseErrors, errors);
+    });
+
+    test('a half-written trailing line is not a parse error', () => {
+        // Live parses run while Claude Code is still appending the last line.
+        const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cw-claude-partial-'));
+        const filePath = path.join(dir, 'partial-tail.jsonl');
+        const entry = {
+            type: 'human', uuid: 'u1', timestamp: '2024-01-01T00:00:00Z',
+            message: { role: 'user', content: 'Hello' },
+        };
+        fs.writeFileSync(filePath, JSON.stringify(entry) + '\n', 'utf-8');
+        fs.appendFileSync(filePath, '{"type":"assistant","message":{"role":"assist', 'utf-8');
+
+        const { session, errors } = parseClaudeSession(filePath);
+
+        assert.deepStrictEqual(errors, []);
+        assert.strictEqual(session.parseErrors, undefined);
+        assert.strictEqual(session.messages.length, 1);
+
+        removeTempDir(dir);
     });
 
     test('handles a nonexistent file gracefully', () => {
@@ -240,6 +264,10 @@ suite('Claude Parser — branch coverage edge cases', () => {
         // The skipped placeholder message should be added
         assert.strictEqual(session.messages.length, 1);
         assert.strictEqual(session.messages[0].skipped, true);
+        // The banner collapses skipped-line entries into one summary line: the
+        // placeholder already marks the position, so listing each one repeats it.
+        assert.strictEqual(session.parseErrors?.length, 1, JSON.stringify(session.parseErrors));
+        assert.ok(session.parseErrors![0].includes('were not shown'), session.parseErrors![0]);
     });
 
     test('entry without uuid uses fallback id', () => {

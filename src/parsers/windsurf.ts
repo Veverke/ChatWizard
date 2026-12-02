@@ -374,6 +374,9 @@ export async function parseWindsurfWorkspace(
                 filePath: vscdbPath,
                 createdAt,
                 updatedAt,
+                // Non-fatal read problems ride along with the session so the
+                // Sessions view can flag it (the output channel alone is silent).
+                ...(errors.length > 0 ? { parseErrors: errors } : {}),
             },
             errors,
         };

@@ -455,6 +455,61 @@ suite('Copilot agent-host — parseCopilotAgentSession', () => {
         assert.strictEqual(errors.length, 1);
         assert.ok(errors[0].includes('invalid JSON'), errors[0]);
         assert.deepStrictEqual(session.messages.map(m => m.role), ['user']);
+        // The problem rides on the session too: that is what draws the ⚠ badge
+        // and the banner in the Sessions view, and what the cache persists.
+        assert.deepStrictEqual(session.parseErrors, errors);
+    });
+
+    test('a half-written last line is not a parse error', () => {
+        // What a live parse sees while the agent is appending: the final line is
+        // complete only on the next write. Reporting it used to log
+        // "Line N: invalid JSON" on every keystroke-sized file change.
+        const dir = writeSession(
+            root,
+            SESSION_ID,
+            `${EVENTS.map(e => JSON.stringify(e)).join('\n')}\n{"type":"user.message","data":{"cont`
+        );
+
+        const { session, errors } = parseCopilotAgentSession(dir);
+        assert.deepStrictEqual(errors, []);
+        assert.strictEqual(session.parseErrors, undefined);
+        assert.ok(session.messages.length > 0, 'earlier turns still parse');
+    });
+
+    test('a transcript past the 50 MB cap is read from its head, not dropped', () => {
+        // Regression: an oversize `events.jsonl` used to return an empty session,
+        // which every caller discards — the chat silently disappeared from the
+        // Sessions view with nothing but a [warn] line in the output channel.
+        const dir = path.join(root, SESSION_ID);
+        fs.mkdirSync(dir, { recursive: true });
+        const eventsFile = path.join(dir, 'events.jsonl');
+        const fd = fs.openSync(eventsFile, 'w');
+        try {
+            fs.writeSync(fd, EVENTS.map(e => JSON.stringify(e)).join('\n') + '\n');
+            // Filler events are ~1 MB each and are ignored by the parser (no
+            // matching tool call), so the payload costs parse time but no memory.
+            const filler = JSON.stringify({
+                type: 'tool.execution_complete',
+                data: { toolCallId: 'filler', result: { content: 'x'.repeat(1024 * 1024) } },
+                timestamp: '2026-11-12T23:24:00.000Z',
+            }) + '\n';
+            const chunk = Buffer.from(filler, 'utf8');
+            let written = 0;
+            while (written <= 50 * 1024 * 1024) {
+                fs.writeSync(fd, chunk);
+                written += chunk.length;
+            }
+        } finally {
+            fs.closeSync(fd);
+        }
+
+        const { session, errors } = parseCopilotAgentSession(dir);
+
+        assert.ok(session.messages.length > 0, 'the chat stays in the index');
+        const truncation = errors.find(e => e.includes('exceeds 50 MB'));
+        assert.ok(truncation, JSON.stringify(errors));
+        assert.ok(truncation!.includes('later turns are omitted'), truncation);
+        assert.ok(session.parseErrors?.some(e => e.includes('exceeds 50 MB')));
     });
 
     test('multimodal (array) message content is flattened to text', () => {

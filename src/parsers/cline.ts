@@ -591,6 +591,9 @@ export async function parseClineV4Session(
             fileSizeBytes,
             createdAt: createdAt ?? new Date(0).toISOString(),
             updatedAt: updatedAt ?? new Date(0).toISOString(),
+            // Surfaced by the Sessions view (⚠ badge + banner) and persisted by
+            // the cache, so a partially readable chat is never silently short.
+            ...(errors.length > 0 ? { parseErrors: errors } : {}),
         },
         errors,
     };
@@ -1065,6 +1068,9 @@ export async function parseClineTask(
             fileSizeBytes,
             createdAt: createdAt ?? new Date(0).toISOString(),
             updatedAt: updatedAt ?? new Date(0).toISOString(),
+            // Same rule as the Cline 4.x parser above: non-fatal read errors are
+            // part of the session, not just a line in the output channel.
+            ...(errors.length > 0 ? { parseErrors: errors } : {}),
         },
         errors,
     };

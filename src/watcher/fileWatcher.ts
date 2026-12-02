@@ -1954,23 +1954,9 @@ this.index.remove(taskId);
                         this.channel.appendLine(`[warn] Parse errors in ${filePath}: ${result.errors.join('; ')}`);
                     }
                 }
-                // Build session.parseErrors:
-                //   - Actual JSON/read errors → listed verbatim in the banner.
-                //   - Skipped-line entries → already represented as inline placeholder Messages;
-                //     add a single summary line so the warning icon and banner appear too.
-                const realErrors    = result.errors.filter(e => !e.includes('skipped — length'));
-                const skippedErrors = result.errors.filter(e =>  e.includes('skipped — length'));
-                const sessionErrors = [...realErrors];
-                if (skippedErrors.length > 0) {
-                    sessionErrors.push(
-                        `${skippedErrors.length} message(s) were not shown because their source lines exceed ` +
-                        `the size limit (chatwizard.maxLineLengthChars). ` +
-                        `Inline notices mark their position in the conversation.`
-                    );
-                }
-                if (sessionErrors.length > 0) {
-                    result.session.parseErrors = sessionErrors;
-                }
+                // `session.parseErrors` is set by the parser itself (real errors
+                // plus one summary line for skipped oversized lines), so the
+                // banner, the ⚠ decoration and the cache all agree on it.
                 if (result.session.messages.length === 0 || result.session.createdAt === new Date(0).toISOString()) {
                     return null;
                 }
