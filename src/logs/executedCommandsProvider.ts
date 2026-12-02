@@ -10,7 +10,7 @@ import { createLogger } from '../utils/logger';
  *
  * Phase 2 — "Terminal Commands" section of the Commands view.
  *
- * The first user-facing surface from `docs/work-plan-watch-logs.md` Phase 2:
+ * The first user-facing surface of the watch-logs work:
  * a searchable list of every shell / git / build / test command agents ran,
  * even when the model never mentioned the command in chat text.
  *

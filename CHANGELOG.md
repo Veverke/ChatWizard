@@ -93,7 +93,7 @@
 ### Session reader — a truncated parse now says so
 
 - **Silent caps are gone — and the cap is yours to change.** Payload caps are now a setting, `chatwizard.maxBlockPayloadChars` (default **8 000**, the value that used to be hard-coded; minimum 500), read per parse pass so a change applies without reloading. When it bites, the block is flagged (`truncated: true`) and the reader's **header metadata** shows `⚠ Truncated: N payloads — payloads shortened by chatwizard.maxBlockPayloadChars` with a **change limit** link that opens that exact setting (`workbench.action.openSettings`). The count is derived in memory (`countTruncatedBlocks()`), so no schema change and no cache growth; truncation is deliberately **not** reported as a `parseError` (those stay reserved for real read/parse failures).
-- **Long payloads keep their tail.** `truncate()` now keeps head **and** tail (7 000 + 1 000 chars at the default cap) with a `… (truncated)` marker between the halves, because error text and command summaries usually live at the end. Applies to tool arguments today; the Phase-B block kinds derive their caps from the same setting (`command.output` = ½, per-message block JSON = 32 × — see `docs/design-single-execution-pipeline.md` §6.3).
+- **Long payloads keep their tail.** `truncate()` now keeps head **and** tail (7 000 + 1 000 chars at the default cap) with a `… (truncated)` marker between the halves, because error text and command summaries usually live at the end. Applies to tool arguments today; the Phase-B block kinds derive their caps from the same setting (`command.output` = ½, per-message block JSON = 32 × — see §6.3 of the single-execution-pipeline design).
 - **Bug found while wiring the note:** `_rerender()` (the path taken after a turn is removed) still used the pre-chip visibility filter, so a chip-only assistant turn — the aborted-run case — disappeared from the reader until the panel was reopened. Both render paths now call one rule, `isVisibleMessage()` in `utils/messageBlocks.ts`, and `test/unit/sessionRenderer.blocks.test.ts` locks the four cases (chip-only visible, empty hidden, removed hidden, skipped-line placeholder visible).
 
 ### Commands view — Copilot tool calls that the current format writes without a `value` payload
@@ -324,7 +324,7 @@
 - **New settings:** `chatwizard.semanticModelPath` (local model folder, fully offline) and `chatwizard.semanticModelMirror` (e.g. `https://hf-mirror.com` for networks that block huggingface.co).
 - **New commands:** `Chat Wizard: Configure AI Model Source…`, `Chat Wizard: Retry Loading the AI Model`, `Chat Wizard: Reset AI Model Cache`.
 - **New workflow:** `.github/workflows/model-assets.yml` downloads the model, verifies it and publishes the 4 files plus `manifest.json` as release assets on a configurable tag (default `semantic-model-v1`) — every input has a default, so one click produces a complete asset set. `scripts/prepare-model-assets.ts` does the same locally and reuses the production downloader. `scripts/hash-model-assets.mjs` writes the same `manifest.json` from files you already have (no network), for internal file servers and hand-made release assets.
-- **Troubleshooting guide:** `docs/troubleshooting/semantic-model-download.md` (symptoms → log lines → fixes, including the `NODE_EXTRA_CA_CERTS` fix for TLS-inspecting proxies, mirror hosts and offline model folders).
+- **Troubleshooting guide:** semantic-model downloads documented end to end (symptoms → log lines → fixes, including the `NODE_EXTRA_CA_CERTS` fix for TLS-inspecting proxies, mirror hosts and offline model folders).
 - **Docs corrected:** the Semantic Search settings tables now state the shipped default (`chatwizard.enableSemanticSearch` = `true`); earlier tables said `false`. The troubleshooting guide's sample log output matches the real `[Semantic …]` prefixes.
 - **Diagnostic logging:** the output channel now shows the full model lifecycle with a stable `[Semantic …]` prefix — source options, which source was tried (and why one failed), per-file verification results, download size/duration, the effective transformers.js configuration (`allowRemoteModels=false`, model folder, ONNX file), worker start-up time, and two unambiguous markers: `AI model loaded successfully.` and `Semantic search is ACTIVE — N vector(s) indexed`. Failures log the classification (`blocked`/`proxy`/`not-found`/`corrupt`/`timeout`/`local-incomplete`) plus copy-pasteable guidance.
 
@@ -360,7 +360,7 @@
 
 ### Build & quality
 
-- Standardized build pipeline (native-module rebuild script with Electron ABI detection), coverage reporting in CI, and a new [installation troubleshooting guide](docs/troubleshooting/installation-issues.md) for native-module / SQLite issues.
+- Standardized build pipeline (native-module rebuild script with Electron ABI detection), coverage reporting in CI, and a new installation troubleshooting guide for native-module / SQLite issues.
 - Command palette categories were extended so the growing command list stays browsable.
 
 ---
@@ -587,7 +587,7 @@
   - **First-run consent modal** — on first start, a modal explains what the server does before generating the bearer token.
   - **Token rotation** — new `Chat Wizard: Rotate MCP Token` command regenerates the bearer token, immediately invalidating the old one. Gated by the `chatwizard.mcpServer.allowTokenRotation` setting (default `false`). All AI tools must be reconfigured with the new token after rotation.
   - **`NullSemanticIndexer`** — semantic tool paths degrade gracefully when semantic search is disabled.
-  - See [docs/mcp-setup-guide.md](docs/mcp-setup-guide.md) for per-tool setup instructions.
+  - Includes per-tool setup instructions for every supported MCP client.
 
 - **`@chatwizard` Copilot Chat Participant** — a native VS Code chat participant that surfaces ChatWizard's history search directly inside Copilot Chat, with no MCP server required. Type `@chatwizard` in the Copilot Chat panel to use either slash command:
   - `/queryHistory <question or error>` — unified two-phase history query. Phase 1 retrieves the top-3 best-scoring matching sessions and shows them in a ranked table with **✅ Yes — use history** / **❌ No — get general guidance** buttons. Clicking Yes (Phase 2) fetches the full content of all three sessions, consolidates them, semantically derives the core question being asked, and delivers a grounded answer. Handles both Q&A and troubleshooting in a single command.

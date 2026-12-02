@@ -691,7 +691,7 @@ Finds sessions by **meaning**, not keywords. Useful when you remember the concep
 
 Sources are tried in order: configured local folder → previously downloaded folder → mirror host / `HF_ENDPOINT` → official Hub → Chat Wizard GitHub release asset. `HTTPS_PROXY` / `HTTP_PROXY` / `NO_PROXY` are honoured, including CONNECT tunnelling and basic auth, and TLS-inspecting corporate proxies work because Node's trust store is merged with the OS store (`NODE_EXTRA_CA_CERTS` is honoured too).
 
-> **Blocked network?** If the model cannot be obtained, Chat Wizard tells you once — *Fix Model Source… / Retry / Disable* — and keeps working without semantic search. Keyword search, the session tree, analytics and the MCP keyword tools are unaffected, and the failure is not retried more than once a day. See [troubleshooting/semantic-model-download.md](troubleshooting/semantic-model-download.md).
+> **Blocked network?** If the model cannot be obtained, Chat Wizard tells you once — *Fix Model Source… / Retry / Disable* — and keeps working without semantic search. Keyword search, the session tree, analytics and the MCP keyword tools are unaffected, and the failure is not retried more than once a day. See **Model controls** below.
 
 **Invoke:**
 ```
@@ -1153,7 +1153,7 @@ The server uses a 64-character bearer token stored in VS Code's secret storage �
 **Semantic search tools return "not available"**
 - `chatwizard_find_similar` and the semantic path of `chatwizard_get_context` require `chatwizard.enableSemanticSearch: true`
 - `chatwizard_search` (keyword) is always available regardless of semantic search status
-- If the model could not be downloaded (blocked corporate network), the MCP tool says so — fix it with **Chat Wizard: Configure AI Model Source…** or a local model folder (see [troubleshooting/semantic-model-download.md](troubleshooting/semantic-model-download.md))
+- If the model could not be downloaded (blocked corporate network), the MCP tool says so — fix it with **Chat Wizard: Configure AI Model Source…** or a local model folder (see [Semantic Search](#semantic-search) → **Model controls**)
 
 **"Downloading AI model…" never finishes**
 - This is the model download being blocked or intercepted. The notification now closes with an error instead of hanging, and the extension keeps working without semantic search

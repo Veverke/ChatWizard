@@ -1,7 +1,7 @@
 /**
  * test/unit/sessionProjection.test.ts
  *
- * The single execution pipeline (design `docs/design-single-execution-pipeline.md`).
+ * The single execution pipeline.
  *
  * `logs/projectSessionToEvents()` is the *only* thing that turns a parsed
  * `Session` into Commands-view rows. These tests lock the contract that made the
