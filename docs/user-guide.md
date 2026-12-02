@@ -1381,7 +1381,8 @@ A 🐿️ squirrel mascot in the status bar cycles through useful tips about Cha
 ### How It Works
 
 - The status bar shows 🐿️ **Did you know?** with a tip taken from the user guide's own section headings
-- A new tip appears every **10 minutes** (`chatwizard.didYouKnowInterval`, default `600` seconds) while you work
+- A new tip appears every **15 minutes** (`chatwizard.didYouKnowInterval`, default `900` seconds) while you work
+- Only **one tip is shown at a time** — if the previous tip is still on screen (say, you stepped away from the computer), the next tick is skipped instead of stacking another notification
 - Clicking the squirrel opens the matching section of the user guide
 - Tips are parsed from `user-guide.md` at runtime (H2 + H3 headings, de-duplicated, TOC skipped), so they stay in sync as this guide evolves
 
@@ -1501,7 +1502,7 @@ The Commands panel has no separate enable flag: it reuses the source toggles abo
 | `chatwizard.codeBlockHighlightColor` | `#EA5C00` | Highlight when jumping to a code block (blank = disabled) |
 | `chatwizard.scrollToFirstCodeBlock` | `true` | Auto-scroll to the first code block when opening from Code Blocks |
 | `chatwizard.tooltipLabelColor` | `""` | Label colour in session hover tooltips (blank = theme default) |
-| `chatwizard.didYouKnowInterval` | `600` | Seconds between 🐿️ nudges (`0` = disabled) |
+| `chatwizard.didYouKnowInterval` | `900` | Seconds between 🐿️ nudges (`0` = disabled) |
 
 ---
 

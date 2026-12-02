@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+### Did You Know nudge — one tip at a time, calmer cadence
+
+- **The tips no longer pile up.** Every tick called `window.showInformationMessage`, and a notification with buttons stays on screen until it is dismissed — so leaving the computer for half an hour and coming back meant a stack of "Did you know?" toasts waiting to be closed one by one. `DidYouKnowNudge` now keeps a `_toastOpen` flag: while a tip is on screen the tick returns immediately, without consuming a tip from the shuffled queue, so exactly one nudge is visible at any time and the next tip arrives once the visible one is dismissed (or its button is clicked).
+- **Interval default moved from 10 to 15 minutes.** `chatwizard.didYouKnowInterval` now defaults to `900` seconds (was `600`); the setting's description, the README, the user guide and the settings reference all follow. `0` still disables the nudge.
+- Guarded by `test/unit/didYouKnowNudge.test.ts` (the shipped 900-second default, one toast per tick while the previous one is open, a tip still being delivered after the open toast is dismissed, and the queue not being consumed by skipped ticks).
+
 ### CI — the suites that only failed on one OS
 
 - **The live-scope guard could not be reached through its own seam.** `WorkspaceScopeManager.getEffectiveIds()` falls back to the public `getSelectedIds()`, but `getEffectivePaths()` fell back to the *private* `_getOpenFolderPaths()`. A caller (or a test host) that pins the open folders through `getOpenFolderPaths()` therefore produced `[]` for both halves of the scope — and "no ids and no folders" is the documented "nothing can be filtered" case. Every out-of-scope live chat was indexed, which is exactly what `test/e2e/liveWorkspaceScope.test.ts` pins (the Cline 4.x, legacy Cline / Roo Code, Aider and Copilot agent-host leak cases — 7 failures). The fallback now goes through `getOpenFolderPaths()`.

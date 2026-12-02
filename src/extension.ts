@@ -557,7 +557,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     context.subscriptions.push(brandingBar);
 
     // Did-You-Know nudge — parses section headings from user-guide.md and
-    // cycles through them on the squirrel mascot every 5 minutes.
+    // cycles through them on the squirrel mascot every 15 minutes.
     const userGuidePath = path.join(context.extensionPath, 'docs', 'user-guide.md');
     const didYouKnowNudge = new DidYouKnowNudge(brandingBar, userGuidePath, context.extensionPath);
     context.subscriptions.push(didYouKnowNudge);

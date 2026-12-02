@@ -240,7 +240,7 @@ Every source participates in search, the Prompt Library, Code Blocks, analytics,
 - **New Copilot (agent-host) and Cline 4.x storage support**, with correct per-workspace scoping and live updates.
 - **Bullet-proof semantic model download**: mirror hosts, local model folders, proxy/TLS-certificate support, multi-source fallback, atomic verified downloads, and graceful degradation with one actionable notification.
 - **Incremental embedding fix** — only new and changed chats are embedded.
-- Squirrel *Did you know?* nudges (default: every 10 minutes).
+- Squirrel *Did you know?* nudges (default: every 15 minutes, never stacked).
 
 **1.6.0 — the structure release**
 - SQLite + FTS5 persistent cache, folder organisation, command-palette categories, session status, bookmarks, annotations, session linking, Cloud Sync, REST API, Workspace Digest, session archive, knowledge base, HTML sharing and Tabnine support.

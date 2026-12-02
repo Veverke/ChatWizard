@@ -2112,9 +2112,9 @@
           },
           "chatwizard.didYouKnowInterval": {
             "type": "integer",
-            "default": 600,
+            "default": 900,
             "minimum": 30,
-            "description": "Interval in seconds between 'Did you know?' squirrel notifications. Default is 600 (10 minutes). Set to 0 to disable the nudge entirely."
+            "description": "Interval in seconds between 'Did you know?' squirrel notifications. Default is 900 (15 minutes). At most one tip is shown at a time, so a tip that is still on screen is not followed by another one. Set to 0 to disable the nudge entirely."
           },
           "chatwizard.kbAutoTagSessions": {
             "type": "boolean",
