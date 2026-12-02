@@ -659,17 +659,18 @@ suite('parseCopilotSession — inlineReference handling', () => {
 // ---------------------------------------------------------------------------
 // Fixture: session-with-tool-calls.jsonl
 // Turn 3: AI responds with only toolInvocationSerialized (no text)
-//   → user message gets interrupted=true, no assistant message is added
+//   → user message gets interrupted=true, and the turn is kept as a chip-only
+//     assistant message (chips, no prose)
 // ---------------------------------------------------------------------------
 
 suite('parseCopilotSession — interrupted flag', () => {
 
     const FIXTURE = path.join(FIXTURE_DIR, 'session-with-tool-calls.jsonl');
 
-    test('total message count is 5 (tool-call turn produces no assistant message)', () => {
+    test('total message count is 6 (the tool-call turn is a chip-only assistant message)', () => {
         const { session } = parseCopilotSession(FIXTURE, 'ws-int');
-        assert.strictEqual(session.messages.length, 5,
-            `Expected 5 msgs: 3 users + 2 assistants (no asst for tool-call turn), got ${session.messages.length}`);
+        assert.strictEqual(session.messages.length, 6,
+            `Expected 6 msgs: 3 users + 3 assistants (the tool-call turn has chips, no prose), got ${session.messages.length}`);
     });
 
     test('last message is the user message from the tool-call turn', () => {
@@ -711,8 +712,16 @@ suite('parseCopilotSession — interrupted flag', () => {
             };
             fs.writeFileSync(filePath, JSON.stringify(snapshot) + '\n' + JSON.stringify(patch), 'utf-8');
             const { session } = parseCopilotSession(filePath, 'ws-inline');
-            assert.strictEqual(session.messages.length, 1, 'Only the user message should be present');
+            // The user message plus one chip-only assistant turn: a response that
+            // only called tools still has something to show, and `interrupted`
+            // stays on the user message so the renderer can explain it.
+            assert.strictEqual(session.messages.length, 2,
+                'Only the user message and the chip-only assistant turn should be present');
+            assert.strictEqual(session.messages[0].role, 'user');
             assert.strictEqual((session.messages[0] as Message & { interrupted?: boolean }).interrupted, true);
+            assert.strictEqual(session.messages[1].role, 'assistant');
+            assert.strictEqual(session.messages[1].content, '');
+            assert.ok((session.messages[1].blocks?.length ?? 0) > 0, 'the tool call is kept as a block');
         } finally {
             removeTempDir(tmpDir2);
         }

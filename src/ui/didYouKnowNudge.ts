@@ -1,13 +1,15 @@
 // src/ui/didYouKnowNudge.ts
 // Feature — "Did You Know" nudge that cycles through parsed user-guide
-// section headings at 5-minute intervals via the squirrel mascot.
+// section headings at 15-minute intervals via the squirrel mascot.
+// At most one tip toast is on screen at a time: a tick that finds the previous
+// tip still open is skipped instead of stacking another notification.
 
 import * as vscode from 'vscode';
 import * as fs from 'fs';
 import * as path from 'path';
 import { BrandingStatusBarItem } from './brandingStatusBar';
 
-const DEFAULT_INTERVAL_MS = 5 * 60 * 1000; // 5 minutes
+const DEFAULT_INTERVAL_SEC = 15 * 60; // 15 minutes
 
 interface SectionHeading {
     text: string;
@@ -88,8 +90,15 @@ export class DidYouKnowNudge implements vscode.Disposable {
     private _items: SectionHeading[] = [];
     private _queue: SectionHeading[] = [];
     private _intervalTimer: ReturnType<typeof setInterval> | undefined;
-    private _disposables: vscode.Disposable[] = [];
     private readonly _extensionPath: string;
+    /**
+     * True while a tip toast is still on screen. Used to enforce the
+     * "never pile up nudges" rule: a user who leaves the computer for a while
+     * comes back to at most one tip, not to a stack of them.
+     */
+    private _toastOpen = false;
+    /** Set by dispose() so an already-disposed nudge can never show a tip. */
+    private _disposed = false;
 
     constructor(
         private readonly _brandingBar: BrandingStatusBarItem,
@@ -117,7 +126,7 @@ export class DidYouKnowNudge implements vscode.Disposable {
 
     private _start(): void {
         const cfg = vscode.workspace.getConfiguration('chatwizard');
-        const intervalSec = cfg.get<number>('didYouKnowInterval', 600);
+        const intervalSec = cfg.get<number>('didYouKnowInterval', DEFAULT_INTERVAL_SEC);
         if (intervalSec <= 0) {
             return; // disabled via setting
         }
@@ -126,6 +135,14 @@ export class DidYouKnowNudge implements vscode.Disposable {
     }
 
     private _showNext(): void {
+        // Never pile up toasts. If the previous tip is still on screen — the
+        // typical case is the user stepped away for half an hour — skip this
+        // tick entirely and leave the queue untouched, so the next tip is shown
+        // once the visible one is dismissed.
+        if (this._disposed || this._toastOpen) {
+            return;
+        }
+
         if (this._queue.length === 0) {
             // All items shown — reshuffle and start over
             this._queue = shuffle(this._items);
@@ -138,7 +155,9 @@ export class DidYouKnowNudge implements vscode.Disposable {
         // Show notification with "Open User Guide" button (opens user-guide.md)
         // and "Don't show again" dismiss option.
         // The notification also appears in VS Code's notification history (bell icon).
+        this._toastOpen = true;
         void vscode.window.showInformationMessage(msg, 'Open User Guide', "Don't show again").then(selection => {
+            this._toastOpen = false;
             if (selection === 'Open User Guide') {
                 const userGuidePath = path.join(this._extensionPath, 'docs', 'user-guide.md');
                 const uri = vscode.Uri.file(userGuidePath);
@@ -155,6 +174,10 @@ export class DidYouKnowNudge implements vscode.Disposable {
             } else if (selection === "Don't show again") {
                 this.dispose();
             }
+        }, () => {
+            // The API is not expected to reject, but never leave the guard stuck
+            // (that would silence the nudge for the rest of the session).
+            this._toastOpen = false;
         });
     }
 
@@ -164,13 +187,11 @@ export class DidYouKnowNudge implements vscode.Disposable {
     }
 
     dispose(): void {
+        this._disposed = true;
+        this._toastOpen = false;
         if (this._intervalTimer) {
             clearInterval(this._intervalTimer);
             this._intervalTimer = undefined;
         }
-        for (const d of this._disposables) {
-            d.dispose();
-        }
-        this._disposables = [];
     }
 }

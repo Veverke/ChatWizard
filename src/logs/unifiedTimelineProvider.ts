@@ -2,7 +2,8 @@ import * as vscode from 'vscode';
 import { LogService } from './logService';
 import { firstLineOf, resolveGroupTitle } from './executedCommandsProvider';
 import { describeLogEvent, toolCallLabel } from './logEventSummary';
-import { LogViewFilters, emptyLogFilters, hasActiveFilters, matchesLogFilters } from './logFilters';
+import { LogViewFilters, emptyLogFilters, hasActiveFilters } from './logFilters';
+import { queryScopedEvents } from './scopedEventQuery';
 import { createLogger } from '../utils/logger';
 import {
     CommandEvent,
@@ -46,7 +47,7 @@ import {
 
 const logWatch = createLogger().withContext('WatchLogs');
 
-/** Hard cap on rows pulled out of the store for one render. */
+/** Hard cap on timeline rows rendered for one section render. */
 export const MAX_TIMELINE_EVENTS = 5000;
 
 // ---------------------------------------------------------------------------
@@ -243,6 +244,8 @@ export class UnifiedTimelineProvider implements vscode.TreeDataProvider<UnifiedT
     private _filters: LogViewFilters = emptyLogFilters();
     /** Phase 4: cache "filtered to nothing" so empty sections stop re-querying. */
     private _built = false;
+    /** True when the row budget stopped the query (older events exist). */
+    private _capped = false;
 
     constructor(
         private readonly logService: LogService,
@@ -284,6 +287,11 @@ export class UnifiedTimelineProvider implements vscode.TreeDataProvider<UnifiedT
     /** True when any filter dimension is narrowing this section. */
     filtersActive(): boolean {
         return hasActiveFilters(this._filters);
+    }
+
+    /** True when `MAX_TIMELINE_EVENTS` stopped the query (older events exist). */
+    isCapped(): boolean {
+        return this._capped;
     }
 
     /** Re-query the store and rebuild the tree. */
@@ -329,29 +337,29 @@ export class UnifiedTimelineProvider implements vscode.TreeDataProvider<UnifiedT
     private _buildGroups(): TimelineGroupItem[] {
         let events: LogEvent[];
         try {
-            events = this.logService.getEvents({
-                types: this._filters.types,
-                tool: this._filters.tool,
-                order: 'desc',
+            // Scoped + paged by `queryScopedEvents`: the workspace scope runs in
+            // the store query, so the budget is spent on this workspace's
+            // events instead of the newest events of every repository.
+            const result = queryScopedEvents(this.logService, {
+                filter: { types: this._filters.types, tool: this._filters.tool, order: 'desc' },
+                filters: {
+                    search: this._filters.search,
+                    failuresOnly: this._filters.failuresOnly,
+                    workspacePaths: this._filters.workspacePaths,
+                },
                 limit: MAX_TIMELINE_EVENTS,
             });
+            events = result.events;
+            this._capped = result.capped;
         } catch (err) {
             // A broken/degraded store must never break tree rendering.
             logWatch.warn('unified timeline query failed: %s', err);
+            this._capped = false;
             return [];
         }
 
         const bySession = new Map<string, LogEvent[]>();
         for (const event of events) {
-            // Search + failures-only share their predicates with the other
-            // sections (and with the unit tests).
-            if (!matchesLogFilters(event, {
-                search: this._filters.search,
-                failuresOnly: this._filters.failuresOnly,
-                workspacePaths: this._filters.workspacePaths,
-            })) {
-                continue;
-            }
             const key = groupKeyOf(event);
             const bucket = bySession.get(key);
             if (bucket) {

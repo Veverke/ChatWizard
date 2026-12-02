@@ -31,7 +31,7 @@ import {
     ToolCallEvent,
     logEventTypeLabel,
 } from './types';
-import * as path from 'path';
+import { normalizeWorkspacePath, workspacePathInScope } from './logWorkspaceScope';
 
 /**
  * Filters applied on top of a watch-logs query.
@@ -174,25 +174,10 @@ export function isFailureEvent(event: LogEvent): boolean {
 
 /** True when an event belongs to one of the given workspace roots. */
 export function matchesWorkspaceScope(event: LogEvent, workspacePaths: string[] | undefined): boolean {
-    if (!workspacePaths || workspacePaths.length === 0) { return true; }
-
-    // Events with a recorded workspace are attributed by path. Events without
-    // one cannot be attributed: keep them instead of silently hiding data that
-    // may well belong to the open folder (e.g. unsessioned agent rows).
-    const eventPath = event.workspacePath;
-    if (!eventPath || eventPath.length === 0) { return true; }
-
-    const norm = normalizeWorkspacePath(eventPath);
-    return workspacePaths.some(root => {
-        const normRoot = normalizeWorkspacePath(root);
-        return norm === normRoot || norm.startsWith(`${normRoot}${path.sep}`);
-    });
-}
-
-/** Normalize a workspace path for prefix comparison (Windows: case-insensitive). */
-function normalizeWorkspacePath(p: string): string {
-    const normalized = path.normalize(p.replace(/\//g, path.sep));
-    return process.platform === 'win32' ? normalized.toLowerCase() : normalized;
+    // Events without a recorded workspace cannot be attributed: keep them
+    // instead of silently hiding data that may well belong to the open folder
+    // (e.g. unsessioned agent rows).
+    return workspacePathInScope(event.workspacePath, workspacePaths);
 }
 
 /**

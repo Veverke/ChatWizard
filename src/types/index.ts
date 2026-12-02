@@ -20,6 +20,192 @@ export interface CodeBlock {
     blockIndexInMessage?: number;
 }
 
+/**
+ * One ordered content block inside a message.
+ *
+ * Sources persist far more than the assistant's prose: reasoning summaries
+ * ("Thought for 12s"), tool invocations ("Created src/app/container.ts"),
+ * confirmations, progress tasks and request-level failures. ChatWizard kept only
+ * `Message.content` and silently dropped the rest — which is why an aborted
+ * conversation (reasoning + 55 tool calls, 103 chars of prose) exported as a
+ * nearly empty transcript.
+ *
+ * `blocks` preserves the original order so the reader can render the same
+ * collapsed chips the source chat shows: prose inline, everything else as a
+ * collapsed `<details>` chip the user expands on demand.
+ */
+export type MessageBlock =
+    | MessageTextBlock
+    | MessageThinkingBlock
+    | MessageToolBlock
+    | MessageCommandBlock
+    | MessageFileEditBlock
+    | MessageNoticeBlock;
+
+/** A run of assistant prose. Consecutive text blocks are one Markdown document. */
+export interface MessageTextBlock {
+    kind: 'text';
+    text: string;
+}
+
+/** Model reasoning ("Thinking…" / "Thought for 22s"). Never part of `content`. */
+export interface MessageThinkingBlock {
+    kind: 'thinking';
+    /** The reasoning text as persisted by the source tool (may be a summary). */
+    text: string;
+    /** Short title the tool generated for the block (the "Analyzed …" pill). */
+    title?: string;
+    /** ISO timestamp when reasoning started, when logged. */
+    startedAt?: string;
+    /** Reasoning duration in milliseconds, when logged. */
+    durationMs?: number;
+    /** True when the reasoning text was shortened by ChatWizard's size caps. */
+    truncated?: boolean;
+}
+
+/** Status of a tool invocation at the time the session was persisted. */
+export type MessageToolStatus = 'ok' | 'error' | 'running';
+
+/** A structured tool / command invocation the agent performed. */
+export interface MessageToolBlock {
+    kind: 'tool';
+    /** Tool id, e.g. `run_in_terminal`, `copilot_createFile`, `manage_todo_list`. */
+    toolId: string;
+    /** One-line label shown on the collapsed chip (past tense when available). */
+    label: string;
+    /** Present-continuous label the tool showed while running, when logged. */
+    invocationLabel?: string;
+    /** Terminal state of the call, when known. */
+    status?: MessageToolStatus;
+    /** Pretty-printed tool arguments (truncated), when logged. */
+    input?: string;
+    /** Result summary / command output / todo list mutation, when logged. */
+    result?: string;
+    /** Error text when the call failed, when logged. */
+    error?: string;
+    /** Icon id the source tool used (codicon name), when logged. */
+    icon?: string;
+    /** ISO timestamp the call started, when logged. */
+    startedAt?: string;
+    /** ISO timestamp the call completed, when logged. */
+    completedAt?: string;
+    /** True when the source tool attached this call to the preceding thinking block. */
+    attachedToThinking?: boolean;
+    /**
+     * True when a payload in this block was shortened by ChatWizard's size caps
+     * (`input` / `result`), i.e. the persisted payload is *not* complete. Surfaced
+     * in the reader's header metadata so truncation is never silent.
+     */
+    truncated?: boolean;
+}
+
+/**
+ * A shell / terminal command the agent executed.
+ *
+ * Promoted from a generic tool block because a command is the one thing the
+ * Commands view exists for: it needs the exact command text, the working
+ * directory, the exit code and a short output summary without re-parsing the
+ * chat artifact. Sources that record exit codes (Copilot terminal
+ * notifications, Cline `tool_result`) fill `exitCode`; the rest leave it
+ * undefined, which the UI renders as `exit ?` rather than a fake success.
+ */
+export interface MessageCommandBlock {
+    kind: 'command';
+    /** The command exactly as it ran. */
+    commandText: string;
+    /** Working directory the command ran in, when logged. */
+    cwd?: string;
+    /** Shell that ran the command (`bash`, `pwsh`, `cmd`, …), when logged. */
+    shell?: string;
+    /** Process exit code from the tool's own completion record, when logged. */
+    exitCode?: number;
+    /** Short stdout/stderr summary the tool captured, when logged. */
+    output?: string;
+    /** Error text when the command failed, when logged. */
+    errorText?: string;
+    /** ISO timestamp the command started, when logged. */
+    startedAt?: string;
+    /** ISO timestamp the command completed, when logged. */
+    completedAt?: string;
+    /** Tool id that ran it (`run_in_terminal`, `run_commands`, `execute_command`, …). */
+    toolId?: string;
+    /** True when the payload was shortened by ChatWizard's size caps. */
+    truncated?: boolean;
+}
+
+/** File-system mutations an agent tool can perform. */
+export type MessageFileEditOperation = 'create' | 'delete' | 'move' | 'rename' | 'mkdir' | 'patch';
+
+/**
+ * A structured file mutation with its raw edit payload.
+ *
+ * The raw `edits` are kept so the Diff Explorer can still render a unified
+ * diff without a second parser: the block is the single record of the change,
+ * and the diff is a projection of it.
+ */
+export interface MessageFileEditBlock {
+    kind: 'fileEdit';
+    operation: MessageFileEditOperation;
+    /** Path of the file the operation touched. */
+    filePath: string;
+    /** Previous path for `move` / `rename`. */
+    oldPath?: string;
+    /** Raw edit payload (line ranges + replacement text), when the tool logged it. */
+    edits?: Array<{ startLine?: number; endLine?: number; text?: string }>;
+    /**
+     * Number of raw edit groups dropped because the block exceeded the
+     * per-block cap (`MAX_EDITS_PER_BLOCK`, design §6.3). Surfaced next to the
+     * line stats so a shortened edit payload never looks complete.
+     */
+    omittedEditGroups?: number;
+    /**
+     * Pre-built unified diff, for tools that hand over a literal patch
+     * (`apply_patch`, `apply_diff`) or a search/replace pair instead of line
+     * ranges. Preferred over `edits` when both are present.
+     */
+    diffText?: string;
+    /** Approximate number of added lines, when derivable. */
+    addedLines?: number;
+    /** Approximate number of removed lines, when derivable. */
+    removedLines?: number;
+    /** Tool id that performed the edit (`copilot_replaceString`, `editor`, …). */
+    toolId?: string;
+    /** True when the payload was shortened by ChatWizard's size caps. */
+    truncated?: boolean;
+}
+
+/** Kinds of non-prose notices a chat source persists alongside the answer. */
+export type MessageNoticeVariant =
+    | 'confirmation'
+    | 'progress'
+    | 'mcp'
+    | 'error'
+    | 'limit'
+    | 'reference'
+    | 'terminal'
+    | 'other';
+
+/**
+ * A notice that is neither prose nor a tool call: request failures ("Timed out
+ * reading request body", 408), agent-loop limits, confirmations, progress tasks
+ * and MCP server startup. Rendered as a collapsed chip.
+ */
+export interface MessageNoticeBlock {
+    kind: 'notice';
+    variant: MessageNoticeVariant;
+    /** Short heading, when the source provided one. */
+    title?: string;
+    text: string;
+    /**
+     * Planner/executor step kind, when the notice *is* a planning step (Cline's
+     * `task_progress` todo list). Such notices project to a `PlannerStepEvent`;
+     * progress chatter without a step type stays a pure UI notice.
+     */
+    stepType?: 'plan' | 'execute' | 'verify' | 'complete' | 'subtask';
+    /** True when the notice text was shortened by ChatWizard's size caps. */
+    truncated?: boolean;
+}
+
 /** A single turn in a conversation */
 export interface Message {
     /** Unique identifier for this message (UUID or derived) */
@@ -30,6 +216,13 @@ export interface Message {
     content: string;
     /** Code blocks extracted from this message */
     codeBlocks: CodeBlock[];
+    /**
+     * Ordered non-flattened content (prose, thinking, tool calls, notices).
+     * When present the reader renders these instead of `content`, so reasoning
+     * and tool activity appear as collapsed chips exactly like the source chat.
+     * Opaque to search/analytics: those keep reading `content`.
+     */
+    blocks?: MessageBlock[];
     /** ISO timestamp string, or undefined if not recorded */
     timestamp?: string;
     /** True when the source JSONL line was skipped due to exceeding the configured size limit */
@@ -354,6 +547,13 @@ export interface CopilotWorkspaceInfo {
     workspaceId: string;
     workspacePath: string;
     storageDir: string;
+    /**
+     * True when `workspacePath` no longer exists on disk (renamed, moved or
+     * deleted folder). Such a workspace is still surfaced — its chats are
+     * readable — instead of being silently dropped, so it can be linked to the
+     * folder that replaced it (see `src/workspace/workspaceLinks.ts`).
+     */
+    missing?: boolean;
 }
 
 /** A unified descriptor covering both Copilot and Claude workspace origins */
@@ -366,6 +566,8 @@ export interface ScopedWorkspace {
     workspacePath: string;
     /** Physical directory containing the session files */
     storageDir: string;
+    /** True when `workspacePath` is gone — the chats are still readable. */
+    missing?: boolean;
 }
 
 /** Descriptor for a discovered Antigravity conversation */

@@ -14,7 +14,42 @@
  *   2 — Feature 51: `removed_turns` table. The upgrade is purely additive —
  *       `_ensureSchema()` re-runs the `CREATE TABLE IF NOT EXISTS` script, so no
  *       cached session data is lost.
- */
+ *   3 — Rename tracking: `workspace_identity` (folder → repository fingerprint)
+ *       and `workspace_alias` (previous folder → current folder). Additive as
+ *       well — existing caches are upgraded in place on activation.
+ *   4 — Message content blocks: `messages.blocks` (JSON). Reasoning, tool calls
+ *       and notices are preserved instead of being flattened away. The column is
+ *       added in place by `_ensureSchema()`'s column migration, so tags,
+ *       bookmarks, notes and folders survive the upgrade.
+ *   5 — Block-budget fix. A message's block list used to be bounded by *dropping
+ *       trailing blocks*, which silently deleted reasoning / tool / edit chips
+ *       from a huge turn (the ChanGem chat stored "111 more payloads omitted").
+ *       Payloads — including the raw edit text nested in `fileEdit.edits` — are
+ *       now shortened first, so every chip survives. `parse_state` is cleared so
+ *       each cached session is re-parsed once and regains its chips.
+ *   6 — Agent-host tool vocabulary. Copilot's agent host writes `powershell`,
+ *       `edit`, `create` and `apply_patch` instead of the VS Code chat ids, so
+ *       its calls were cached as generic `tool` blocks: no `command` /
+ *       `fileEdit` blocks, hence 0 rows in Terminal Commands and the Diff
+ *       Explorer for a whole workspace. `parse_state` is cleared so each cached
+ *       session is re-parsed once with the fixed vocabulary (ids are stable, so
+ *       `agent_events` is upserted, never duplicated).
+ *   7 — Parse invalidation that actually runs. Versions 4–6 relied on clearing
+ *       `parse_state`, which the startup path never consults: the warm start
+ *       skips `buildInitialIndex()` whenever *any* session was restored, and no
+ *       watcher event ever fires for an unchanged file. So a bump changed the
+ *       schema but left every cached `messages.blocks` payload exactly as the
+ *       older parser wrote it — a fixed tool vocabulary never reached the
+ *       Commands view (measured: the Selling agent-host chat kept 936 anonymous
+ *       `tool` blocks, 0 command events, 0 diffs). `sessions.parse_version` now
+ *       records which parser produced a row's blocks, and `loadAll` refuses to
+ *       restore rows stamped by another version — they are left out of the
+ *       index, so the cold scan and the warm-start reconciliation both see them
+ *       as "on disk but not indexed" and re-parse them once. Being per row (not
+ *       per database) keeps the invalidation honest for every workspace scope,
+ *       not just the first window to start. Event ids are stable, so the
+ *       re-projection upserts over the stale `agent_events` rows.
+ * */
 
 /** Current schema version. */
-export const CACHE_SCHEMA_VERSION = 2;
+export const CACHE_SCHEMA_VERSION = 7;

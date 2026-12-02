@@ -22,8 +22,39 @@
 
 import * as fs from 'fs';
 import * as path from 'path';
-import { CodeBlock, Message, ParseResult, Session } from '../types/index';
+import {
+    CodeBlock,
+    Message,
+    MessageBlock,
+    MessageCommandBlock,
+    MessageFileEditBlock,
+    ParseResult,
+    Session,
+} from '../types/index';
 import { extractCodeBlocks } from './copilot';
+import {
+    capOutput,
+    classifyAgentTool,
+    extractCommands,
+    extractContent,
+    extractCwd,
+    extractFileEditPath,
+    extractPatch,
+    extractSearchReplace,
+    extractShell,
+    fileOperationOf,
+    resultToText,
+} from './agentToolMapping';
+import {
+    buildSearchReplaceDiff,
+    countPatchLines,
+    countSearchReplaceLines,
+} from '../logs/diffText';
+import { capMessageBlocks, capPayload } from './blockPayload';
+import { getCopilotAgentHostTitle } from '../readers/copilotAgentHostDb';
+
+/** Cap on the stdout/stderr summary attached to a command block. */
+const MAX_OUTPUT_CHARS = 4_000;
 
 /** Maximum transcript size (bytes) read in one go. */
 const MAX_FILE_BYTES = 50 * 1024 * 1024; // 50 MB
@@ -249,6 +280,82 @@ function firstLine(text: string): string {
 }
 
 /**
+ * Reads the raw `workspace.yaml` metadata of an agent-host session.
+ *
+ * Returns an empty object when the file is missing or unreadable — a chat
+ * started seconds ago may only have its transcript.
+ *
+ * @param sessionDir Absolute path of `…/session-state/<sessionId>`.
+ */
+export function readCopilotAgentWorkspaceMeta(sessionDir: string): Record<string, string> {
+    try {
+        return parseCopilotAgentWorkspaceYaml(
+            fs.readFileSync(path.join(sessionDir, 'workspace.yaml'), 'utf8')
+        );
+    } catch {
+        return {};
+    }
+}
+
+/**
+ * The chat title carried by `workspace.yaml`, or `undefined` when it has none.
+ *
+ * Copilot writes the *first prompt* here (`name`) and only rewrites it on older
+ * builds, so this is the second-ranked carrier: the VS Code agent-host database
+ * is where a rename actually lands today (see `copilotAgentSourceTitle`).
+ * Exported so the live/warm-start title refresh uses the exact rule this parser
+ * applies and cannot drift from it.
+ */
+export function copilotAgentTitleFromMeta(meta: Record<string, string>): string | undefined {
+    const title = firstLine(meta['name'] ?? '');
+    return title.length > 0 ? title : undefined;
+}
+
+/**
+ * The title a Copilot agent-host session is *shown with*, without parsing the
+ * transcript.
+ *
+ * Two carriers, in priority order:
+ *
+ *   1. the VS Code agent-host database (`globalStorage/agent-host.db`) — the
+ *      title the Copilot chat list shows, and **the only place a rename lands**:
+ *      renaming a chat rewrites neither `workspace.yaml` nor `events.jsonl`;
+ *   2. `workspace.yaml`'s `name` — the first prompt; authoritative only on
+ *      builds that predate the agent-host database (or when the database has no
+ *      row for this chat yet).
+ *
+ * `undefined` means "the transcript decides" — the caller falls back to the
+ * first user message, which is what a chat without either carrier shows.
+ *
+ * Both the parser and the watcher's title refresh go through this function, so
+ * the two can never disagree (a disagreement shows up as a phantom rename).
+ */
+export function copilotAgentSourceTitle(
+    sessionId: string,
+    meta: Record<string, string>
+): string | undefined {
+    const hostTitle = getCopilotAgentHostTitle(sessionId);
+    if (hostTitle) {
+        const normalized = firstLine(hostTitle);
+        if (normalized.length > 0) { return normalized; }
+    }
+    return copilotAgentTitleFromMeta(meta);
+}
+
+/**
+ * `copilotAgentSourceTitle` for a session directory: reads the ~300-byte
+ * `workspace.yaml` and consults the (already primed) agent-host title cache.
+ *
+ * @param sessionDir Absolute path of `…/session-state/<sessionId>`.
+ */
+export function readCopilotAgentSourceTitle(sessionDir: string): string | undefined {
+    return copilotAgentSourceTitle(
+        path.basename(sessionDir),
+        readCopilotAgentWorkspaceMeta(sessionDir)
+    );
+}
+
+/**
  * Normalizes a `content` value: Copilot writes a plain string today, but a
  * future/other producer may send the multimodal `[{type:'text', text}]` array
  * shape (as Cline 4.x does) — accept both.
@@ -264,7 +371,115 @@ function contentToText(value: unknown): string {
 }
 
 /**
+ * Blocks for one agent-host tool invocation.
+ *
+ * `events.jsonl` names tools the same way Cline 4.x does (`run_in_terminal`,
+ * `create_file`, …), so the shared vocabulary decides the block kind — exactly
+ * once, for both the reader and the Commands view.
+ */
+function blocksFromInvocation(
+    toolName: string,
+    input: unknown,
+    cwd?: string
+): MessageBlock[] {
+    const kind = classifyAgentTool(toolName);
+    const blocks: MessageBlock[] = [];
+
+    if (kind === 'command') {
+        const commandCwd = extractCwd(input) ?? cwd;
+        const shell = extractShell(input);
+        for (const commandText of extractCommands(input)) {
+            const block: MessageCommandBlock = { kind: 'command', commandText, toolId: toolName };
+            if (commandCwd) { block.cwd = commandCwd; }
+            if (shell) { block.shell = shell; }
+            blocks.push(block);
+        }
+        return blocks;
+    }
+
+    if (kind === 'fileOp' || kind === 'diff') {
+        // A patch-only call (`apply_patch` with `*** Begin Patch` as its whole
+        // argument) names its target inside the patch, not in an argument.
+        const filePath = extractFileEditPath(input) ?? '(unknown)';
+        const operation = kind === 'diff' ? 'patch' : fileOperationOf(toolName);
+        const block: MessageFileEditBlock = {
+            kind: 'fileEdit',
+            operation,
+            filePath,
+            toolId: toolName,
+        };
+        const payload = extractPatch(input);
+        if (payload) {
+            block.diffText = payload;
+            const counts = countPatchLines(payload);
+            block.addedLines = counts.added;
+            block.removedLines = counts.removed;
+        } else {
+            const searchReplace = extractSearchReplace(input);
+            if (searchReplace && (searchReplace.search.length > 0 || searchReplace.replace.length > 0)) {
+                block.diffText = buildSearchReplaceDiff(filePath, searchReplace.search, searchReplace.replace);
+                const counts = countSearchReplaceLines(searchReplace.search, searchReplace.replace);
+                block.addedLines = counts.added;
+                block.removedLines = counts.removed;
+            }
+        }
+        // A whole-file create has no pre-image to diff, but its size is worth
+        // showing on the chip (`✎ Created notes.md +42`).
+        if (operation === 'create' && block.addedLines === undefined) {
+            const content = extractContent(input);
+            if (content) {
+                block.addedLines = content.split('\n').length;
+                block.removedLines = 0;
+            }
+        }
+        blocks.push(block);
+        return blocks;
+    }
+
+    const args = input !== null && typeof input === 'object' && !Array.isArray(input)
+        ? input as Record<string, unknown>
+        : undefined;
+    let pretty: string | undefined;
+    try {
+        pretty = args ? JSON.stringify(args, null, 2) : undefined;
+    } catch {
+        pretty = undefined;
+    }
+    const capped = capPayload(pretty);
+    const block: MessageBlock = { kind: 'tool', toolId: toolName, label: toolName };
+    if (capped.text) {
+        (block as { input?: string }).input = capped.text;
+        if (capped.truncated) { (block as { truncated?: boolean }).truncated = true; }
+    }
+    blocks.push(block);
+    return blocks;
+}
+
+/** Attach a `tool.execution_complete` outcome to the blocks it produced. */
+function applyCompletion(blocks: MessageBlock[], success: boolean | undefined, output: string | undefined): void {
+    const commands = blocks.filter((block): block is MessageCommandBlock => block.kind === 'command');
+    for (const command of commands) {
+        if (success !== undefined) { command.exitCode = success ? 0 : 1; }
+        if (output) {
+            if (success === false) { command.errorText = command.errorText ?? output; }
+            else { command.output = command.output ?? output; }
+        }
+    }
+    if (commands.length > 0) { return; }
+    for (const block of blocks) {
+        if (block.kind !== 'tool') { continue; }
+        if (success !== undefined) { block.status = success ? 'ok' : 'error'; }
+        if (output) {
+            if (success === false) { block.error = block.error ?? output; }
+            else { block.result = block.result ?? output; }
+        }
+    }
+}
+/**
  * Reads a Copilot agent-host session directory and returns a `ParseResult`.
+
+
+
  *
  * @param sessionDir  Absolute path of `…/session-state/<sessionId>`.
  * @param workspaceId Optional workspace id (defaults to the session's cwd).
@@ -273,15 +488,11 @@ export function parseCopilotAgentSession(sessionDir: string, workspaceId?: strin
     const errors: string[] = [];
     const sessionId = path.basename(sessionDir);
     const eventsFile = path.join(sessionDir, 'events.jsonl');
-    const workspaceFile = path.join(sessionDir, 'workspace.yaml');
 
     // ── workspace.yaml (optional) ────────────────────────────────────────────
-    let meta: Record<string, string> = {};
-    try {
-        meta = parseCopilotAgentWorkspaceYaml(fs.readFileSync(workspaceFile, 'utf8'));
-    } catch {
-        // Optional — a session started seconds ago may not have it yet.
-    }
+    // Absent for a session started seconds ago; never fatal. This is also the
+    // only place a chat *rename* is recorded (see `copilotAgentTitleFromMeta`).
+    const meta: Record<string, string> = readCopilotAgentWorkspaceMeta(sessionDir);
 
     const emptySession = (): Session => ({
         id: sessionId,
@@ -318,6 +529,33 @@ export function parseCopilotAgentSession(sessionDir: string, workspaceId?: strin
     let firstTs: string | undefined;
     let lastTs: string | undefined;
 
+    /** `toolCallId` → the blocks that invocation produced (for the completion). */
+    const blocksByCallId = new Map<string, MessageBlock[]>();
+    /** The assistant message currently receiving tool activity. */
+    let currentAssistant: Message | undefined;
+
+    const ensureAssistant = (timestamp: string | undefined): Message => {
+        if (currentAssistant) { return currentAssistant; }
+        const messageIndex = messages.length;
+        const message: Message = {
+            id: `${sessionId}-${messageIndex}`,
+            role: 'assistant',
+            content: '',
+            blocks: [],
+            codeBlocks: [] as CodeBlock[],
+            timestamp,
+        };
+        messages.push(message);
+        currentAssistant = message;
+        return message;
+    };
+
+    const appendBlocks = (produced: MessageBlock[], timestamp: string | undefined): void => {
+        if (produced.length === 0) { return; }
+        const target = ensureAssistant(timestamp);
+        target.blocks = [...(target.blocks ?? []), ...produced];
+    };
+
     const lines = raw.split('\n');
     for (let i = 0; i < lines.length && i < MAX_EVENTS; i++) {
         const line = lines[i].trim();
@@ -353,6 +591,9 @@ export function parseCopilotAgentSession(sessionDir: string, workspaceId?: strin
             case 'user.message': {
                 const content = stripCopilotAgentPreamble(contentToText(data['content']));
                 if (!content) { break; }
+                // A real prompt closes the previous assistant turn: later tool
+                // activity belongs to the reply that follows this prompt.
+                currentAssistant = undefined;
                 const messageIndex = messages.length;
                 messages.push({
                     id: `${sessionId}-${messageIndex}`,
@@ -365,16 +606,57 @@ export function parseCopilotAgentSession(sessionDir: string, workspaceId?: strin
             }
             case 'assistant.message': {
                 const content = contentToText(data['content']).trim();
-                // Tool-only turns carry no text — skip them (same as Copilot/Claude).
-                if (!content) { break; }
+                const requests = Array.isArray(data['toolRequests'])
+                    ? data['toolRequests'] as Array<Record<string, unknown>>
+                    : [];
+
+                const blocks: MessageBlock[] = [];
+                if (content) { blocks.push({ kind: 'text', text: content }); }
+                for (const request of requests) {
+                    const toolName = typeof request['name'] === 'string' ? request['name'] : '';
+                    if (!toolName) { continue; }
+                    const produced = blocksFromInvocation(toolName, request['arguments'], meta['cwd'] || meta['git_root'] || cwd);
+                    blocks.push(...produced);
+                    const callId = typeof request['toolCallId'] === 'string' ? request['toolCallId'] : undefined;
+                    if (callId) { blocksByCallId.set(callId, produced); }
+                }
+
+                // Tool-only turns carry no text, but they exist and the Commands
+                // view numbers messages by this array — so they are kept.
+                if (blocks.length === 0) { break; }
                 const messageIndex = messages.length;
-                messages.push({
+                const message: Message = {
                     id: `${sessionId}-${messageIndex}`,
                     role: 'assistant',
                     content,
+                    blocks: capMessageBlocks(blocks),
                     codeBlocks: extractCodeBlocks(content, sessionId, messageIndex),
                     timestamp: event.timestamp,
-                });
+                };
+                messages.push(message);
+                currentAssistant = message;
+                break;
+            }
+            case 'tool.execution_start': {
+                const toolName = typeof data['toolName'] === 'string' ? data['toolName'] : '';
+                if (!toolName) { break; }
+                const produced = blocksFromInvocation(toolName, data['arguments'], meta['cwd'] || meta['git_root'] || cwd);
+                const callId = typeof data['toolCallId'] === 'string' ? data['toolCallId'] : undefined;
+                if (callId) {
+                    if (blocksByCallId.has(callId)) { break; }
+                    blocksByCallId.set(callId, produced);
+                }
+                appendBlocks(produced, event.timestamp);
+                break;
+            }
+            case 'tool.execution_complete': {
+                const callId = typeof data['toolCallId'] === 'string' ? data['toolCallId'] : undefined;
+                const produced = callId ? blocksByCallId.get(callId) : undefined;
+                if (produced) {
+                    const success = typeof data['success'] === 'boolean' ? data['success'] : undefined;
+                    const output = capOutput(resultToText(data['result']), MAX_OUTPUT_CHARS);
+                    applyCompletion(produced, success, output);
+                }
                 break;
             }
             default:
@@ -388,9 +670,12 @@ export function parseCopilotAgentSession(sessionDir: string, workspaceId?: strin
 
     const workspacePath = meta['cwd'] || meta['git_root'] || cwd;
     const firstUser = messages.find(m => m.role === 'user')?.content ?? '';
-    // `name` may be a whole multi-line prompt (block scalar / escaped \r\n);
-    // the chat's title is its first line. Never surface the raw `|-` marker.
-    const title = firstLine(meta['name'] ?? '') || firstLine(firstUser) || 'Untitled Session';
+    // Title rule, in one place (see `copilotAgentSourceTitle`): the title the
+    // Copilot chat list shows (agent-host DB — the only carrier a *rename*
+    // updates), else `workspace.yaml`'s `name` (possibly a whole multi-line
+    // prompt — block scalar or escaped \r\n — of which only the first line is
+    // the title; never surface the raw `|-` marker), else the first user turn.
+    const title = copilotAgentSourceTitle(sessionId, meta) ?? (firstLine(firstUser) || 'Untitled Session');
 
     let createdAt = meta['created_at'] || firstTs;
     let updatedAt = meta['updated_at'] || lastTs;

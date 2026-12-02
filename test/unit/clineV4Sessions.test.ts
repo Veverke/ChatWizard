@@ -94,7 +94,8 @@ const FULL_TRANSCRIPT = {
             ],
         },
         {
-            // thinking-only / tool-only turn → must not become a message
+            // tool-only turn → no prose, but it *does* become a chip-only message
+            // (Phase B: the reader shows the command it ran).
             id: 'm3',
             role: 'assistant',
             ts: 1794419390000,
@@ -190,20 +191,29 @@ suite('Cline 4.x — parseClineV4Session', () => {
         assert.strictEqual(session.updatedAt, '2026-11-11T18:48:21.384Z');
     });
 
-    test('keeps only visible text: strips the <user_input> wrapper, drops thinking/tool-only turns', async () => {
+    test('strips the <user_input> wrapper and keeps tool-only turns as chip-only messages', async () => {
         const dir = writeSession(root, SESSION_ID, FULL_META, FULL_TRANSCRIPT);
 
         const { session } = await parseClineV4Session(dir);
 
-        assert.deepStrictEqual(session.messages.map(m => m.role), ['user', 'assistant', 'user']);
+        // Phase B: a turn that only called a tool used to be dropped, which is the
+        // same failure mode that hid 529 turns of a Cline chat from the reader. It
+        // now survives as a chip-only assistant message (content stays empty).
+        assert.deepStrictEqual(session.messages.map(m => m.role), ['user', 'assistant', 'assistant', 'user']);
         assert.strictEqual(session.messages[0].content, 'Fix the panels');
         assert.ok(session.messages[1].content.startsWith('Here is a fix:'));
         assert.ok(!session.messages[1].content.includes('internal chain of thought'),
             'thinking must not leak into the reader');
-        assert.strictEqual(session.messages[2].content, 'And also check the docs');
+        assert.strictEqual(session.messages[2].content, '', 'a tool-only turn has no prose');
+        const command = (session.messages[2].blocks ?? [])
+            .find(block => block.kind === 'command') as { commandText: string; toolId?: string } | undefined;
+        assert.ok(command, 'the tool-only turn carries its command block');
+        assert.strictEqual(command.commandText, 'npm test');
+        assert.strictEqual(command.toolId, 'run_commands');
+        assert.strictEqual(session.messages[3].content, 'And also check the docs');
         assert.strictEqual(session.messages[0].timestamp, new Date(1794419388263).toISOString());
         assert.deepStrictEqual(session.messages.map(m => m.id), [
-            `${SESSION_ID}-0`, `${SESSION_ID}-1`, `${SESSION_ID}-2`,
+            `${SESSION_ID}-0`, `${SESSION_ID}-1`, `${SESSION_ID}-2`, `${SESSION_ID}-3`,
         ]);
         assert.strictEqual(session.messages[1].codeBlocks.length, 1, 'fenced code blocks are extracted');
         assert.strictEqual(session.messages[1].codeBlocks[0].language, 'typescript');

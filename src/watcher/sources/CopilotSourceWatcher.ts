@@ -13,10 +13,31 @@ import {
     getWorkspaceStorageRoots,
 } from '../../readers/copilotWorkspace';
 import { parseCopilotSession } from '../../parsers/copilot';
+import { BlockPayloadLimits, DEFAULT_MAX_BLOCK_PAYLOAD_CHARS } from '../../parsers/copilotBlocks';
 
 export class CopilotSourceWatcher implements ISourceWatcher {
     readonly sourceId = 'copilot';
     private readonly _deps: SourceWatcherDeps;
+
+    /**
+     * Payload caps for block capture, from `chatwizard.maxBlockPayloadChars`.
+     * Read per parse pass so a settings change applies without a reload; falls back
+     * to the parser default when the extension host is unavailable (tests/scripts).
+     */
+    private static _blockLimits(): BlockPayloadLimits {
+        try {
+            const configured = vscode.workspace
+                .getConfiguration('chatwizard')
+                .get<number>('maxBlockPayloadChars');
+            return {
+                maxBlockPayloadChars: typeof configured === 'number'
+                    ? configured
+                    : DEFAULT_MAX_BLOCK_PAYLOAD_CHARS,
+            };
+        } catch {
+            return { maxBlockPayloadChars: DEFAULT_MAX_BLOCK_PAYLOAD_CHARS };
+        }
+    }
     private _disposables: vscode.Disposable[] = [];
     private _nodeWatchers: fs.FSWatcher[] = [];
     private _debounceMap = new Map<string, ReturnType<typeof setTimeout>>();
@@ -49,6 +70,7 @@ export class CopilotSourceWatcher implements ISourceWatcher {
             const wsResults = await Promise.all(workspaces.map(async (workspace, idx) => {
                 const files = fileListsPerWorkspace[idx];
                 const wsSessions: Session[] = [];
+                const limits = CopilotSourceWatcher._blockLimits();
                 const resolvedBase = await fs.promises.realpath(workspace.storageDir).catch(() => workspace.storageDir);
                 for (const filePath of files) {
                     try {
@@ -65,7 +87,7 @@ export class CopilotSourceWatcher implements ISourceWatcher {
                         continue;
                     }
                     try {
-                        const result = parseCopilotSession(filePath, workspace.workspaceId, workspace.workspacePath);
+                        const result = parseCopilotSession(filePath, workspace.workspaceId, workspace.workspacePath, limits);
                         if (result.session.messages.length > 0) { wsSessions.push(result.session); }
                     } catch { /* skip malformed */ }
                     current++;
@@ -148,7 +170,7 @@ export class CopilotSourceWatcher implements ISourceWatcher {
     private _onFileChanged(filePath: string, wsId: string, wsPath: string | undefined): void {
         const { index, channel } = this._deps;
         try {
-            const result = parseCopilotSession(filePath, wsId, wsPath);
+            const result = parseCopilotSession(filePath, wsId, wsPath, CopilotSourceWatcher._blockLimits());
             if (result.session.messages.length > 0) {
                 index.upsert(result.session);
                 channel.appendLine(`[live] copilot upserted ${result.session.id}`);

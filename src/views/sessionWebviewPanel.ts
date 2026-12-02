@@ -16,8 +16,7 @@ import {
     markdownToHtml,
 } from './sessionRenderer';
 import { buildEntityTypeGroups } from './sessionEntities';
-import { buildCommandChipHtml } from './sessionCommandChips';
-import type { LogEvent, LogEventFilter } from '../logs/types';
+import { countTruncatedBlocks, isVisibleMessage, sessionRenderSignature } from '../utils/messageBlocks';
 
 // ── Streaming constants ───────────────────────────────────────────────────────
 const INITIAL_WINDOW = 50;   // messages shown in initial render
@@ -38,6 +37,14 @@ interface PanelMsgState {
     session:          Session;
     visibleMessages:  VisibleMessage[];
     renderedMessages: (string | null)[]; // null = not yet rendered
+    /**
+     * Fingerprint of what this panel currently renders
+     * (`sessionRenderSignature`). A re-parse that adds blocks — the block pass,
+     * a changed payload cap, a re-projection — leaves `session.updatedAt`
+     * untouched, so the signature is what tells a re-render apart from a
+     * no-op `refreshSession()` (see `refreshSession`).
+     */
+    renderSignature:  string;
     windowStart:      number;            // first index currently in webview
     windowEnd:        number;            // exclusive end currently in webview
     streamVersion:    number;            // bumped to abort stale streams
@@ -49,20 +56,7 @@ interface PanelMsgState {
     status?:          string;
     bookmarks?:       SessionBookmark[];
     annotations?:     import('../types/index').MessageAnnotation[];
-    /**
-     * Per-response **Commands** chips: assistant `origIdx` → rendered HTML.
-     * Rebuilt from the watch-logs store on every render and on
-     * `refreshCommandChips()` (harvesters ingest while a panel is open).
-     */
-    commandChips:     Map<number, string>;
-    /** Events behind `commandChips`, kept so a chip row can open its details. */
-    logEvents:        LogEvent[];
     panel:            vscode.WebviewPanel;
-}
-
-/** Narrow view of `LogService` used by the reader (keeps tests host-free). */
-interface SessionLogEventSource {
-    getEvents(filter?: LogEventFilter): LogEvent[];
 }
 
 export class SessionWebviewPanel {
@@ -90,6 +84,99 @@ export class SessionWebviewPanel {
         SessionWebviewPanel._renderCache.set(key, value);
     }
 
+    /**
+     * Cache key of a session's rendered-HTML array.
+     *
+     * `updatedAt` alone is not enough: it is derived from the transcript's own
+     * timestamps, so a **re-parse** that adds information the earlier parse did
+     * not have (the block pass that fills `messages[].blocks`, a changed
+     * `chatwizard.maxBlockPayloadChars`, a re-projection after the execution
+     * pipeline cutover) leaves it byte-identical. Keying on `updatedAt` then
+     * served the pre-upgrade, prose-only HTML forever — even on reopen, because
+     * the entry never expired. `sessionRenderSignature` closes that hole and is
+     * the same value `refreshSession()` compares to decide whether an open
+     * reader must re-render.
+     */
+    static _renderCacheKey(session: Session): string {
+        return `${session.id}::${session.updatedAt}::${sessionRenderSignature(session)}`;
+    }
+
+    /**
+     * Retires every cached render of a session.
+     * Called when a session's signature changed: the old HTML can never be
+     * correct again, and keeping it would only consume the LRU budget.
+     */
+    static _renderCacheForget(sessionId: string): void {
+        const prefix = `${sessionId}::`;
+        for (const key of [...SessionWebviewPanel._renderCache.keys()]) {
+            if (key.startsWith(prefix)) { SessionWebviewPanel._renderCache.delete(key); }
+        }
+    }
+
+    /**
+     * The messages the reader shows, in order, each keeping its original index
+     * (`origIdx`) so bookmarks / annotations / code blocks stay aligned.
+     *
+     * A turn may have no prose but still carry reasoning / tool-call chips
+     * (aborted runs) — those must stay visible. `isVisibleMessage` is the one
+     * rule, shared by `show()`, `refreshSession()` and `_rerender()`.
+     */
+    static _visibleMessagesOf(session: Session): VisibleMessage[] {
+        return session.messages
+            .map((msg, origIdx) => ({
+                msg,
+                origIdx,
+                nextRemoved: session.messages[origIdx + 1]?.removed === true,
+            }))
+            .filter(({ msg }) => isVisibleMessage(msg));
+    }
+
+    /**
+     * Re-renders an **open** reader after its session was re-parsed.
+     *
+     * Wired to the session index's typed `upsert`/`batch` events, so a chat that
+     * gained blocks while it was already on screen shows its reasoning / tool /
+     * edit chips without a window reload. When the signature did not change
+     * (a retitle, a bookmark, a tag) nothing is posted, so live indexing stays
+     * free of re-renders.
+     */
+    static refreshSession(session: Session): void {
+        const state = SessionWebviewPanel._panelState.get(session.id);
+        if (!state) { return; }   // no reader open — the cache key covers the next open
+
+        const signature = sessionRenderSignature(session);
+        if (signature === state.renderSignature) {
+            // Same rendered content: adopt the newer object (new title, new
+            // blocks-less metadata) without disturbing the transcript.
+            state.session = session;
+            return;
+        }
+
+        const visibleMessages = SessionWebviewPanel._visibleMessagesOf(session);
+        state.session = session;
+        state.visibleMessages = visibleMessages;
+        state.renderedMessages = new Array<string | null>(visibleMessages.length).fill(null);
+        state.renderSignature = signature;
+        state.windowStart = 0;
+        state.windowEnd = Math.min(INITIAL_WINDOW, visibleMessages.length);
+        state.streamVersion += 1;
+
+        SessionWebviewPanel._renderCacheForget(session.id);
+        SessionWebviewPanel._renderCacheSet(
+            SessionWebviewPanel._renderCacheKey(session), state.renderedMessages
+        );
+
+        const config = vscode.workspace.getConfiguration('chatwizard');
+        const userColor = config.get<string>('userMessageColor', '#007acc') || '#007acc';
+        void SessionWebviewPanel._startStream(
+            session.id,
+            state.streamVersion,
+            userColor,
+            undefined,
+            { targetMsgIdx: null, targetBlockIdx: null, highlightColor: null, shouldScroll: false }
+        );
+    }
+
     /** Per-panel window / streaming state */
     static readonly _panelState = new Map<string, PanelMsgState>();
 
@@ -114,20 +201,13 @@ export class SessionWebviewPanel {
     static _onSessionMutated: ((session: Session) => void) | undefined;
 
     /**
-     * Normalized agent-execution log store, set from `extension.ts`.
-     *
-     * When present, every response whose turn ran commands / tool calls gets a
-     * collapsed **Commands** chip built by `sessionCommandChips.ts`. When
-     * absent (no persistent store, tests) the reader simply renders no chips.
+     * Reveals a session's backing file — or, for an archived session, the
+     * ChatWizard archive copy — in the OS file explorer, with that file
+     * selected. Wired from `extension.ts` to the same archive-aware handler
+     * the Sessions tree's "Reveal in Explorer" command uses.
      */
-    static _logService: SessionLogEventSource | undefined;
-
-    /**
-     * Opens the clicked chip row's event in the Commands detail webview (or
-     * the visual diff editor). Wired from `extension.ts` to the same handler
-     * the Commands tree uses.
-     */
-    static _onOpenLogEvent: ((event: LogEvent) => void) | undefined;
+    static _revealSessionFile:
+        ((sessionId: string, filePath: string, archived: boolean) => void | Promise<void>) | undefined;
 
     // ── Public entry point ────────────────────────────────────────────────────
 
@@ -161,13 +241,10 @@ export class SessionWebviewPanel {
         // Compute visible messages (non-empty content, minus turns the user
         // removed — Feature 51). `origIdx` keeps pointing at the original index
         // so bookmarks / annotations / code blocks stay aligned.
-        const visibleMessages: VisibleMessage[] = session.messages
-            .map((msg, origIdx) => ({
-                msg,
-                origIdx,
-                nextRemoved: session.messages[origIdx + 1]?.removed === true,
-            }))
-            .filter(({ msg }) => !msg.removed && (msg.content.trim() !== '' || !!msg.skipped));
+        // A turn may have no prose but still carry reasoning / tool-call chips
+        // (aborted runs) — those must stay visible. `isVisibleMessage` is the one
+        // rule, shared with `_rerender`.
+        const visibleMessages: VisibleMessage[] = SessionWebviewPanel._visibleMessagesOf(session);
 
         const total     = visibleMessages.length;
         const initialSz = INITIAL_WINDOW;
@@ -185,10 +262,16 @@ export class SessionWebviewPanel {
             }
         }
 
-        // Render cache keyed on sessionId + updatedAt
-        const cacheKey = `${session.id}::${session.updatedAt}`;
+        // Render cache keyed on the session id, its content timestamp **and** a
+        // signature of what is actually rendered: a re-parse that adds blocks (or
+        // changes their payloads) cannot move `updatedAt`, and reusing the old
+        // HTML would keep the pre-upgrade, prose-only transcript on screen.
+        const renderSignature = sessionRenderSignature(session);
+        const cacheKey = SessionWebviewPanel._renderCacheKey(session);
         let renderedMessages = SessionWebviewPanel._renderCache.get(cacheKey);
         if (!renderedMessages) {
+            // The key changed, so every older render of this session is dead weight.
+            SessionWebviewPanel._renderCacheForget(session.id);
             renderedMessages = new Array<string | null>(total).fill(null);
             SessionWebviewPanel._renderCacheSet(cacheKey, renderedMessages);
         }
@@ -202,11 +285,6 @@ export class SessionWebviewPanel {
 
         const initialWindowEnd = Math.min(windowStart + initialSz, total);
 
-        // Per-response Commands chips — built from the watch-logs store. Chips
-        // are attached outside the rendered-message cache so live harvesting
-        // can refresh them without re-rendering the transcript.
-        const { commandChips, logEvents } = SessionWebviewPanel._buildCommandChips(session);
-
         // ── Re-use existing panel ─────────────────────────────────────────────
         const existing = SessionWebviewPanel._panels.get(session.id);
         if (existing) {
@@ -215,10 +293,10 @@ export class SessionWebviewPanel {
             const newVersion = (prev?.streamVersion ?? 0) + 1;
             SessionWebviewPanel._panelState.set(session.id, {
                 session, visibleMessages, renderedMessages,
+                renderSignature,
                 windowStart, windowEnd: initialWindowEnd,
                 streamVersion: newVersion,
                 assistantLabel, tags, entities, summary, status, bookmarks, annotations, panel: existing,
-                commandChips, logEvents,
             });
             void SessionWebviewPanel._startStream(
                 session.id, newVersion, userColor, searchTerm, scrollInit, highlightContainer
@@ -237,11 +315,11 @@ export class SessionWebviewPanel {
 
         SessionWebviewPanel._panelState.set(session.id, {
             session, visibleMessages, renderedMessages,
+            renderSignature,
             windowStart, windowEnd: initialWindowEnd,
             streamVersion: 0,
                 assistantLabel, tags, entities, summary, panel,
             status, bookmarks, annotations,
-            commandChips, logEvents,
         });
         SessionWebviewPanel._panels.set(session.id, panel);
 
@@ -270,6 +348,12 @@ export class SessionWebviewPanel {
                     const errMsg = `[ChatWizard] Webview IIFE error for session ${session.id}: ${(msg as any).message}`;
                     SessionWebviewPanel._channel?.appendLine(errMsg);
                     console.error(errMsg);
+                } else if ((msg as any).type === 'openSetting' && (msg as any).key) {
+                    // Jump to a specific ChatWizard setting (payload caps, …).
+                    void vscode.commands.executeCommand(
+                        'workbench.action.openSettings',
+                        String((msg as any).key)
+                    );
                 } else if (msg.type === 'revealInTree') {
                     void vscode.commands.executeCommand('chatwizard.revealInSessionsTree', session.id);
                 } else if ((msg as any).type === 'bookmarkMessage') {
@@ -284,15 +368,10 @@ export class SessionWebviewPanel {
                 } else if ((msg as any).type === 'removeTurn') {
                     const m = msg as any;
                     void SessionWebviewPanel._removeTurn(session.id, m.messageIndex as number);
-                } else if ((msg as any).type === 'openLogEvent') {
-                    // A row inside a response's Commands chip — open the same
-                    // detail surface the Commands view uses for that event.
-                    const m = msg as any;
-                    const state = SessionWebviewPanel._panelState.get(session.id);
-                    const event = state?.logEvents.find((entry) => entry.id === m.eventId);
-                    if (event) { SessionWebviewPanel._onOpenLogEvent?.(event); }
                 } else if ((msg as any).type === 'openOriginalConversation') {
                     void SessionWebviewPanel._openOriginalConversation(session.id);
+                } else if ((msg as any).type === 'revealInExplorer') {
+                    void SessionWebviewPanel._revealInExplorer(session.id);
                 }
             },
             undefined,
@@ -351,14 +430,13 @@ export class SessionWebviewPanel {
         if (!state || state.streamVersion !== myVersion) { return; }
 
         const { visibleMessages, renderedMessages, windowStart, assistantLabel, panel, session } = state;
-        const commandChips = state.commandChips;
         const total      = visibleMessages.length;
         const windowEnd  = state.windowEnd;   // already capped at windowStart + initialSz
 
         // ── First chunk: rendered synchronously so first content appears immediately ──
         const firstEnd = Math.min(windowStart + CHUNK_SIZE, windowEnd);
         const firstHtml = SessionWebviewPanel._renderChunk(
-            visibleMessages, renderedMessages, windowStart, firstEnd, assistantLabel, true, commandChips
+            visibleMessages, renderedMessages, windowStart, firstEnd, assistantLabel, true
         );
         state.windowStart = windowStart;
         state.windowEnd   = firstEnd;
@@ -381,6 +459,9 @@ export class SessionWebviewPanel {
             // Feature 51 — how many turns the user removed + whether removal is
             // available at all (it needs the SQLite chat DB to persist).
             removedTurnCount: session.messages.filter(m => m.removed === true).length,
+            // Blocks whose payload was shortened by ChatWizard's size caps — shown in
+            // the header so a truncated parse is never silent.
+            truncatedBlockCount: countTruncatedBlocks(session.messages),
             canRemove:        !!SessionWebviewPanel._cacheStore,
             createdAt:        session.createdAt,
             model:            friendlyModelName(session.model),
@@ -413,7 +494,7 @@ export class SessionWebviewPanel {
 
             const chunkEnd  = Math.min(cursor + CHUNK_SIZE, windowEnd);
             const chunkHtml = SessionWebviewPanel._renderChunk(
-                visibleMessages, renderedMessages, cursor, chunkEnd, assistantLabel, false, commandChips
+                visibleMessages, renderedMessages, cursor, chunkEnd, assistantLabel, false
             );
             state.windowEnd = chunkEnd;
             void panel.webview.postMessage({
@@ -476,8 +557,7 @@ export class SessionWebviewPanel {
         if (state.windowEnd < total) {
             const newEnd    = Math.min(total, state.windowEnd + CHUNK_SIZE);
             const chunkHtml = SessionWebviewPanel._renderChunk(
-                visibleMessages, renderedMessages, state.windowEnd, newEnd, assistantLabel, false,
-                state.commandChips
+                visibleMessages, renderedMessages, state.windowEnd, newEnd, assistantLabel, false
             );
             state.windowEnd = newEnd;
             void panel.webview.postMessage({
@@ -522,8 +602,7 @@ export class SessionWebviewPanel {
 
             const newEnd    = Math.min(total, st.windowEnd + CHUNK_SIZE);
             const chunkHtml = SessionWebviewPanel._renderChunk(
-                visibleMessages, renderedMessages, st.windowEnd, newEnd, assistantLabel, false,
-                st.commandChips
+                visibleMessages, renderedMessages, st.windowEnd, newEnd, assistantLabel, false
             );
             st.windowEnd = newEnd;
             const hasMore = newEnd < total;
@@ -553,75 +632,16 @@ export class SessionWebviewPanel {
         }
     }
 
-    // ── Per-response Commands chips ───────────────────────────────────────────
-
-    /**
-     * Query the watch-logs store for this session's events and build the
-     * rendered chip HTML keyed by the owning message's `origIdx`.
-     *
-     * A broken/degraded store must never break the reader, so failures yield
-     * no chips rather than throwing.
-     */
-    private static _buildCommandChips(
-        session: Session
-    ): { commandChips: Map<number, string>; logEvents: LogEvent[] } {
-        const commandChips = new Map<number, string>();
-        const service = SessionWebviewPanel._logService;
-        if (!service) { return { commandChips, logEvents: [] }; }
-
-        let logEvents: LogEvent[] = [];
-        try {
-            logEvents = service.getEvents({
-                sessionId: session.id,
-                order: 'asc',
-                limit: 5000,
-            });
-        } catch (err) {
-            const text = `[ChatWizard] Commands chip query failed for session ${session.id}: ${err}`;
-            SessionWebviewPanel._channel?.appendLine(text);
-            console.error(text);
-            return { commandChips, logEvents: [] };
-        }
-
-        for (const [messageIndex, html] of buildCommandChipHtml(logEvents, session.messages)) {
-            commandChips.set(messageIndex, html);
-        }
-        return { commandChips, logEvents };
-    }
-
-    /**
-     * Rebuild every open reader's chips from the current store contents and
-     * push them to the webview.
-     *
-     * Called (debounced) after the log harvesters ingest new events, so a
-     * panel that is already open gains the chip of a command that just ran
-     * without having to be reopened.
-     */
-    static refreshCommandChips(): void {
-        for (const [sessionId, panel] of SessionWebviewPanel._panels) {
-            const state = SessionWebviewPanel._panelState.get(sessionId);
-            if (!state) { continue; }
-            const { commandChips, logEvents } = SessionWebviewPanel._buildCommandChips(state.session);
-            state.commandChips = commandChips;
-            state.logEvents = logEvents;
-            void panel.webview.postMessage({
-                type: 'commandsUpdated',
-                chips: [...commandChips].map(([messageIndex, html]) => ({ messageIndex, html })),
-            });
-        }
-    }
-
     // ── Render helpers (delegate to sessionRenderer.ts) ─────────────────────
 
     static _renderChunk(
         visibleMessages:  VisibleMessage[],
         renderedMessages: (string | null)[],
         start: number, end: number,
-        assistantLabel: string, withFade: boolean,
-        commandChips?: ReadonlyMap<number, string>
+        assistantLabel: string, withFade: boolean
     ): string {
         return renderChunk(
-            visibleMessages, renderedMessages, start, end, assistantLabel, withFade, commandChips
+            visibleMessages, renderedMessages, start, end, assistantLabel, withFade
         );
     }
 
@@ -680,6 +700,12 @@ export class SessionWebviewPanel {
     .session-meta .cw-meta-branch { color: var(--vscode-gitDecoration-modifiedResourceForeground, #e2c08d); }
     .session-meta .cw-meta-req { color: var(--vscode-gitDecoration-addedResourceForeground, #73c991); }
     .session-meta .cw-meta-label { opacity: 0.7; font-weight: 500; }
+    .session-meta .cw-meta-location a {
+      color: var(--vscode-textLink-foreground, #3794ff);
+      text-decoration: none;
+      cursor: pointer;
+    }
+    .session-meta .cw-meta-location a:hover { text-decoration: underline; }
     #session-tags { min-height: 0; margin-bottom: 6px; padding-bottom: 6px; border-bottom: 1px solid var(--vscode-textBlockQuote-background, #444); }
     .cw-tag-chip {
       display: inline-flex; align-items: center;
@@ -866,118 +892,77 @@ export class SessionWebviewPanel {
       opacity: 0.7;
     }
     .aborted-notice { font-style: italic; color: var(--vscode-errorForeground, #f48771); }
-    /* ── Per-response Commands chip ───────────────────────────────────────── */
-    .cw-cmd-chip-slot { margin: -8px 0 14px 18px; }
-    .cw-cmd-chip { display: inline-block; max-width: 100%; }
-    .cw-cmd-chip[open] { display: block; }
-    .cw-cmd-chip > summary { list-style: none; }
-    .cw-cmd-chip > summary::-webkit-details-marker { display: none; }
-    .cw-cmd-chip-summary {
+    /* ── Message content blocks: reasoning / tool calls / notices ─────────────
+       Collapsed chips, mirroring how Copilot and Cline render them. */
+    .cw-block-text > p:first-child { margin-top: 0; }
+    .cw-block-chip { display: block; margin: 6px 0; }
+    .cw-block-chip > summary {
       display: inline-flex;
-      align-items: center;
-      gap: 7px;
+      align-items: baseline;
+      gap: 6px;
       max-width: 100%;
       padding: 2px 10px;
-      border: 1px solid var(--cw-border-strong, rgba(128,128,128,0.35));
-      border-radius: 2em;
-      background: var(--cw-surface-subtle);
-      font-size: 0.76em;
-      line-height: 1.7;
+      border: 1px solid var(--cw-border);
+      border-radius: 999px;
+      background: var(--cw-surface);
+      font-size: 0.82em;
+      line-height: 1.6;
+      list-style: none;
       cursor: pointer;
       user-select: none;
+      opacity: 0.9;
     }
-    .cw-cmd-chip-summary:hover { border-color: var(--cw-accent, #5B8AF5); }
-    .cw-cmd-chip-summary::before {
-      content: '\u25B8';
-      font-size: 0.85em;
-      opacity: 0.7;
+    .cw-block-chip > summary::-webkit-details-marker { display: none; }
+    .cw-block-chip > summary::before { content: '\u25B8'; opacity: 0.7; }
+    .cw-block-chip[open] > summary::before { content: '\u25BE'; }
+    .cw-block-chip > summary:hover { border-color: var(--cw-accent, #5B8AF5); opacity: 1; }
+    .cw-block-chip[open] > summary {
+      border-bottom-left-radius: 0;
+      border-bottom-right-radius: 0;
+      border-color: var(--cw-accent, #5B8AF5);
     }
-    .cw-cmd-chip[open] > .cw-cmd-chip-summary {
-      border-radius: var(--cw-radius-sm) var(--cw-radius-sm) 0 0;
-      background: var(--cw-surface-raised);
-    }
-    .cw-cmd-chip[open] > .cw-cmd-chip-summary::before { content: '\u25BE'; }
-    .cw-cmd-chip-title { font-weight: 600; }
-    .cw-cmd-chip-total {
-      min-width: 1.4em;
-      padding: 0 5px;
-      border-radius: 1em;
-      background: var(--cw-accent, #5B8AF5);
-      color: var(--cw-accent-text, #fff);
-      font-weight: 600;
-      text-align: center;
-    }
-    .cw-cmd-chip-stats {
-      opacity: 0.75;
+    .cw-block-chip-title { font-weight: 600; }
+    .cw-block-chip-detail {
+      opacity: 0.72;
       overflow: hidden;
       text-overflow: ellipsis;
       white-space: nowrap;
+      max-width: 42ch;
     }
-    .cw-cmd-chip-failed {
-      color: var(--vscode-errorForeground, #f14c4c);
-      font-weight: 600;
-    }
-    .cw-cmd-chip-body {
-      margin-top: 4px;
+    .cw-block-chip-body {
+      margin: 0 0 4px 12px;
       padding: 4px 10px 6px;
       border: 1px solid var(--cw-border);
-      border-radius: 0 var(--cw-radius-sm) var(--cw-radius-sm) var(--cw-radius-sm);
+      border-left: 2px solid var(--cw-accent, #5B8AF5);
+      border-radius: 0 0 var(--cw-radius-sm) var(--cw-radius-sm);
       background: var(--cw-surface);
-      font-size: 0.8em;
+      font-size: 0.88em;
     }
-    .cw-cmd-section { margin: 2px 0; }
-    .cw-cmd-section > summary {
-      display: flex;
-      align-items: center;
-      gap: 6px;
-      list-style: none;
-      padding: 2px 0;
-      cursor: pointer;
-      user-select: none;
-      opacity: 0.85;
+    .cw-block-chip-thinking .cw-block-chip-body { font-style: italic; opacity: 0.92; }
+    .cw-block-chip-thinking .cw-block-chip-body p:first-child { margin-top: 0; }
+    .cw-block-chip-error > summary { border-color: var(--vscode-errorForeground, #f14c4c); color: var(--vscode-errorForeground, #f14c4c); }
+    .cw-block-chip-running > summary { border-style: dashed; }
+    .cw-block-label {
+      font-size: 0.82em;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      opacity: 0.65;
+      margin: 6px 0 2px;
     }
-    .cw-cmd-section > summary::-webkit-details-marker { display: none; }
-    .cw-cmd-section > summary::before { content: '\u25BE'; font-size: 0.8em; opacity: 0.6; }
-    .cw-cmd-section:not([open]) > summary::before { content: '\u25B8'; }
-    .cw-cmd-section-summary:hover { opacity: 1; }
-    .cw-cmd-section-icon { width: 1.2em; text-align: center; opacity: 0.8; }
-    .cw-cmd-section-title { font-weight: 600; }
-    .cw-cmd-section-count {
-      margin-left: auto;
-      padding: 0 6px;
-      border-radius: 1em;
-      background: var(--cw-surface-subtle);
-      opacity: 0.7;
-      font-size: 0.9em;
-    }
-    .cw-cmd-rows {
-      list-style: none;
-      margin: 1px 0 5px;
-      padding: 0 0 0 16px;
-      border-left: 1px solid var(--cw-border-strong, rgba(128,128,128,0.35));
-    }
-    .cw-cmd-row {
-      display: flex;
-      align-items: baseline;
-      gap: 8px;
-      padding: 1px 6px;
-      border-radius: var(--cw-radius-xs);
-      cursor: pointer;
-    }
-    .cw-cmd-row:hover,
-    .cw-cmd-row:focus { background: var(--cw-surface-subtle); outline: none; }
-    .cw-cmd-row-icon { flex: 0 0 auto; width: 1em; text-align: center; opacity: 0.8; }
-    .cw-cmd-row-label {
-      flex: 0 1 auto;
-      overflow: hidden;
-      text-overflow: ellipsis;
-      white-space: nowrap;
+    .cw-block-pre {
+      margin: 0 0 6px;
+      padding: 6px 8px;
+      max-height: 320px;
+      overflow: auto;
+      white-space: pre-wrap;
+      word-break: break-word;
       font-family: var(--vscode-editor-font-family, monospace);
+      font-size: 0.92em;
+      background: var(--vscode-textCodeBlock-background, rgba(127,127,127,0.12));
+      border-radius: var(--cw-radius-sm);
     }
-    .cw-cmd-row-badge { margin-left: auto; opacity: 0.6; white-space: nowrap; }
-    .cw-cmd-row.cw-failed .cw-cmd-row-icon,
-    .cw-cmd-row.cw-failed .cw-cmd-row-badge { color: var(--vscode-errorForeground, #f14c4c); opacity: 1; }
-    .cw-cmd-row.cw-cmd-more { cursor: default; opacity: 0.6; font-style: italic; }
+    .cw-block-pre-error { color: var(--vscode-errorForeground, #f14c4c); }
+    .cw-block-notice { white-space: normal; }
     .parse-errors-banner {
       background: rgba(200, 160, 0, 0.08);
       border: 1px solid rgba(200, 160, 0, 0.35);
@@ -1263,6 +1248,10 @@ export class SessionWebviewPanel {
     body.cw-no-remove .cw-remove-btn { display: none !important; }
     .cw-ctx-danger { color: var(--vscode-errorForeground, #f14c4c); }
     .session-meta .cw-meta-removed { color: var(--vscode-gitDecoration-deletedResourceForeground, #f14c4c); }
+    .session-meta .cw-meta-truncated { color: var(--vscode-editorWarning-foreground, #c8a800); }
+    .session-meta .cw-meta-truncated-hint { opacity: 0.7; font-size: 0.92em; }
+    .session-meta .cw-meta-truncated code { font-family: var(--vscode-editor-font-family, monospace); opacity: 0.9; }
+    .session-meta .cw-meta-truncated a { color: var(--vscode-textLink-foreground, #3794ff); text-decoration: underline; }
     .session-meta .cw-meta-removed a { color: var(--vscode-textLink-foreground, #3794ff); text-decoration: underline; }
     .session-meta .cw-meta-removed a:hover { color: var(--vscode-textLink-activeForeground, #3794ff); }
   </style>
@@ -1283,6 +1272,10 @@ export class SessionWebviewPanel {
     <span id="session-branch-field" class="cw-meta-branch" style="display:none"><span id="session-branch-icon" style="opacity:0.6">⎇</span> <span class="cw-meta-label">Branch:</span> <span id="session-branch"></span></span>
     <span class="meta-sep" style="display:none" id="session-removed-sep"> &nbsp;·&nbsp; </span>
     <span id="session-removed-field" class="cw-meta-removed" style="display:none"><span class="cw-meta-label">Removed:</span> <span id="session-removed-count"></span> &nbsp;<a href="#" id="session-original-link" title="Open the complete conversation as it was before any turn was removed">original full conversation</a></span>
+    <span class="meta-sep" style="display:none" id="session-truncated-sep"> &nbsp;·&nbsp; </span>
+    <span id="session-truncated-field" class="cw-meta-truncated" style="display:none"><span class="cw-meta-label">&#9888; Truncated:</span> <span id="session-truncated-count"></span> &nbsp;<span class="cw-meta-truncated-hint">payloads shortened by <code>chatwizard.maxBlockPayloadChars</code> &mdash; open the chip to see how far it goes</span> &nbsp;<a href="#" id="session-truncated-settings" title="Open the chatwizard.maxBlockPayloadChars setting">change limit</a></span>
+    <span class="meta-sep" style="display:none" id="session-reveal-sep"> &nbsp;·&nbsp; </span>
+    <span id="session-reveal-field" class="cw-meta-location" style="display:none"><a href="#" id="session-reveal-link" title="Open the folder containing this chat session, with the session file selected">&#128194; Reveal in Explorer</a></span>
   </div>
   <div id="session-entities" role="group" aria-label="Entities">
     <span class="cw-entity-label">Entities</span>
@@ -1518,22 +1511,12 @@ ${cwInteractiveJs()}
   // ── Role filter checkboxes ──────────────────────────────────────────────────
   var filterPromptsEl   = document.getElementById('filter-prompts');
   var filterResponsesEl = document.getElementById('filter-responses');
-  // A chip lives in a sibling slot after its message, so it must be hidden
-  // together with that message when a role filter hides the response.
-  function syncCommandChipSlots(root) {
-    root.querySelectorAll('.cw-cmd-chip-slot').forEach(function(slot) {
-      var prev = slot.previousElementSibling;
-      while (prev && !prev.classList.contains('message')) { prev = prev.previousElementSibling; }
-      slot.style.display = (prev && prev.style.display === 'none') ? 'none' : '';
-    });
-  }
   function applyRoleFilterTo(root) {
     var showPromptsOnly   = filterPromptsEl.checked;
     var showResponsesOnly = filterResponsesEl.checked;
     // If both or neither checked, show everything
     if (showPromptsOnly === showResponsesOnly) {
       root.querySelectorAll('.message').forEach(function(el) { el.style.display = ''; });
-      syncCommandChipSlots(root);
       return;
     }
     root.querySelectorAll('.message').forEach(function(el) {
@@ -1541,7 +1524,6 @@ ${cwInteractiveJs()}
       if (showPromptsOnly)   { el.style.display = isUser ? '' : 'none'; }
       if (showResponsesOnly) { el.style.display = isUser ? 'none' : ''; }
     });
-    syncCommandChipSlots(root);
   }
   function applyRoleFilter() { applyRoleFilterTo(container); }
   filterPromptsEl.addEventListener('change', function() {
@@ -1646,6 +1628,26 @@ ${cwInteractiveJs()}
       e.preventDefault();
       e.stopPropagation();
       vscode.postMessage({ type: 'openOriginalConversation' });
+    });
+  }
+
+  // ── "Change limit" — jump straight to the payload-cap setting ──────────────
+  var truncSettingsLink = document.getElementById('session-truncated-settings');
+  if (truncSettingsLink) {
+    truncSettingsLink.addEventListener('click', function(e) {
+      e.preventDefault();
+      e.stopPropagation();
+      vscode.postMessage({ type: 'openSetting', key: 'chatwizard.maxBlockPayloadChars' });
+    });
+  }
+
+  // ── "Reveal in Explorer" — open the session's folder with the file selected ─
+  var revealLink = document.getElementById('session-reveal-link');
+  if (revealLink) {
+    revealLink.addEventListener('click', function(e) {
+      e.preventDefault();
+      e.stopPropagation();
+      vscode.postMessage({ type: 'revealInExplorer' });
     });
   }
 
@@ -2179,6 +2181,9 @@ ${cwInteractiveJs()}
       var removedField = document.getElementById('session-removed-field');
       var removedCount = document.getElementById('session-removed-count');
       var removedSep   = document.getElementById('session-removed-sep');
+      var truncatedField = document.getElementById('session-truncated-field');
+      var truncatedCount = document.getElementById('session-truncated-count');
+      var truncatedSep   = document.getElementById('session-truncated-sep');
       var showModel   = data.model && data.model !== 'Unknown';
       var showReq     = data.userRequestCount !== undefined;
       var showBranch  = !!data.branch;
@@ -2186,7 +2191,12 @@ ${cwInteractiveJs()}
       // Feature 51 — "Removed: N turns · original full conversation"
       var removedN    = data.removedTurnCount || 0;
       var showRemoved = removedN > 0;
-      if (metaEl && (showModel || showReq || showBranch || showDate || showRemoved)) {
+      // Payload caps — "⚠ Truncated: N payloads …" (never let a shortened parse look complete)
+      var truncatedN    = data.truncatedBlockCount || 0;
+      var showTruncated = truncatedN > 0;
+      // "Reveal in Explorer" — open the folder holding this session file
+      var showReveal  = !!data.filePath;
+      if (metaEl && (showModel || showReq || showBranch || showDate || showRemoved || showTruncated || showReveal)) {
         if (showDate && dateField && dateEl) {
           var d = new Date(data.createdAt);
           dateEl.textContent = isNaN(d.getTime()) ? data.createdAt : d.toLocaleDateString(undefined, { year: 'numeric', month: 'short', day: 'numeric' });
@@ -2214,6 +2224,24 @@ ${cwInteractiveJs()}
           var beforeRemoved = (showModel ? 1 : 0) + (showReq ? 1 : 0) + (showBranch ? 1 : 0) + (showDate ? 1 : 0);
           removedSep.style.display = (showRemoved && beforeRemoved >= 1) ? 'inline' : 'none';
         }
+        // Payload caps — number of blocks whose payload ChatWizard shortened
+        if (showTruncated && truncatedField && truncatedCount) {
+          truncatedCount.textContent = truncatedN + (truncatedN === 1 ? ' payload' : ' payloads');
+          truncatedField.style.display = 'inline';
+        } else if (truncatedField) {
+          truncatedField.style.display = 'none';
+        }
+        if (truncatedSep) {
+          var beforeTruncated = (showModel ? 1 : 0) + (showReq ? 1 : 0) + (showBranch ? 1 : 0)
+            + (showDate ? 1 : 0) + (showRemoved ? 1 : 0);
+          truncatedSep.style.display = (showTruncated && beforeTruncated >= 1) ? 'inline' : 'none';
+        }
+        // "Reveal in Explorer" link — always last, so it trails the other fields
+        var revealField = document.getElementById('session-reveal-field');
+        var revealSepEl = document.getElementById('session-reveal-sep');
+        var beforeReveal = (showModel ? 1 : 0) + (showReq ? 1 : 0) + (showBranch ? 1 : 0) + (showDate ? 1 : 0) + (showRemoved ? 1 : 0) + (showTruncated ? 1 : 0);
+        if (revealField) { revealField.style.display = showReveal ? 'inline' : 'none'; }
+        if (revealSepEl) { revealSepEl.style.display = (showReveal && beforeReveal >= 1) ? 'inline' : 'none'; }
         if (dateSep) { dateSep.style.display = (showDate && ((showModel ? 1 : 0) + (showReq ? 1 : 0) + (showBranch ? 1 : 0) >= 1)) ? 'inline' : 'none'; }
         if (sepEl) {
           var visibleCount = (showModel ? 1 : 0) + (showReq ? 1 : 0) + (showBranch ? 1 : 0) + (showDate ? 1 : 0);
@@ -2394,75 +2422,12 @@ ${cwInteractiveJs()}
       }
     }
 
-    if (data.type === 'commandsUpdated') {
-      applyCommandChips(data.chips || []);
-    }
-
     if (data.type === 'cwScroll') {
       // Double rAF: first frame lets the browser apply any pending layout from
       // appended chunks, second frame ensures paint is complete before measuring.
       requestAnimationFrame(function() {
         requestAnimationFrame(function() { cwDoScroll(data); });
       });
-    }
-  });
-
-  // ── Per-response Commands chips ────────────────────────────────────────────
-  // Replace / insert / remove the chip slots of the rendered messages. Slots
-  // live outside the cached message HTML so a refresh never re-renders the
-  // transcript.
-  function applyCommandChips(chips) {
-    var seen = {};
-    chips.forEach(function(chip) {
-      var msgIndex = String(chip.messageIndex);
-      seen[msgIndex] = true;
-      var msgEl = document.querySelector('.message[data-msg-idx="' + msgIndex + '"]');
-      if (!msgEl || !msgEl.parentNode) { return; }
-      var slot = document.querySelector('.cw-cmd-chip-slot[data-for-msg="' + msgIndex + '"]');
-      if (!slot) {
-        slot = document.createElement('div');
-        slot.className = 'cw-cmd-chip-slot';
-        slot.setAttribute('data-for-msg', msgIndex);
-        msgEl.parentNode.insertBefore(slot, msgEl.nextSibling);
-      }
-      // Live harvesting pushes chips every ~250 ms. Replacing identical HTML
-      // would collapse a chip the user just expanded, so keep the existing DOM
-      // when nothing changed, and restore the expanded state when it did.
-      var unchanged = slot.__cwChipHtml === chip.html;
-      // Follow the owning response's visibility (role filter).
-      slot.style.display = msgEl.style.display === 'none' ? 'none' : '';
-      if (unchanged) { return; }
-      var wasOpen = !!(slot.firstElementChild
-        && slot.firstElementChild.tagName === 'DETAILS'
-        && slot.firstElementChild.open);
-      slot.innerHTML = chip.html;
-      slot.__cwChipHtml = chip.html;
-      if (wasOpen && slot.firstElementChild) { slot.firstElementChild.open = true; }
-    });
-    document.querySelectorAll('.cw-cmd-chip-slot').forEach(function(slot) {
-      if (!seen[slot.getAttribute('data-for-msg')]) { slot.remove(); }
-    });
-  }
-
-  // A row inside a chip opens the same detail surface the Commands view uses.
-  function openCommandRow(row) {
-    var eventId = row.getAttribute('data-event-id') || '';
-    if (eventId) { vscode.postMessage({ type: 'openLogEvent', eventId: eventId }); }
-  }
-  document.addEventListener('click', function(e) {
-    var row = e.target && e.target.closest ? e.target.closest('.cw-cmd-row[data-event-id]') : null;
-    if (row) {
-      e.stopPropagation();
-      openCommandRow(row);
-    }
-  });
-  document.addEventListener('keydown', function(e) {
-    if (e.key !== 'Enter' && e.key !== ' ') { return; }
-    var row = e.target && e.target.closest ? e.target.closest('.cw-cmd-row[data-event-id]') : null;
-    if (row) {
-      e.preventDefault();
-      e.stopPropagation();
-      openCommandRow(row);
     }
   });
 
@@ -2637,6 +2602,12 @@ ${cwInteractiveJs()}
 
         message.removed = true;
 
+        // Keep the panel's render signature in step *before* re-publishing: the
+        // re-publish reaches the reader's `refreshSession()` hook, and the removal
+        // path re-renders itself a few lines below. Without this the hook would
+        // start a second, redundant render of the same removal.
+        st.renderSignature = sessionRenderSignature(st.session);
+
         // The turn's bookmark / annotation described a turn that is gone.
         const sidecar = SessionWebviewPanel._sidecarStore;
         if (sidecar) {
@@ -2661,26 +2632,24 @@ ${cwInteractiveJs()}
     /**
      * Rebuilds the whole reader window from the current session state.
      *
-     * Used after a turn is removed: the render cache is keyed on
-     * `updatedAt` (unchanged by a removal), so the per-message HTML must be
-     * rebuilt against the new visible-message list.
+     * Used after a turn is removed: the per-message HTML cache is keyed on what
+     * the session renders, and a removal drops a visible message from the list,
+     * so the whole window must be rebuilt against the new visible-message list.
      */
     private static async _rerender(sessionId: string): Promise<void> {
         const st = SessionWebviewPanel._panelState.get(sessionId);
         if (!st) { return; }
 
         const { session, panel } = st;
-        const visibleMessages: VisibleMessage[] = session.messages
-            .map((msg, origIdx) => ({
-                msg,
-                origIdx,
-                nextRemoved: session.messages[origIdx + 1]?.removed === true,
-            }))
-            .filter(({ msg }) => !msg.removed && (msg.content.trim() !== '' || !!msg.skipped));
+        const visibleMessages: VisibleMessage[] = SessionWebviewPanel._visibleMessagesOf(session);
 
         const total = visibleMessages.length;
         const renderedMessages = new Array<string | null>(total).fill(null);
-        SessionWebviewPanel._renderCacheSet(`${session.id}::${session.updatedAt}`, renderedMessages);
+        const renderSignature = sessionRenderSignature(session);
+        SessionWebviewPanel._renderCacheForget(session.id);
+        SessionWebviewPanel._renderCacheSet(
+            SessionWebviewPanel._renderCacheKey(session), renderedMessages
+        );
 
         const config = vscode.workspace.getConfiguration('chatwizard');
         const userColor = config.get<string>('userMessageColor', '#007acc') || '#007acc';
@@ -2690,6 +2659,7 @@ ${cwInteractiveJs()}
             ...st,
             visibleMessages,
             renderedMessages,
+            renderSignature,
             windowStart: 0,
             windowEnd: Math.min(INITIAL_WINDOW, total),
             streamVersion: version,
@@ -2764,6 +2734,33 @@ ${cwInteractiveJs()}
             console.error(text);
             void vscode.window.showErrorMessage('Chat Wizard: the original conversation could not be written.');
         }
+    }
+
+    /**
+     * Reveals the file a session was read from in the OS file explorer, with
+     * that file selected — the metadata header's "Reveal in Explorer" link.
+     *
+     * Archived sessions no longer have a source file, so the tree command's
+     * archive-aware handler (wired via `_revealSessionFile`) resolves the
+     * archive copy instead. Without that wiring (unit tests, bare hosts) the
+     * session's own path is revealed directly.
+     */
+    static async _revealInExplorer(sessionId: string): Promise<void> {
+        const st = SessionWebviewPanel._panelState.get(sessionId);
+        const session = st?.session;
+        if (!session) { return; }
+
+        const handler = SessionWebviewPanel._revealSessionFile;
+        if (handler) {
+            await handler(sessionId, session.filePath, session.archived === true);
+            return;
+        }
+
+        if (!session.filePath) {
+            void vscode.window.showErrorMessage('Chat Wizard: this session has no file on disk.');
+            return;
+        }
+        await vscode.commands.executeCommand('revealFileInOS', vscode.Uri.file(session.filePath));
     }
 
     /** Minimal filename-safe slug for the generated original-conversation file. */

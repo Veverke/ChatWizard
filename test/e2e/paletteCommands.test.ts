@@ -29,6 +29,8 @@ const EXPECTED_LEAF_COMMANDS: ReadonlySet<string> = new Set([
     'chatwizard.semanticSearch',
     // Organise
     'chatwizard.filterSessions',
+    'chatwizard.selectFolderFilter',
+    'chatwizard.clearFolderFilter',
     'chatwizard.configureSortOrder',
     'chatwizard.filterCodeBlocks',
     // Session
@@ -57,6 +59,7 @@ const EXPECTED_LEAF_COMMANDS: ReadonlySet<string> = new Set([
     'chatwizard.exportExcerpt',
     'chatwizard.exportSession',
     'chatwizard.exportFromTreeSelection',
+    'chatwizard.exportFolder',
     'chatwizard.exportToObsidian',
     'chatwizard.exportToNotion',
     'chatwizard.forgetNotionApiKey',

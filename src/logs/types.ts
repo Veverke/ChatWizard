@@ -190,6 +190,18 @@ export interface LogEventFilter {
     filePath?: string;
     /** Restrict to a single workspace. */
     workspaceId?: string;
+    /**
+     * Restrict to events belonging to these workspace roots.
+     *
+     * The structural scope the Commands view applies to every section
+     * (`LogViewFilters.workspacePaths`), pushed down into the query so the row
+     * cap applies to the scoped set rather than to the whole store. Matching is
+     * the same prefix comparison `workspacePathInScope` uses (a nested
+     * repository counts as part of its root, both separator flavours and — on
+     * Windows — both casings match, and events without a workspace are kept
+     * because they cannot be attributed).
+     */
+    workspacePaths?: string[];
     /** Inclusive lower timestamp bound (ISO-8601). */
     from?: string;
     /** Inclusive upper timestamp bound (ISO-8601). */

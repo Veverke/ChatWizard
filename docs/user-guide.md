@@ -16,6 +16,7 @@ This guide documents **every user-facing feature**, panel, setting and command i
    - [Sorting & Grouping](#sorting--grouping)
    - [Filtering Sessions](#filtering-sessions)
      - [Session contains…](#session-contains)
+     - [Filter by Folder](#filter-by-folder)
    - [Combining chats](#combining-chats)
    - [Pinning](#pinning)
    - [Session Folders](#session-folders)
@@ -52,6 +53,7 @@ This guide documents **every user-facing feature**, panel, setting and command i
     - [Export a Single Session](#export-a-single-session)
     - [Export Selected Sessions](#export-selected-sessions)
     - [Export All Sessions](#export-all-sessions)
+    - [Export a Folder](#export-a-folder)
     - [Export an Excerpt](#export-an-excerpt)
     - [Inject as Context](#inject-as-context)
     - [Export to Obsidian](#export-to-obsidian)
@@ -201,9 +203,13 @@ replacement text only (additions-only patches), while Cline and Aider patches ca
   calls, errors, planner steps). Use the filter icon (or
   `Chat Wizard: Filter Unified Timeline…`) to focus on failures, diffs, or commands only.
   Tool-call rows carry the same `toolName [target]` label as the LLM Tool Calls section.
-- **Diff Explorer** lists every changed file **alphabetically** — each file expands into its
-  change rows **newest first**, so you keep the edit timeline of that file (`create`,
-  `diff`, `move`, `rename`, …), interleaved as they actually happened. Double-click a change
+- **Diff Explorer** lists every chat that changed files (**newest chat first**), each chat expands
+  into its changed files (**alphabetical**), and each file into its change rows **newest first**
+  (`create`, `diff`, `move`, `rename`, …) — so the section answers *"what did this conversation
+  change"* like the other three sections do, and a file's row only holds the edits of *that*
+  chat. A file edited by three chats appears under each of them (the section subtitle counts
+  distinct files, so it is not counted three times). Right-click a chat row → **Open Chat** to
+  jump to the conversation. Double-click a change
   (or use
   `Open Visual Diff`) to see it in VS Code's native diff editor — side-by-side or inline,
   with coloured rows, word-level highlighting and "collapse unchanged regions", exactly like
@@ -243,6 +249,16 @@ The underlying event store is a read-only SQLite database
 automatically whenever a Copilot session file, Cline/Roo Code task, Aider history file or
 Windsurf workspace database is created or rewritten by the tool.
 
+**Why a section can show `· capped`.** Every section is scoped to the workspace folder(s)
+the window has open, and the scope is applied *inside* the query — so the row budget
+(2000 rows for the three lists, 5000 for the Unified Timeline, and at most 2000 change rows
+for the Diff Explorer) is spent on this repository instead of on whichever repository was
+busiest. When a section fills that budget, older rows of *this* workspace exist but are not
+rendered, and the section subtitle says `· capped` rather than implying the history starts
+there. Nested repositories count as part of their root, and a folder written with either
+path separator or either casing (Windows) is the same folder. Narrow the view with the
+search box or the agent filter to reach further back.
+
 Each panel can also be opened as a standalone editor tab:
 
 ```
@@ -260,6 +276,8 @@ The Sessions panel is the central hub — every AI session across all tools and 
 Sessions appear as a list. Click any session to open it in a Markdown reader with full syntax-highlighted code blocks. Links in a conversation are clickable — Markdown links as well as bare `http://…`, `https://…` and `www.…` addresses — and open in your default browser; URLs inside code blocks stay as plain text.
 
 The tree renders **200 rows at a time**. When a filter or grouping still has more matches, a **Load More Sessions** row sits at the bottom of the list; clicking it runs `chatwizard.loadMoreSessions` and appends the next 200 sessions. Changing a filter, sort order or grouping resets the view to the first 200.
+
+Every row carries its metadata to the right of the title: the workspace folder, the **local date and time of the last chat turn** (`16-Jul-26 14:32`), the message count and the file size — so two chats that share a title (two `Untitled Session`s, two `Refactor auth flow`s) are still told apart at a glance. Hovering the row labels the same stamp **Last turn** and adds how fresh it is (`5 min ago`, `3 h ago`, `2 d ago`) while the turn is less than a week old. The timestamp is the session's `updatedAt` — the same value the view sorts and groups by — and it is re-rendered whenever a chat changes, so a conversation you are having right now keeps moving up the list with its time advancing.
 
 ### Sorting & Grouping
 
@@ -301,6 +319,7 @@ The filter dialog supports:
 | Message count | minimum / maximum |
 | Status | Open / Resolved / Revisit |
 | Tags | one or more tags (OR match) |
+| Folder | sessions inside one or more folders — a folder **and its subfolders**; by name (`Git` also matches `Git/Branching`) or by ticking folders (see [Filter by Folder](#filter-by-folder)) |
 | Hide interrupted | drop sessions that were cut off mid-response |
 | Only with warnings | keep sessions that logged parse warnings |
 
@@ -325,6 +344,27 @@ Type a query and the QuickPick lists the matching sessions with the matching sni
 Clearing the query and clicking **✓ OK** removes this filter; **Clear all filters** in the Filter Sessions menu removes it together with the others. Because it is a normal filter, it composes with every other criterion (date range, source, tags, …). Re-running the search picks up sessions indexed since the last run.
 
 > This is the one behavioural difference from **Chat Wizard: Search…** itself: there, the point of the list is to pick a session and jump to the matching message. In *Session contains…* the list is read-only and **✓ OK** is the only way to accept the search.
+
+### Filter by Folder
+
+Keep only the chats that live in the folders you care about — handy when the folder tree *is* your organisation and you want the view to follow it:
+
+```
+Ctrl+Shift+P → Chat Wizard: Filter & Sort… → Filter Sessions… → Folders…
+```
+
+There are two ways to choose the folders, and they write the same filter:
+
+- **Folder name contains…** — a term matched, case-insensitively, against every folder's **full path**. `git` keeps the chats of `Git` and of `Git/Branching`; `branch` keeps only the latter. An empty term removes it.
+- **Select folders…** — a tickable list of every folder of **both** trees (your own and the auto-classified one), each row showing its path and session count. Ticked folders are kept, the rest are hidden.
+
+Or skip the menu entirely: the **checklist** icon in the Sessions title bar runs **Select Folders to Filter…** (`chatwizard.selectFolderFilter`), which turns every folder row in the tree into a **checkbox** — tick a folder and the view immediately keeps just that folder's chats. Ticking more folders ORs them; unticking everything clears the filter. The toggle switches the grouping to **Folder** if it was off, and the folder action buttons behave as usual.
+
+- **A folder always means the folder and its subfolders** — the same set the tree shows when you expand it.
+- The filter composes with every other criterion (title, dates, source, tags, …) and both halves — name *and* ticks — narrow each other.
+- The view title names it: `⊘ folder:"git"` for the term, `⊘ folder:Git/Branching,Docs` for ticks (the first three, then `+N`).
+- **The view says it out loud.** While a folder filter is on, a line under the title names the folders that are being kept and a **Clear Folder Filter** (✕) button appears in the title bar — one click brings every chat back. A folder filter hides *every* chat outside the chosen folders (in Group by Folder the whole **(uncategorized)** bucket, in Group by Date every other date group), so this is what keeps that from looking like a broken tree.
+- **Leaving the checkbox mode clears its ticks.** The checklist toggle *is* the selection UI, so switching it off gives the filter back — you never end up filtered with no checkbox left to untick. The ticks *are* `SessionFilter.folderIds`, so a set chosen with *Select folders…* is released too; a **name** filter is kept until you clear it (`Clear Folder Filter`, **Clear all filters**, or *Folders… → Clear folder filter*).
 
 ### Combining chats
 
@@ -354,9 +394,13 @@ Organize sessions into folders for project-level grouping:
 - **Subfolders:** right-click a folder → **Create Subfolder**
 - **Rename / delete:** right-click a folder → **Rename Folder** / **Delete Folder** (sessions inside are unlinked, not deleted)
 - **Move a session:** right-click a session → **Move Session to Folder…**, or drag-and-drop it onto a folder
+- **Export a folder:** right-click a folder → **📁 Export Folder to Markdown…** writes every chat of that folder — nested subfolders included — into one `.md` file, with each chat separated by a visible rule line (see [Export a Folder](#export-a-folder))
 - **Group by folder:** toolbar → **Group Sessions…** → **Folder**
+- **Filter by folder:** **Filter Sessions… → Folders…** keeps only the chats of the folders you name or tick — subfolders included — and the **checklist** title-bar button turns folder rows into checkboxes (see [Filter by Folder](#filter-by-folder))
 
 Folders are stored in `chatwizard-folders.json` in extension storage, so they survive reloads and are shared across IDEs that use the same storage.
+
+> **Your folders are yours in both folder views.** A folder created with **Create Folder** — whether you were in *Group by Folder* or *Group by Context* — is written to `chatwizard-folders.json` and listed in **both** groupings: under *Group by Context* your folders are shown after the auto-classified categories, and every folder action on them (create subfolder, rename, delete, move a chat) edits your tree. That is what keeps a folder visible after switching the grouping, and why **categories** in the view title only count the folders the classifier computed.
 
 ### Automatic Classification (Group by Context)
 
@@ -365,9 +409,10 @@ ChatWizard can also organise the **whole chat history** into folders for you —
 - **Where:** toolbar → **Group Sessions…** → **Context (auto-classified)**
 - **One classification, shared by both views — no exceptions:** this tree **is** the classification. The Knowledge Base renders exactly the same structure: the tree's top-level folders are its chart slices, its sub-folders are the slices you get when you click one, and a chat sits in the same place in both. Whichever feature classifies a chat first (the KB's *Generate Knowledge Base* or the background worker) supplies the other one's starting state, and a chat is only re-classified when it is new or edited. A KB you generated earlier is picked up automatically.
 - **How it decides:** a free model reads each chat and labels its topic and sub-topic (the local embedding model is used when no free model is available), then the labels are consolidated across the history. The result is the *proposal* the tree is built from — you can always re-organise it by hand afterwards, and the next run keeps your structure.
-- **When it runs:** in the background on a relaxed interval (10 minutes by default) and only when chats are new/edited or the shared classification changed — a single new message rarely changes the topic structure. There is no "classify now" button: the tree *is* the classification. While a run is in progress the Knowledge Base shows a small **Classifying…** badge in its toolbar; the chart stays readable and only changes if the structure actually changed.
-- **Amend it — in both views:** in this view the folder actions edit the *auto* tree — **Create Folder**, **Create Subfolder**, **Rename**, **Delete**, **Move Session to Folder…** and drag-and-drop. A renamed folder keeps its name, a folder you add stays, a folder you delete is not recreated, and a chat you move stays where you put it on the next classification run. **Release to auto-classification** (the *Remove from folder* entry of the move dialog, or dropping the chat on **(unclassified)**) undoes a manual placement. Because there is one classification, these edits also change the **Knowledge Base**: a folder you create appears as a category (even while it is still empty), a rename renames the slice, moving a folder re-parents the sub-topics, deleting one moves its chats to **Unclassified**, and a chat you move changes category in both views.
-- **Separate from your folders:** the auto tree lives in `chatwizard-auto-folders.json` and is independent of the folders you create yourself, so it never moves, renames or deletes them.
+- **When it runs:** in the background on a relaxed interval (10 minutes by default) and only when chats are new/edited or the shared classification changed — a single new message rarely changes the topic structure. There is no "classify now" button: the tree *is* the classification. **While a run is in flight the view shows one animated spinner row and nothing else** — no category folders, no category count — because the structure is written progressively and the topics built so far are not the result. The spinner disappears exactly when the run completes. The Knowledge Base shows the same spinner over its chart for the same reason.
+- **Amend it — in both views:** in this view the folder actions edit the tree the row belongs to: an **auto-classified** row amends the classification (**Create Subfolder**, **Rename**, **Delete**, **Move Session to Folder…**, drag-and-drop), a **your folder** row edits your own tree exactly like in *Group by Folder*. A renamed auto folder keeps its name, a folder you add stays, a folder you delete is not recreated, and a chat you move stays where you put it on the next classification run. **Release to auto-classification** (the *Remove from folder* entry of the move dialog, or dropping the chat on **(unclassified)**) undoes a manual placement. Edits made on the classification's folders also change the **Knowledge Base**: renaming a folder renames the slice, moving a folder re-parents the sub-topics, deleting one moves its chats to **Unclassified**, and a chat you move changes category in both views.
+- **Your folders are listed here too:** the folders of your own tree (`chatwizard-folders.json`) are rendered after the categories — with their subfolders and chats — so a folder created in *Group by Folder* is visible here, and a folder created here is visible in *Group by Folder*. They are *not* classification categories: they are counted as **user folders**, and they do not become a KB slice.
+- **Header metadata:** while this grouping is on, the view title reports the classifier's **categories** and the number of **user folders** you have, e.g. `128 sessions · updated ↓ · context (auto) · 6 categories · 2 user folders`. Categories are only the topics the free model computed — a folder you created is counted as a user folder (never as a category). Folders that are still empty count too, and the numbers follow every classification run and every folder edit; while a run is in flight the title says `classifying…` instead.
 - **Settings:** `chatwizard.autoClassify.enabled`, `.intervalMinutes`, `.categoryCount` (`0` = the classifier's own granularity — the default; `1`–`10` folds the smallest topics into *Other*, which the KB shows too), `.maxDepth` (`1` = topics only, `2` = topic → sub-topic, the default). These shape the shared classification, exactly like a manual edit would; you can always re-organise by hand afterwards.
 
 ### Session Status Lifecycle
@@ -460,7 +505,7 @@ Right-click any session for the full action menu:
 | Export Session to Markdown | Save this session as a `.md` file |
 | Export Selected… | Export the current multi-selection |
 | Inject as Context… | Export the session and open a new Copilot Chat pre-filled with it |
-| Reveal in Explorer | Show the source file in the VS Code Explorer |
+| Reveal in Explorer | Open the file's folder in your OS file explorer, with the source file selected |
 | Archive Session | Force an immediate archive snapshot |
 | Delete Archived Session | Remove the archive copy (the live session is unaffected) |
 | Add Tag… / Remove Tag… | Attach or remove freeform labels |
@@ -480,10 +525,10 @@ Click any session to open it in the **session reader** — a syntax-highlighted,
 
 ### Reader Layout
 
-- **Header** — source badge, title, workspace, date, model, message count, token estimate, status chip, tag chips, AI summary, and — when something was removed — `Removed: N turns` plus an **original full conversation** link.
+- **Header** — source badge, title, workspace, date, model, message count, token estimate, status chip, tag chips, AI summary, and — when something was removed — `Removed: N turns` plus an **original full conversation** link. It ends with a **📂 Reveal in Explorer** link that opens the folder holding the session file, with that file already selected (for an archived session the ChatWizard archive copy is revealed instead) — the reader's twin of the Sessions view's right-click action.
 - **Entities row** — always-visible `Entities [type] [entity]` dropdowns (see [Entities Row](#entities-row)).
 - **Transcript** — prompts and responses with role labels (`You` / `Copilot`, `Claude`, …), timestamps and syntax-highlighted code blocks.
-- **Per-response Commands chip** — after every response whose turn executed something, a collapsed **Commands** chip (*2 git cmds · 4 terminal cmds · 3 tool calls · 1 failed*) expands into the executed Git / terminal commands, LLM tool calls, file changes and errors (see [Commands Chip](#commands-chip)).
+- **Action chips inside the turn** — what a response *did* is rendered in the reply itself: a `command` chip (command line, working directory, exit code, output summary), a `fileEdit` chip (its diff) and a chip per other tool call. Nothing is duplicated in a separate summary row (see [Actions in the Turn](#actions-in-the-turn)).
 - **Links are live** — Markdown links and bare `http://`, `https://` and `www.` addresses open in your default browser. Trailing sentence punctuation stays outside the link, balanced parentheses are preserved, and URLs inside inline/fenced code stay verbatim.
 - **Turn actions** — hover a turn for **★** (bookmark), **📝** (note), **⧉** (copy-as-reference) and, when the persistent cache is available, **⊗** (remove).
 
@@ -510,16 +555,15 @@ Every turn carries a stable label — `P1`, `P2`, … for prompts and `R1`, `R2`
 - The per-batch **Load more messages…** button stays for incremental reading; it is hidden while a full load runs (it would only append the same ranges).
 - The button disappears once everything is loaded.
 
-### Commands Chip
+### Actions in the Turn
 
-Every response whose turn ran agent actions carries a collapsed **Commands** chip right below it — the conversation-level equivalent of the sidebar **Commands** view.
+A response shows what it did, in the response: collapsed chips for its commands, file changes and other tool calls.
 
-- **The summary counts what ran** — e.g. `2 git cmds · 4 terminal cmds · 3 tool calls · 1 file change`, plus `N failed` when one of them failed. Git invocations are separated from the other terminal commands so a repository-touching turn is recognisable at a glance.
-- **Click the chip to expand a tree** of the executed actions, grouped exactly like the Commands view sections: **Git Commands**, **Terminal Commands**, **LLM Tool Calls**, **File Changes** and **Errors**. Command rows show the command text and its exit badge, tool-call rows show `tool [target]` with its outcome, change rows show the file path with `+A −R`, and error rows show the message and severity.
-- **Rows open the full details.** Click a row (or focus it and press `Enter`) to open the same detail window — or the visual diff editor for a change — that the Commands view uses.
-- **It stays live.** Chips are rebuilt from the shared watch-logs store, so a command that runs while the reader is open appears under its response without reopening the session.
-- **Long turns are capped.** A section renders at most 50 rows and ends with an *… N more* line; the counts always describe the whole turn.
-- Only responses whose turn executed something get a chip; prompts and action-less replies stay plain. Sources without agent logs (no Command / Tool Call events) simply show no chip.
+- **One chip per action.** `command` carries the command line, its working directory, exit code and an output summary; `fileEdit` carries the diff; reasoning gets its own `thinking` chip; every other tool keeps a chip titled `toolName [target]` with its outcome. Click a chip to expand it in place.
+- **Only what the reply did.** Prompt turns and action-less replies stay plain, exactly as in the source chat.
+- **No second summary.** There used to be an additional **Commands** chip below each reply that re-listed the same events; it was removed because the turn already shows them, and the two could drift apart while a command was still running. The **Commands** view is unchanged.
+- **The full detail lives in the Commands view.** Select a command, tool call or change there to open its detail window — or the visual diff editor for a change — and use the *Unified Timeline* to see everything in the order it happened.
+- **Long payloads are capped, and say so.** A payload longer than `chatwizard.maxBlockPayloadChars` (default 8 000) is shortened; the reader's header then reports `⚠ Truncated: N payloads` with a link to that setting.
 
 ### Message Bookmarks
 
@@ -721,12 +765,12 @@ The Knowledge Base panel classifies your sessions into reusable knowledge — de
 
 1. Open the **Knowledge Base** panel in the sidebar.
 2. Click **⚡ Generate Knowledge Base** — sessions that are new or changed are classified with a progress notification (`N / M sessions classified`). Sessions another feature already classified (see below) are reused instead of being sent to the model again.
-3. The dashboard shows a doughnut chart of category distribution; click a slice to drill into the sessions behind it.
+3. The dashboard shows a doughnut chart of category distribution; click a slice to drill into the sessions behind it. The toolbar above the chart always says how many **categories** the classifier computed and, separately, how many **user folders** you created (a folder you add is never counted as a category, even though it renders as a slice). While a classification is running the whole view is covered by a spinner — the topics shown mid-run are not the result yet — and it disappears the moment the run completes.
 4. After the first run, **new and updated sessions are classified incrementally** (debounced per session), so you do not have to regenerate everything after each chat.
 
 The result is persisted in extension storage, so the dashboard survives reloads. When `chatwizard.kbRefineLabels` is enabled (default), a second LLM pass merges near-duplicate category labels and folds narrow ones into broader categories, which keeps the doughnut readable.
 
-> **One classification, two views — and no exceptions.** The Knowledge Base and **Group by Context** in the Sessions view render the *same* structure — the auto-classified folder tree. Whichever runs first supplies the other's starting state: generate the KB and the folder tree appears from it, or let the background worker classify and the KB dashboard shows those topics without a model call. Folders you create, rename, move or delete in that tree — and chats you move between them — change the Knowledge Base too, because it is the same classification, not a copy. Chats that are in no folder appear under **Unclassified**, matching the tree's **(unclassified)** bucket. With `chatwizard.autoClassify.enabled` off (and no tree built) the KB falls back to the model labels.
+> **One classification, two views.** The Knowledge Base and **Group by Context** in the Sessions view render the *same* structure — the auto-classified folder tree. Whichever runs first supplies the other's starting state: generate the KB and the folder tree appears from it, or let the background worker classify and the KB dashboard shows those topics without a model call. Folders you create, rename, move or delete **inside that tree** — and chats you move between them — change the Knowledge Base too, because it is the same classification, not a copy. Your **own** folders (the tree *Create Folder* writes) are listed in Group by Context alongside the categories but are not part of the classification, so they are reported as *user folders*, not categories. Chats that are in no folder appear under **Unclassified**, matching the tree's **(unclassified)** bucket. With `chatwizard.autoClassify.enabled` off (and no tree built) the KB falls back to the model labels.
 
 ### Auto-Tagging & Export
 
@@ -818,6 +862,20 @@ Ctrl+Shift+P → Chat Wizard: Export… → Export All Sessions…
 Choose output format:
 - **One file per session** — saves into a folder you choose
 - **Single combined file** — includes a navigable table of contents
+
+### Export a Folder
+
+Right-click a folder in the Sessions panel → **📁 Export Folder to Markdown…** (or `Ctrl+Shift+P` → **Chat Wizard: Export… → Export Folder to Markdown…**).
+
+- **The whole subtree goes in.** A folder means the folder *and* all of its nested child folders, exactly like expanding it in the tree; chats are written newest first. This works for your own folders and for the auto-classified ones under **Group by Context**.
+- **One file, chats clearly separated.** The document starts with the folder path and the chat count, then each chat keeps its own title and turns — the chats are divided by a visible rule line:
+
+  ```
+  ---------------------------------------
+  ```
+
+- **The file is named after the folder path**, so `Git/Branching` becomes `git-branching.md` (you can change it in the save dialog). Nothing in the folder is modified — the export is a copy.
+- An empty folder (no chats, including in its subfolders) tells you so instead of writing an empty file.
 
 ### Export an Excerpt
 
@@ -1323,7 +1381,8 @@ A 🐿️ squirrel mascot in the status bar cycles through useful tips about Cha
 ### How It Works
 
 - The status bar shows 🐿️ **Did you know?** with a tip taken from the user guide's own section headings
-- A new tip appears every **10 minutes** (`chatwizard.didYouKnowInterval`, default `600` seconds) while you work
+- A new tip appears every **15 minutes** (`chatwizard.didYouKnowInterval`, default `900` seconds) while you work
+- Only **one tip is shown at a time** — if the previous tip is still on screen (say, you stepped away from the computer), the next tick is skipped instead of stacking another notification
 - Clicking the squirrel opens the matching section of the user guide
 - Tips are parsed from `user-guide.md` at runtime (H2 + H3 headings, de-duplicated, TOC skipped), so they stay in sync as this guide evolves
 
@@ -1443,7 +1502,7 @@ The Commands panel has no separate enable flag: it reuses the source toggles abo
 | `chatwizard.codeBlockHighlightColor` | `#EA5C00` | Highlight when jumping to a code block (blank = disabled) |
 | `chatwizard.scrollToFirstCodeBlock` | `true` | Auto-scroll to the first code block when opening from Code Blocks |
 | `chatwizard.tooltipLabelColor` | `""` | Label colour in session hover tooltips (blank = theme default) |
-| `chatwizard.didYouKnowInterval` | `600` | Seconds between 🐿️ nudges (`0` = disabled) |
+| `chatwizard.didYouKnowInterval` | `900` | Seconds between 🐿️ nudges (`0` = disabled) |
 
 ---
 
@@ -1460,9 +1519,9 @@ Each of the seven category commands opens a QuickPick with these actions:
 |-------|----------------|
 | **Chat Wizard: View…** | Code Blocks · Prompt Library · Analytics Dashboard · Timeline |
 | **Chat Wizard: Search…** | Full-Text Search · Search Annotations · Find Sessions by Topic (Semantic) |
-| **Chat Wizard: Filter & Sort…** | Filter Sessions… · Configure Sort Order… · Filter Code Blocks… |
+| **Chat Wizard: Filter & Sort…** | Filter Sessions… · Select Folders to Filter… · Clear Folder Filter · Configure Sort Order… · Filter Code Blocks… |
 | **Chat Wizard: Session…** | Set Session Status… · Filter by Status… · Add/Remove Bookmark… · Add/Remove/Clear Tags · Tag Active Session · Regenerate Title · Regenerate All Titles · Regenerate Summary · Pin/Unpin · Group Sessions… · Inject as Context… · Reveal in Explorer · Add Annotation… · Generate Digest · Combine Chats (current view)… |
-| **Chat Wizard: Export…** | Export All Sessions… · Export Selected Sessions… · Export Session Excerpt… · Export Session to Markdown · Export Selected from Tree… · Export to Obsidian · Export to Notion · Forget Notion API Key |
+| **Chat Wizard: Export…** | Export All Sessions… · Export Selected Sessions… · Export Folder to Markdown… · Export Session Excerpt… · Export Session to Markdown · Export Selected from Tree… · Export to Obsidian · Export to Notion · Forget Notion API Key |
 | **Chat Wizard: Folder & Archive…** | Create Folder · Create Subfolder · Rename Folder · Delete Folder · Move Session to Folder… · Archive Session · Delete Archived Session · Show Archive Statistics |
 | **Chat Wizard: Settings…** | Manage Watched Workspaces · Rescan Sessions · Start MCP Server · Stop MCP Server · Copy MCP Config to Clipboard · Rotate MCP Token · Set Up Global Copilot Instructions · Connect GitHub Copilot · Show File Session History |
 
@@ -1499,7 +1558,8 @@ These stay out of the palette because they act on the item you are pointing at:
 | Area | Actions |
 |------|---------|
 | Session context menu | Pin/Unpin · Export to Markdown · Export Selected… · Inject as Context… · Reveal in Explorer · Archive Session · Delete Archived Session · Add/Remove Tag · Regenerate Summary · Regenerate Title(s) · Set Session Status… · Add/Remove Bookmark… · Move Session to Folder… |
-| Session title bar | Filter Sessions · Group Sessions… · Configure Sort Order · Create Folder · Combine Chats · per-field sort buttons · Export All · Export Selected · Filter by Status |
+| Folder context menu | Create Subfolder · Rename Folder · Delete Folder · Export Folder to Markdown… |
+| Session title bar | Filter Sessions · Select Folders to Filter… · Clear Folder Filter (only while a folder filter is on) · Group Sessions… · Configure Sort Order · Create Folder · Combine Chats · per-field sort buttons · Export All · Export Selected · Filter by Status |
 | Code Blocks title bar | Filter Code Blocks · Group/Ungroup · sort by Date / Workspace / Length / Session Title / Language |
 | Commands title bar | Refresh Commands · Filter Agent Logs… · Show Details for Selection |
 | Logs row menus | Copy · Open Session · Show Details · Run in Terminal · Open Visual Diff · Open Patch · Copy Change · Open File |

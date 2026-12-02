@@ -37,7 +37,11 @@
  *
  * Phase 4: the composite also fans one `LogViewFilters` set out to all
  * sections and prefixes their subtitles with `· N failed` / `· filtered`, so
- * the section header always describes exactly the rows below it.
+ * the section header always describes exactly the rows below it. A section that
+ * filled its row budget adds `· capped` — the workspace scope and the row cap
+ * are resolved by `queryScopedEvents` (see `scopedEventQuery.ts`), so the rows
+ * counted here are the rows of the open workspace rather than the newest rows
+ * of the whole store.
  */
 
 import * as vscode from 'vscode';
@@ -51,6 +55,7 @@ import {
     ToolCallsProvider,
     ToolCallsGroupItem,
     ToolCallLeafItem,
+    ToolCallRunItem,
     ToolCallsTreeNode,
 } from './toolCallsProvider';
 import {
@@ -61,6 +66,7 @@ import {
 } from './unifiedTimelineProvider';
 import {
     DiffExplorerProvider,
+    DiffSessionGroupItem,
     DiffFileGroupItem,
     DiffEventLeafItem,
     DiffExplorerTreeNode,
@@ -107,25 +113,32 @@ export interface CommandsSectionCounts {
     failedCommands?: number;
     /** True when a search / agent / kind / failures filter is active (optional). */
     filtered?: boolean;
+    /**
+     * Sections whose row budget ran out (optional): the store holds older rows
+     * for the active workspace that the section does not render. Saying so is
+     * what keeps a truncated list from looking like the whole history.
+     */
+    capped?: Partial<Record<CommandsSubViewId, boolean>>;
 }
 
 /** Section subtitle, e.g. "12 commands · 2 failed" or "8 changes · 3 files". */
 export function describeCommandsSection(subView: CommandsSubViewId, counts: CommandsSectionCounts): string {
     const plural = (n: number, word: string): string => `${n} ${word}${n === 1 ? '' : 's'}`;
     const filterSuffix = counts.filtered ? ' · filtered' : '';
+    const cappedSuffix = counts.capped?.[subView] ? ' · capped' : '';
     switch (subView) {
         case 'executedCommands': {
             const failed = counts.failedCommands && counts.failedCommands > 0
                 ? ` · ${counts.failedCommands} failed`
                 : '';
-            return `${plural(counts.commands, 'command')}${failed}${filterSuffix}`;
+            return `${plural(counts.commands, 'command')}${failed}${filterSuffix}${cappedSuffix}`;
         }
         case 'toolCalls':
-            return `${plural(counts.toolCalls, 'tool call')}${filterSuffix}`;
+            return `${plural(counts.toolCalls, 'tool call')}${filterSuffix}${cappedSuffix}`;
         case 'timeline':
-            return `${plural(counts.events, 'event')}${filterSuffix}`;
+            return `${plural(counts.events, 'event')}${filterSuffix}${cappedSuffix}`;
         case 'diffs':
-            return `${plural(counts.changes, 'change')} · ${plural(counts.files, 'file')}${filterSuffix}`;
+            return `${plural(counts.changes, 'change')} · ${plural(counts.files, 'file')}${filterSuffix}${cappedSuffix}`;
     }
 }
 
@@ -203,9 +216,9 @@ export function eventOfCommandsNode(node: unknown): LogEvent | undefined {
 export function subViewOfCommandsNode(node: unknown): CommandsSubViewId | undefined {
     if (node instanceof CommandsSectionItem) { return node.subView; }
     if (node instanceof ExecCommandsGroupItem || node instanceof ExecCommandsLeafItem) { return 'executedCommands'; }
-    if (node instanceof ToolCallsGroupItem || node instanceof ToolCallLeafItem) { return 'toolCalls'; }
+    if (node instanceof ToolCallsGroupItem || node instanceof ToolCallLeafItem || node instanceof ToolCallRunItem) { return 'toolCalls'; }
     if (node instanceof TimelineGroupItem || node instanceof TimelineEventItem) { return 'timeline'; }
-    if (node instanceof DiffFileGroupItem || node instanceof DiffEventLeafItem) { return 'diffs'; }
+    if (node instanceof DiffSessionGroupItem || node instanceof DiffFileGroupItem || node instanceof DiffEventLeafItem) { return 'diffs'; }
     return undefined;
 }
 
@@ -329,14 +342,19 @@ export class CommandsViewProvider implements vscode.TreeDataProvider<CommandsTre
         if (element instanceof ExecCommandsGroupItem || element instanceof ExecCommandsLeafItem) {
             return this.executedCommands.getChildren(element);
         }
-        if (element instanceof ToolCallsGroupItem || element instanceof ToolCallLeafItem) {
+        if (
+            element instanceof ToolCallsGroupItem
+            || element instanceof ToolCallLeafItem
+            || element instanceof ToolCallRunItem
+        ) {
             return this.toolCalls.getChildren(element);
         }
         if (element instanceof TimelineGroupItem || element instanceof TimelineEventItem) {
             return this.timeline.getChildren(element);
         }
         if (
-            element instanceof DiffFileGroupItem
+            element instanceof DiffSessionGroupItem
+            || element instanceof DiffFileGroupItem
             || element instanceof DiffEventLeafItem
         ) {
             return this.diffs.getChildren(element);
@@ -359,7 +377,7 @@ export class CommandsViewProvider implements vscode.TreeDataProvider<CommandsTre
                     ? (this.executedCommands.getParent(element) ?? this.section('executedCommands'))
                     : this.section('executedCommands');
             case 'toolCalls':
-                return element instanceof ToolCallLeafItem
+                return element instanceof ToolCallLeafItem || element instanceof ToolCallRunItem
                     ? (this.toolCalls.getParent(element) ?? this.section('toolCalls'))
                     : this.section('toolCalls');
             case 'timeline':
@@ -381,7 +399,6 @@ export class CommandsViewProvider implements vscode.TreeDataProvider<CommandsTre
         const groups = this.executedCommands.getGroups();
         const toolCallGroups = this.toolCalls.getGroups();
         const timelineGroups = this.timeline.getGroups();
-        const fileGroups = this.diffs.getFileGroups();
         let failedCommands = 0;
         for (const group of groups) {
             for (const command of group.commands) {
@@ -392,10 +409,21 @@ export class CommandsViewProvider implements vscode.TreeDataProvider<CommandsTre
             commands: groups.reduce((total, g) => total + g.commands.length, 0),
             toolCalls: toolCallGroups.reduce((total, g) => total + g.events.length, 0),
             events: timelineGroups.reduce((total, g) => total + g.events.length, 0),
-            changes: fileGroups.reduce((total, f) => total + f.events.length, 0),
-            files: fileGroups.length,
+            // The Diff Explorer groups per session and then per file, so a file
+            // touched by three chats is three file rows: the subtitle counts the
+            // changes it renders and the *distinct* files behind them.
+            changes: this.diffs.getTotalEvents(),
+            files: this.diffs.getDistinctFileCount(),
             failedCommands,
             filtered: this.filtersActive(),
+            // Per section: each one has its own row budget, so a capped
+            // Diff Explorer must not mark the Terminal Commands list as capped.
+            capped: {
+                executedCommands: this.executedCommands.isCapped(),
+                toolCalls: this.toolCalls.isCapped(),
+                timeline: this.timeline.isCapped(),
+                diffs: this.diffs.isCapped(),
+            },
         };
     }
 

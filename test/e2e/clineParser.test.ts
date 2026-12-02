@@ -88,7 +88,7 @@ suite('clineParser', () => {
         assert.ok(!assistantMsg.content.includes('read_file'), 'tool_use content should be excluded');
     });
 
-    test('empty turns (tool-only entries) are excluded from messages', async () => {
+    test('tool-only turns are kept as chip-only assistant messages', async () => {
         const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cline-test-'));
         try {
             const conv = [
@@ -101,10 +101,17 @@ suite('clineParser', () => {
                 JSON.stringify(conv)
             );
             const result = await parseClineTask(tmpDir);
-            // The tool-only assistant turn has no text content → excluded.
-            assert.strictEqual(result.session.messages.length, 2);
+            // The tool-only assistant turn has no prose but does have a chip, so
+            // it must exist in `messages`: the reader renders the chip and the
+            // Commands view numbers its events by this same array (dropping the
+            // turn shifted every later message index).
+            assert.strictEqual(result.session.messages.length, 3);
             assert.strictEqual(result.session.messages[0].role, 'user');
-            assert.strictEqual(result.session.messages[1].role, 'user');
+            assert.strictEqual(result.session.messages[1].role, 'assistant');
+            assert.strictEqual(result.session.messages[1].content, '');
+            assert.strictEqual(result.session.messages[1].blocks?.length, 1);
+            assert.strictEqual(result.session.messages[1].blocks?.[0].kind, 'tool');
+            assert.strictEqual(result.session.messages[2].role, 'user');
         } finally {
             removeTempDir(tmpDir);
         }

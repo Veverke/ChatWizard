@@ -38,13 +38,23 @@ export const UNCLASSIFIED_CATEGORY = 'Unclassified';
 export interface FolderStructure {
     /** Root folder names, in the order the Sessions view lists them. */
     roots: string[];
+    /**
+     * Root folder names **you** created by hand (`SessionFolder.manual`).
+     *
+     * The Knowledge Base counts categories against the model's own topics only:
+     * a top-level folder the user added is a *user folder*, not a computed
+     * category, even though it renders as a slice of the same chart.
+     */
+    userRoots: string[];
     /** sessionId → folder names, root first. */
     paths: Map<string, string[]>;
+    /** How many folders of the structure were created/amended by the user (all levels). */
+    userFolderCount: number;
 }
 
 /** The neutral value, for callers that would otherwise pass `null` around. */
 export function emptyFolderStructure(): FolderStructure {
-    return { roots: [], paths: new Map() };
+    return { roots: [], userRoots: [], paths: new Map(), userFolderCount: 0 };
 }
 
 /**
@@ -79,11 +89,16 @@ export function indexFolderStructure(
 
     // A folder whose parent is missing (e.g. a hand-edited file) is a root.
     for (const folder of folders.values()) {
+        if (folder.manual === true) { structure.userFolderCount++; }
         if (!folder.parentId || !folders.has(folder.parentId)) {
             structure.roots.push(folder.name);
+            // `manual` marks a folder the user created/kept inside the tree —
+            // it is theirs, not a category the model proposed.
+            if (folder.manual === true) { structure.userRoots.push(folder.name); }
         }
     }
     structure.roots.sort((a, b) => a.localeCompare(b));
+    structure.userRoots.sort((a, b) => a.localeCompare(b));
 
     const byDepth = [...folders.values()].sort((a, b) =>
         pathOf(a.id).length - pathOf(b.id).length || a.id.localeCompare(b.id));
@@ -106,6 +121,14 @@ export interface StructureAppliedClassifications {
      * views. `undefined` when no tree exists (labels are the structure then).
      */
     categoryOrder: string[] | undefined;
+    /**
+     * The subset of {@link categoryOrder} that **you** created by hand. They are
+     * rendered like any other category but are counted as *user folders*, never
+     * as computed categories.
+     */
+    userCategories: string[] | undefined;
+    /** How many folders of the structure the user created/amended (all levels). */
+    userFolderCount: number;
 }
 
 /**
@@ -126,7 +149,7 @@ export function applyFolderStructure(
 ): StructureAppliedClassifications {
     const structure = indexFolderStructure(folders);
     if (structure.roots.length === 0) {
-        return { classifications, categoryOrder: undefined };
+        return { classifications, categoryOrder: undefined, userCategories: undefined, userFolderCount: 0 };
     }
 
     let hasUnclassified = false;
@@ -148,6 +171,8 @@ export function applyFolderStructure(
         categoryOrder: hasUnclassified
             ? [...structure.roots, UNCLASSIFIED_CATEGORY]
             : structure.roots,
+        userCategories: structure.userRoots.length > 0 ? structure.userRoots : undefined,
+        userFolderCount: structure.userFolderCount,
     };
 }
 

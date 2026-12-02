@@ -21,10 +21,11 @@
 import BetterSqlite3 from 'better-sqlite3';
 import * as path from 'path';
 import * as fs from 'fs';
-import { Session, Message, SessionSource, RemovedTurn } from '../types/index';
+import { Session, Message, SessionSource, RemovedTurn, MessageBlock } from '../types/index';
 import type { SessionIndex } from '../index/sessionIndex';
 import { CACHE_SCHEMA_VERSION } from './schemaVersion';
 import { GLOBAL_WORKSPACE_IDS, PATH_SCOPED_SOURCES, filterSessionsByWorkspaceScope } from '../watcher/sessionScopeFilter';
+import type { WorkspaceAlias, WorkspaceIdentityRecord } from '../workspace/workspaceLinks';
 
 // ── Public Types ─────────────────────────────────────────────────────────────
 
@@ -70,6 +71,15 @@ export interface DbSessionRow {
     sub_source: string | null;
     archived: number;
     user_archived: number;
+    /**
+     * `CACHE_SCHEMA_VERSION` of the build whose parser produced this row's
+     * `messages.blocks` (schema v7). `NULL` for rows written before v7.
+     *
+     * `loadAll` only restores rows written by the running build's parser, so an
+     * upgrade re-parses each chat exactly once — per session, hence per
+     * workspace scope (see `loadAll`).
+     */
+    parse_version: number | null;
 }
 
 export interface DbMessageRow {
@@ -81,6 +91,8 @@ export interface DbMessageRow {
     message_index: number;
     skipped: number;
     interrupted: number;
+    /** JSON array of `MessageBlock`s (schema v4). Null for pre-v4 rows. */
+    blocks: string | null;
 }
 
 export interface DbCodeBlockRow {
@@ -118,9 +130,34 @@ export interface DbRemovedTurnRow {
     removed_at: string;
 }
 
+/** Row shape of the `workspace_identity` table (rename tracking). */
+export interface DbWorkspaceIdentityRow {
+    path: string;
+    repo_key: string | null;
+    remote: string | null;
+    root_commit: string | null;
+    last_seen: string;
+}
+
+/** Row shape of the `workspace_alias` table (rename tracking). */
+export interface DbWorkspaceAliasRow {
+    old_path: string;
+    new_path: string;
+    status: string;
+    created_at: string;
+}
+
 export interface ICacheManager {
     open(): void;
     loadAll(index: SessionIndex, workspaceIds?: string[], openFolderPaths?: string[]): Promise<void>;
+    /**
+     * Parse versions whose cached sessions the last `loadAll` withheld because
+     * they were produced by another parser build (schema v7).
+     *
+     * Diagnostics only: those sessions are left out of the index on purpose, so
+     * the watcher re-parses them. Empty in the steady state.
+     */
+    readonly skippedParseVersions: readonly (number | null)[];
     upsertSession(session: Session): void;
     upsertSessions(sessions: Session[]): void;
     removeSession(sessionId: string): void;
@@ -140,6 +177,19 @@ export interface ICacheManager {
     /** Cached chat title for a session id (works without the session being indexed). */
     getSessionTitle(sessionId: string): string | undefined;
     setParseState(filePath: string, state: ParseState): void;
+
+    // ── Rename tracking (schema v3) ──────────────────────────────────────────
+    /** Records (or refreshes) the repository fingerprint of a workspace folder. */
+    upsertWorkspaceIdentity(record: WorkspaceIdentityRecord): void;
+    /** Every folder Chat Wizard has fingerprinted, including folders that are gone. */
+    getWorkspaceIdentities(): WorkspaceIdentityRecord[];
+    /** Records an accepted (`auto` / `user`) or refused (`rejected`) folder link. */
+    upsertWorkspaceAlias(alias: WorkspaceAlias): void;
+    /** Removes a link (the "Unlink previous location" command). */
+    deleteWorkspaceAlias(oldPath: string): void;
+    /** Every folder link, including refusals. */
+    getWorkspaceAliases(): WorkspaceAlias[];
+
     searchFts(query: string, limit?: number): FtsResult[];
     addTag(sessionId: string, label: string): void;
     removeTag(sessionId: string, label: string): void;
@@ -163,6 +213,12 @@ export class CacheManager implements ICacheManager {
     private db: BetterSqlite3.Database | null = null;
     private readonly _dbPath: string;
     private _isOpen = false;
+
+    /**
+     * Parse versions withheld by the latest `loadAll` (schema v7).
+     * Diagnostics only — see `skippedParseVersions`.
+     */
+    private _lastSkippedParseVersions: (number | null)[] = [];
 
     // Prepared statements — created once in _initDb()
     private stmt: {
@@ -197,6 +253,12 @@ export class CacheManager implements ICacheManager {
         deleteRemovedTurnsForSession: BetterSqlite3.Statement;
         deleteCodeBlocksForMessage: BetterSqlite3.Statement;
         deleteFtsForMessage: BetterSqlite3.Statement;
+        // Rename tracking (schema v3)
+        upsertWorkspaceIdentity: BetterSqlite3.Statement;
+        getAllWorkspaceIdentities: BetterSqlite3.Statement;
+        upsertWorkspaceAlias: BetterSqlite3.Statement;
+        deleteWorkspaceAlias: BetterSqlite3.Statement;
+        getAllWorkspaceAliases: BetterSqlite3.Statement;
     } | null = null;
 
     constructor(storageDir: string) {
@@ -209,6 +271,10 @@ export class CacheManager implements ICacheManager {
 
     get dbPath(): string {
         return this._dbPath;
+    }
+
+    get skippedParseVersions(): readonly (number | null)[] {
+        return this._lastSkippedParseVersions;
     }
 
     // ── Initialization ───────────────────────────────────────────────────────
@@ -260,9 +326,81 @@ export class CacheManager implements ICacheManager {
         if (userVersion < CACHE_SCHEMA_VERSION) {
             // Build schema from scratch
             this.db.exec(SCHEMA_SQL);
+            this._migrateColumns();
+            this._resetParseState();
             this.db.pragma(`user_version = ${CACHE_SCHEMA_VERSION}`);
+            // Nothing to mark here: invalidation is **per row**. Every row
+            // `upsertSession()` writes is stamped with
+            // `sessions.parse_version = CACHE_SCHEMA_VERSION`; the rows an
+            // upgrade keeps still carry the older (or, for pre-v7 caches, a
+            // `NULL`) stamp, so `loadAll` withholds them and the watcher
+            // re-parses exactly those chats once (see `loadAll`). A brand-new
+            // database has no rows at all, so its first parse stamps 7 as it
+            // goes — no global marker needed.
         }
         // If userVersion === CACHE_SCHEMA_VERSION, schema is already up-to-date
+    }
+
+    /**
+     * Drops the parse-state bookkeeping on a schema bump.
+     *
+     * Historically this was *the* re-parse trigger: versions 4–6 cleared
+     * `parse_state` and expected the next startup to re-read every file. It
+     * never did — `FileWatcher.start()` skips `buildInitialIndex()` as soon as
+     * the cache restored a single session, and `parse_state` is not consulted
+     * on that path (nothing calls `_isFileUnchanged`), so the cached
+     * `messages.blocks` survived every upgrade. Kept for older databases and for
+     * an incremental parser that may return, but the **effective** invalidation
+     * is `sessions.parse_version`: `loadAll` only restores rows written by the
+     * running build's parser, and anything it withholds is re-parsed.
+     */
+    private _resetParseState(): void {
+        if (!this.db) { return; }
+        try {
+            this.db.exec('DELETE FROM parse_state');
+        } catch {
+            // `parse_state` may not exist yet on a partially built DB.
+        }
+    }
+
+    /**
+     * Additive column migrations.
+     *
+     * `CREATE TABLE IF NOT EXISTS` cannot add a column to a table that already
+     * exists, so a schema bump alone would leave an older cache without
+     * `messages.blocks`. Adding the column in place keeps every user artefact
+     * (tags, bookmarks, notes, folders, removed turns) instead of forcing a
+     * rebuild of the whole database.
+     */
+    private _migrateColumns(): void {
+        if (!this.db) { return; }
+
+        const columns = this.db.prepare('PRAGMA table_info(messages)').all() as { name: string }[];
+        if (!columns.some((column) => column.name === 'blocks')) {
+            try {
+                this.db.exec('ALTER TABLE messages ADD COLUMN blocks TEXT');
+            } catch {
+                // Column already added by a concurrent IDE sharing the cache — safe to ignore.
+            }
+            // Every cached session predates block capture; `_resetParseState()` (run
+            // on the same version bump) makes them re-parse once so their reasoning /
+            // tool-call blocks materialize instead of loading `blocks = NULL` forever
+            // because the source file has not changed.
+        }
+
+        // Schema v7 — which parser produced a row's `messages.blocks`. Rows that
+        // predate the column keep `NULL` on purpose: that is what makes
+        // `loadAll` withhold them, so their blocks are re-parsed by *this*
+        // build's parser instead of being restored verbatim (the bug behind
+        // "Terminal Commands and the Diff Explorer read 0 for a workspace").
+        const sessionColumns = this.db.prepare('PRAGMA table_info(sessions)').all() as { name: string }[];
+        if (!sessionColumns.some((column) => column.name === 'parse_version')) {
+            try {
+                this.db.exec('ALTER TABLE sessions ADD COLUMN parse_version INTEGER');
+            } catch {
+                // Column already added by a concurrent IDE sharing the cache — safe to ignore.
+            }
+        }
     }
 
     private _prepareStatements(): void {
@@ -272,10 +410,10 @@ export class CacheManager implements ICacheManager {
             upsertSession: this.db.prepare(`
                 INSERT INTO sessions (id, source, workspace_id, workspace_path, title, model,
                     file_path, file_size_bytes, created_at, updated_at, parse_errors, source_notes,
-                    is_compacted, compaction_summary, sub_source, archived, user_archived)
+                    is_compacted, compaction_summary, sub_source, archived, user_archived, parse_version)
                 VALUES (@id, @source, @workspaceId, @workspacePath, @title, @model,
                     @filePath, @fileSizeBytes, @createdAt, @updatedAt, @parseErrors, @sourceNotes,
-                    @isCompacted, @compactionSummary, @subSource, @archived, @userArchived)
+                    @isCompacted, @compactionSummary, @subSource, @archived, @userArchived, @parseVersion)
                 ON CONFLICT(id) DO UPDATE SET
                     source = excluded.source,
                     workspace_id = excluded.workspace_id,
@@ -292,19 +430,21 @@ export class CacheManager implements ICacheManager {
                     compaction_summary = excluded.compaction_summary,
                     sub_source = excluded.sub_source,
                     archived = excluded.archived,
-                    user_archived = excluded.user_archived
+                    user_archived = excluded.user_archived,
+                    parse_version = excluded.parse_version
             `),
 
             upsertMessage: this.db.prepare(`
-                INSERT INTO messages (id, session_id, role, content, timestamp, message_index, skipped, interrupted)
-                VALUES (@id, @sessionId, @role, @content, @timestamp, @messageIndex, @skipped, @interrupted)
+                INSERT INTO messages (id, session_id, role, content, timestamp, message_index, skipped, interrupted, blocks)
+                VALUES (@id, @sessionId, @role, @content, @timestamp, @messageIndex, @skipped, @interrupted, @blocks)
                 ON CONFLICT(id) DO UPDATE SET
                     role = excluded.role,
                     content = excluded.content,
                     timestamp = excluded.timestamp,
                     message_index = excluded.message_index,
                     skipped = excluded.skipped,
-                    interrupted = excluded.interrupted
+                    interrupted = excluded.interrupted,
+                    blocks = excluded.blocks
             `),
 
             upsertCodeBlock: this.db.prepare(`
@@ -376,6 +516,32 @@ export class CacheManager implements ICacheManager {
             deleteRemovedTurnsForSession: this.db.prepare('DELETE FROM removed_turns WHERE session_id = ?'),
             deleteCodeBlocksForMessage: this.db.prepare('DELETE FROM code_blocks WHERE session_id = ? AND message_id = ?'),
             deleteFtsForMessage: this.db.prepare('DELETE FROM messages_fts WHERE session_id = ? AND message_id = ?'),
+
+            // ── Rename tracking (schema v3) ──────────────────────────────────
+            upsertWorkspaceIdentity: this.db.prepare(`
+                INSERT INTO workspace_identity (path, repo_key, remote, root_commit, last_seen)
+                VALUES (@path, @repoKey, @remote, @rootCommit, @lastSeen)
+                ON CONFLICT(path) DO UPDATE SET
+                    repo_key = excluded.repo_key,
+                    remote = excluded.remote,
+                    root_commit = excluded.root_commit,
+                    last_seen = excluded.last_seen
+            `),
+            getAllWorkspaceIdentities: this.db.prepare(
+                'SELECT * FROM workspace_identity ORDER BY last_seen DESC'
+            ),
+            upsertWorkspaceAlias: this.db.prepare(`
+                INSERT INTO workspace_alias (old_path, new_path, status, created_at)
+                VALUES (@oldPath, @newPath, @status, @createdAt)
+                ON CONFLICT(old_path) DO UPDATE SET
+                    new_path = excluded.new_path,
+                    status = excluded.status,
+                    created_at = excluded.created_at
+            `),
+            deleteWorkspaceAlias: this.db.prepare('DELETE FROM workspace_alias WHERE old_path = ?'),
+            getAllWorkspaceAliases: this.db.prepare(
+                'SELECT * FROM workspace_alias ORDER BY created_at DESC'
+            ),
         };
     }
 
@@ -390,6 +556,11 @@ export class CacheManager implements ICacheManager {
         if (!this.db || !this.stmt) {
             throw new Error('CacheManager failed to open database');
         }
+
+        // Reset the diagnostic first: callers (the startup log in
+        // `extension.ts`) read it right after this call and must never see a
+        // previous pass's outcome.
+        this._lastSkippedParseVersions = [];
 
         // If workspaceIds is explicitly empty, load nothing
         if (workspaceIds && workspaceIds.length === 0) { return; }
@@ -437,6 +608,32 @@ export class CacheManager implements ICacheManager {
             // No filter — load all sessions (backward compat)
             sessionRows = this.stmt.getAllSessions.all() as DbSessionRow[];
         }
+        if (sessionRows.length === 0) { return; }
+
+        // ── Parse-version guard (schema v7) ───────────────────────────────────
+        // Restoring a row whose `messages.blocks` were produced by a *different*
+        // parser output version would freeze that chat: the warm start in
+        // `FileWatcher.start()` skips `buildInitialIndex()`, and an unchanged
+        // chat file raises no watcher event, so nothing would ever re-parse it.
+        // That is exactly how a fixed tool vocabulary (`powershell` / `edit` /
+        // `create` → `command` / `fileEdit`) failed to reach Terminal Commands
+        // and the Diff Explorer while the cached blocks stayed anonymous `tool`
+        // blocks. Leaving such rows out of the index makes them "missing on
+        // disk" to the watcher, which re-parses them (`buildInitialIndex` on a
+        // cold start, `reconcileMissingSessionsAsync` on a warm one).
+        //
+        // The check is per row, not per database, on purpose: a re-parse only
+        // covers the *current window's* workspace scope, so a global stamp would
+        // let the first window to start vouch for every other repository.
+        const staleVersions = new Set<number | null>();
+        sessionRows = sessionRows.filter((row) => {
+            if (row.parse_version === CACHE_SCHEMA_VERSION) { return true; }
+            staleVersions.add(row.parse_version ?? null);
+            return false;
+        });
+        // Assigned before the early return: withholding *every* row is the
+        // upgrade case, and it is the one worth reporting in the log.
+        this._lastSkippedParseVersions = [...staleVersions];
         if (sessionRows.length === 0) { return; }
 
         // Load all messages in a single query and group by session_id
@@ -716,6 +913,74 @@ export class CacheManager implements ICacheManager {
         });
     }
 
+    // ── Rename tracking (schema v3) ───────────────────────────────────────────
+
+    /**
+     * Records (or refreshes) the repository fingerprint of a workspace folder.
+     *
+     * Rows are never deleted on purpose: once a folder disappears, the row is the
+     * only way to recognise that the *new* folder is the same repository.
+     */
+    upsertWorkspaceIdentity(record: WorkspaceIdentityRecord): void {
+        if (!this.db || !this.stmt) { this.open(); }
+        if (!this.db || !this.stmt) { return; }
+        this.stmt.upsertWorkspaceIdentity.run({
+            path: record.path,
+            repoKey: record.repoKey ?? null,
+            remote: record.remote ?? null,
+            rootCommit: record.rootCommit ?? null,
+            lastSeen: record.lastSeen,
+        });
+    }
+
+    /** Every folder Chat Wizard has fingerprinted, including folders that are gone. */
+    getWorkspaceIdentities(): WorkspaceIdentityRecord[] {
+        if (!this.db || !this.stmt) { this.open(); }
+        if (!this.db || !this.stmt) { return []; }
+        const rows = this.stmt.getAllWorkspaceIdentities.all() as DbWorkspaceIdentityRow[];
+        return rows.map(row => ({
+            path: row.path,
+            repoKey: row.repo_key ?? undefined,
+            remote: row.remote ?? undefined,
+            rootCommit: row.root_commit ?? undefined,
+            lastSeen: row.last_seen,
+        }));
+    }
+
+    /** Records an accepted (`auto` / `user`) or refused (`rejected`) folder link. */
+    upsertWorkspaceAlias(alias: WorkspaceAlias): void {
+        if (!this.db || !this.stmt) { this.open(); }
+        if (!this.db || !this.stmt) { return; }
+        this.stmt.upsertWorkspaceAlias.run({
+            oldPath: alias.oldPath,
+            newPath: alias.newPath,
+            status: alias.status,
+            createdAt: alias.createdAt,
+        });
+    }
+
+    /** Removes a link (the "Unlink previous location" command). */
+    deleteWorkspaceAlias(oldPath: string): void {
+        if (!this.db || !this.stmt) { this.open(); }
+        if (!this.db || !this.stmt) { return; }
+        this.stmt.deleteWorkspaceAlias.run(oldPath);
+    }
+
+    /** Every folder link, including refusals. */
+    getWorkspaceAliases(): WorkspaceAlias[] {
+        if (!this.db || !this.stmt) { this.open(); }
+        if (!this.db || !this.stmt) { return []; }
+        const rows = this.stmt.getAllWorkspaceAliases.all() as DbWorkspaceAliasRow[];
+        return rows.map(row => ({
+            oldPath: row.old_path,
+            newPath: row.new_path,
+            status: (row.status === 'auto' || row.status === 'user' || row.status === 'rejected')
+                ? row.status
+                : 'user',
+            createdAt: row.created_at,
+        }));
+    }
+
     /**
      * Full-text search using FTS5 BM25 ranking.
      * Returns ranked results with snippets.
@@ -883,6 +1148,7 @@ export class CacheManager implements ICacheManager {
                 messageIndex: i,
                 skipped: msg.skipped ? 1 : 0,
                 interrupted: msg.interrupted ? 1 : 0,
+                blocks: msg.blocks && msg.blocks.length > 0 ? JSON.stringify(msg.blocks) : null,
             });
 
             // Code blocks of a removed turn must not resurface in the
@@ -932,7 +1198,30 @@ export class CacheManager implements ICacheManager {
             subSource: session.subSource ?? null,
             archived: session.archived ? 1 : 0,
             userArchived: session.userArchived ? 1 : 0,
+            // Stamp which parser produced this row's blocks (schema v7).
+            parseVersion: CACHE_SCHEMA_VERSION,
         };
+    }
+
+    /**
+     * Decode the `messages.blocks` JSON column.
+     *
+     * Defensive: a malformed / hand-edited payload must never break session
+     * loading — the reader simply falls back to prose (`Message.content`).
+     */
+    private _parseBlocks(raw: string | null): MessageBlock[] | undefined {
+        if (!raw) { return undefined; }
+        try {
+            const parsed = JSON.parse(raw) as unknown;
+            if (!Array.isArray(parsed)) { return undefined; }
+            const blocks = parsed.filter(
+                (block): block is MessageBlock =>
+                    !!block && typeof block === 'object' && typeof (block as { kind?: unknown }).kind === 'string'
+            );
+            return blocks.length > 0 ? blocks : undefined;
+        } catch {
+            return undefined;
+        }
     }
 
     private _rowToSession(row: DbSessionRow, msgRows: DbMessageRow[], removedIds?: Set<string>): Session {
@@ -945,6 +1234,7 @@ export class CacheManager implements ICacheManager {
             skipped: m.skipped === 1,
             interrupted: m.interrupted === 1,
             removed: removedIds?.has(m.id) || undefined,
+            blocks: this._parseBlocks(m.blocks),
         }));
 
         // Load code blocks for this session
@@ -1014,7 +1304,8 @@ CREATE TABLE IF NOT EXISTS sessions (
     compaction_summary TEXT,
     sub_source    TEXT,
     archived      INTEGER NOT NULL DEFAULT 0,
-    user_archived INTEGER NOT NULL DEFAULT 0
+    user_archived INTEGER NOT NULL DEFAULT 0,
+    parse_version INTEGER
 );
 
 CREATE TABLE IF NOT EXISTS messages (
@@ -1025,7 +1316,8 @@ CREATE TABLE IF NOT EXISTS messages (
     timestamp     TEXT,
     message_index INTEGER NOT NULL,
     skipped       INTEGER NOT NULL DEFAULT 0,
-    interrupted   INTEGER NOT NULL DEFAULT 0
+    interrupted   INTEGER NOT NULL DEFAULT 0,
+    blocks        TEXT
 );
 
 CREATE TABLE IF NOT EXISTS code_blocks (
@@ -1084,6 +1376,26 @@ CREATE TABLE IF NOT EXISTS removed_turns (
     timestamp     TEXT,
     removed_at    TEXT NOT NULL,
     PRIMARY KEY (session_id, message_id)
+);
+
+-- Rename tracking (schema v3) — see src/workspace/workspaceLinks.ts
+-- A workspace folder's identity in VS Code is the hash of its URI, so renaming
+-- a folder orphans every chat stored under the old hash. These two tables let
+-- Chat Wizard remember what a folder *was* (repository fingerprint) and what it
+-- *became* (alias), so old chats stay reachable after a rename.
+CREATE TABLE IF NOT EXISTS workspace_identity (
+    path        TEXT PRIMARY KEY,   -- normalised, lower-case absolute folder path
+    repo_key    TEXT,               -- 'r1:<sha1(remote + rootCommit)>' when it is a repo
+    remote      TEXT,               -- normalised origin URL
+    root_commit TEXT,               -- root commit(s), '|'-joined
+    last_seen   TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS workspace_alias (
+    old_path   TEXT PRIMARY KEY,    -- previous folder (normalised)
+    new_path   TEXT NOT NULL,       -- current folder (normalised)
+    status     TEXT NOT NULL CHECK(status IN ('auto','user','rejected')),
+    created_at TEXT NOT NULL
 );
 
 -- Indices

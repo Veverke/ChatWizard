@@ -18,6 +18,7 @@ import {
     DiffExplorerProvider,
     DiffEventLeafItem,
     DiffFileGroupItem,
+    DiffSessionGroupItem,
     compareDiffFilePaths,
     diffEventIconId,
     isDiffCandidate,
@@ -145,7 +146,7 @@ suite('DiffExplorerProvider — grouping and ordering', () => {
         try { fs.rmSync(dir, { recursive: true }); } catch { /* ignore */ }
     });
 
-    test('groups changes per file, files listed alphabetically', () => {
+    test('groups changes per chat, then per file, files alphabetical', () => {
         service.ingestEvents([
             makeDiff({ id: 'd1', filePath: '/repo/src/a.ts', timestamp: '2026-01-01T10:00:00.000Z' }),
             makeDiff({ id: 'd2', filePath: '/repo/src/b.ts', timestamp: '2026-01-02T10:00:00.000Z' }),
@@ -153,24 +154,91 @@ suite('DiffExplorerProvider — grouping and ordering', () => {
         ]);
 
         const provider = new DiffExplorerProvider(service);
-        const files = provider.getFileGroups();
+        const sessions = provider.getSessionGroups();
 
-        assert.strictEqual(files.length, 3, 'one row per changed file');
-        // The section's direct children are the changed files, by path.
+        assert.strictEqual(sessions.length, 1, 'one row per chat');
+        // The section's direct children are the chats (like the other three
+        // sections), and a chat lists its changed files by path.
+        assert.deepStrictEqual(provider.getChildren(), sessions);
+        const files = sessions[0].fileGroups;
+        assert.strictEqual(files.length, 3, 'one row per changed file inside the chat');
         assert.deepStrictEqual(
             files.map((f) => f.filePath),
             ['/repo/src/a.ts', '/repo/src/b.ts', '/repo/src/new.ts']
         );
-
-        // The file rows ARE the section's children — no workspace binder level.
-        assert.deepStrictEqual(provider.getChildren(), files);
-        assert.strictEqual(provider.getParent(files[0]), undefined, 'file groups are roots');
+        assert.deepStrictEqual(provider.getChildren(sessions[0]), files, 'a chat expands into its files');
+        assert.strictEqual(provider.getParent(sessions[0]), undefined, 'chat groups are roots');
+        assert.strictEqual(provider.getParent(files[0]), sessions[0]);
 
         // Each file expands to its change rows.
         const leaves = provider.getChildren(files[1]) as DiffEventLeafItem[];
         assert.strictEqual(leaves.length, 1);
         assert.strictEqual(leaves[0].event.id, 'd2');
         assert.strictEqual(provider.getParent(leaves[0]), files[1]);
+    });
+
+    test('chat rows are ordered newest change first', () => {
+        service.ingestEvents([
+            makeDiff({ id: 'old', sessionId: 'sess-old', timestamp: '2026-01-01T10:00:00.000Z' }),
+            makeDiff({ id: 'new', sessionId: 'sess-new', timestamp: '2026-01-05T10:00:00.000Z' }),
+            makeDiff({ id: 'mid', sessionId: 'sess-mid', timestamp: '2026-01-03T10:00:00.000Z' }),
+        ]);
+
+        const sessions = new DiffExplorerProvider(service).getSessionGroups();
+        assert.deepStrictEqual(
+            sessions.map((s) => s.sessionId),
+            ['sess-new', 'sess-mid', 'sess-old']
+        );
+    });
+
+    test('a file changed by two chats appears under each chat but counts once', () => {
+        service.ingestEvents([
+            makeDiff({ id: 'd-a1', sessionId: 'sess-a', filePath: '/repo/src/shared.ts', timestamp: '2026-01-01T10:00:00.000Z' }),
+            makeDiff({ id: 'd-b1', sessionId: 'sess-b', filePath: '/repo/src/shared.ts', timestamp: '2026-01-02T10:00:00.000Z' }),
+            makeDiff({ id: 'd-b2', sessionId: 'sess-b', filePath: '/repo/src/b.ts', timestamp: '2026-01-02T11:00:00.000Z' }),
+        ]);
+
+        const provider = new DiffExplorerProvider(service);
+        const sessions = provider.getSessionGroups();
+        assert.strictEqual(sessions.length, 2);
+        assert.strictEqual(sessions[0].sessionId, 'sess-b', 'newest chat first');
+        assert.deepStrictEqual(sessions[0].fileGroups.map((f) => f.filePath), ['/repo/src/b.ts', '/repo/src/shared.ts']);
+        assert.deepStrictEqual(sessions[1].fileGroups.map((f) => f.filePath), ['/repo/src/shared.ts']);
+
+        // Each chat keeps only its own edits to the shared file.
+        assert.deepStrictEqual(sessions[0].fileGroups[1].events.map((e) => e.id), ['d-b1']);
+        assert.deepStrictEqual(sessions[1].fileGroups[0].events.map((e) => e.id), ['d-a1']);
+
+        assert.strictEqual(provider.getFileGroups().length, 3, 'one file row per chat');
+        assert.strictEqual(provider.getDistinctFileCount(), 2, 'the subtitle counts distinct files');
+        assert.strictEqual(provider.getTotalEvents(), 3);
+    });
+
+    test('chat rows use the live title resolver and show the session counts', () => {
+        service.ingestEvents([
+            makeDiff({ id: 'd1', sessionId: 'sess-a', filePath: '/repo/src/a.ts', timestamp: '2026-01-01T10:00:00.000Z' }),
+            makeDiff({ id: 'd2', sessionId: 'sess-a', filePath: '/repo/src/b.ts', timestamp: '2026-01-02T10:00:00.000Z' }),
+            makeDiff({ id: 'd3', sessionId: 'sess-b', filePath: '/repo/src/c.ts', timestamp: '2026-01-03T10:00:00.000Z' }),
+        ]);
+
+        const provider = new DiffExplorerProvider(service, (id) => id === 'sess-a' ? 'Fix the toolbar' : undefined);
+        const sessions = provider.getSessionGroups();
+
+        assert.strictEqual(sessions[1].label, 'Fix the toolbar', 'the live title wins');
+        assert.match(String(sessions[0].label), /^Session sess-b/, 'a session outside the index falls back to its id');
+        assert.match(String(sessions[1].description), /2 changes · 2 files/, 'counts describe the chat rows below');
+        assert.match(String(sessions[0].description), /1 change · 1 file/, 'singular wording');
+    });
+
+    test('changes without a session id still get a row', () => {
+        service.ingestEvents([
+            makeDiff({ id: 'd1', sessionId: undefined, timestamp: '2026-01-01T10:00:00.000Z' }),
+        ]);
+
+        const sessions = new DiffExplorerProvider(service).getSessionGroups();
+        assert.strictEqual(sessions.length, 1);
+        assert.strictEqual(sessions[0].sessionId, '(no session)');
+        assert.strictEqual(sessions[0].fileGroups.length, 1);
     });
 
     test('change rows inside a file keep the edit timeline (newest first)', () => {
@@ -262,7 +330,9 @@ suite('DiffExplorerProvider — grouping and ordering', () => {
 
         const provider = new DiffExplorerProvider(service);
         // getChildren() before any getFileGroups() read exercises the lazy build.
-        const files = provider.getChildren() as DiffFileGroupItem[];
+        const sessions = provider.getChildren() as DiffSessionGroupItem[];
+        assert.strictEqual(sessions.length, 1, 'the chat is the section root');
+        const files = provider.getChildren(sessions[0]) as DiffFileGroupItem[];
 
         assert.strictEqual(files.length, 1, 'one row per file, however many changes');
         assert.strictEqual(files[0].events.length, 2);
@@ -479,6 +549,57 @@ suite('DiffExplorerProvider — row/helper edge cases', () => {
         const provider = new DiffExplorerProvider(broken);
 
         assert.deepStrictEqual(provider.getFileGroups(), []);
+        assert.strictEqual(provider.isCapped(), false, 'a failed query is not a truncated one');
         assert.strictEqual(provider.getTotalEvents(), 0);
+    });
+});
+
+suite('DiffExplorerProvider — the workspace scope runs in the query', () => {
+    /**
+     * Regression: the section used to pull the newest rows of the whole store
+     * and only *then* drop the other workspaces' rows, so a busy neighbour ate
+     * the row budget and the active workspace looked almost empty (272 changes
+     * across 69 files while a full day of edits was stored).
+     *
+     * The scope must reach the store filter — that is the only place where the
+     * row cap can be applied to the right rows.
+     */
+    test('the active workspace reaches the store query', () => {
+        const calls: Array<{ workspacePaths?: string[]; limit?: number; types?: string[] }> = [];
+        const stub = {
+            getEvents: (filter?: { workspacePaths?: string[]; limit?: number; types?: string[] }) => {
+                calls.push(filter ?? {});
+                return [];
+            },
+        } as unknown as LogService;
+
+        const provider = new DiffExplorerProvider(stub);
+        provider.setWorkspaceScope(['/repos/chatwizard']);
+        provider.getFileGroups();
+
+        assert.deepStrictEqual(calls[0].workspacePaths, ['/repos/chatwizard']);
+        assert.deepStrictEqual(calls[0].types, ['diff', 'fileOperation']);
+        assert.ok((calls[0].limit ?? 0) > 0, 'the section still passes its row budget');
+    });
+
+    test('a filled row budget is reported as capped', () => {
+        // Every row is a candidate, so the budget is consumed by the first
+        // pages and older changes may exist: the section must say so.
+        const template = makeDiff({ id: 'd1', timestamp: '2026-01-01T10:00:00.000Z' }) as DiffEvent;
+        const stub = {
+            getEvents: (filter?: { limit?: number; offset?: number }) => {
+                const offset = filter?.offset ?? 0;
+                return Array.from({ length: filter?.limit ?? 1 }, (_, index) => ({
+                    ...template,
+                    id: `d${offset + index}`,
+                    timestamp: `2026-01-01T10:00:${String((offset + index) % 60).padStart(2, '0')}.000Z`,
+                }));
+            },
+        } as unknown as LogService;
+
+        const provider = new DiffExplorerProvider(stub);
+        provider.getFileGroups();
+
+        assert.strictEqual(provider.isCapped(), true);
     });
 });

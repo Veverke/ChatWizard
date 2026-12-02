@@ -7,6 +7,7 @@ const version = process.env['VSCODE_VERSION'] ?? 'stable';
 export default defineConfig({
     tests: [
         {
+            label: 'e2e',
             version,
             files: ['out/test/e2e/*.test.js', 'out/test/e2e/mcp/**/*.test.js'],
             mocha: {
@@ -16,6 +17,7 @@ export default defineConfig({
             },
         },
         {
+            label: 'unit',
             version,
             files: ['out/test/unit/*.test.js'],
             mocha: {

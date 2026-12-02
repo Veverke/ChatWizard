@@ -130,10 +130,14 @@ export class KbViewProvider implements vscode.WebviewViewProvider {
     }
 
     /**
-     * Shows/hides the (non-blocking) "classifying" indicator.
+     * Shows/hides the "classifying" overlay.
      *
      * Showing is delayed: a run that finishes in a few milliseconds must not make
-     * the badge blink, and the pie chart keeps being fully usable either way.
+     * the overlay blink. While it is up the whole view (chart included) is
+     * covered — a classification in flight means the categories on screen are
+     * still the *previous* (or partial) ones, so they must not be read as the
+     * result. Visibility is tied to the store's busy signal, so the spinner runs
+     * exactly as long as the work does.
      */
     private _setClassifying(active: boolean, label?: string): void {
         // The blocking "Generating…" overlay already says it — do not stack badges.

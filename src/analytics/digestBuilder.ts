@@ -124,7 +124,9 @@ export function buildDigest(
         sessionId: s.id,
         title: s.title,
         summary: getSessionSummary(s, summaries?.get(s.id)),
-        branch: s.chronicleData?.branch ?? undefined,
+        // Same precedence as Group by Branch: ChatWizard's own git snapshot first,
+        // then Copilot's Chronicle record.
+        branch: s.gitContext?.branch ?? s.chronicleData?.branch ?? undefined,
         date: s.updatedAt.slice(0, 10),
     }));
 

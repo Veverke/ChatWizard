@@ -55,6 +55,7 @@ export function registerManageWorkspacesCommand(
                         source: 'copilot' as const,
                         workspacePath: ws.workspacePath,
                         storageDir: ws.storageDir,
+                        missing: ws.missing,
                     }) satisfies ScopedWorkspace)
                 ).catch(() => [] as ScopedWorkspace[]),
                 discoverClaudeWorkspacesAsync().catch(() => [] as ScopedWorkspace[]),
@@ -173,14 +174,22 @@ export function registerManageWorkspacesCommand(
                 const countLabel = approx
                     ? `~${sessionCount.toLocaleString()} session${sessionCount !== 1 ? 's' : ''}`
                     : `${sessionCount.toLocaleString()} session${sessionCount !== 1 ? 's' : ''}`;
+                // A workspace whose folder no longer exists still holds readable chats
+                // (a renamed repository). Flag it instead of hiding it — and point at
+                // the command that adopts it into the current workspace.
+                const isMissing = group.some(ws => ws.missing);
                 workspaceItems.push({
                     wsIds: allIds,
                     workspacePath: representative.workspacePath,
                     totalBytes: groupBytes,
                     sessionCount,
                     sessionCountApprox: approx,
-                    label: path.basename(representative.workspacePath),
-                    description: representative.workspacePath,
+                    label: isMissing
+                        ? `${path.basename(representative.workspacePath)} (folder not found)`
+                        : path.basename(representative.workspacePath),
+                    description: isMissing
+                        ? `${representative.workspacePath}  ·  previous location — use "Chat Wizard: Link Previous Location…"`
+                        : representative.workspacePath,
                     detail: `${formatSize(groupBytes)}  —  ${countLabel}`,
                     picked: isSelected,
                 });
@@ -297,6 +306,9 @@ export function registerManageWorkspacesCommand(
 
             // 8. Persist the new scope and restart the watcher.
             scopeManager.setSelectedIds(newIds);
+            // Re-derive the effective scope (selection + adopted previous locations)
+            // before the watcher restarts, so the new ids are actually collected.
+            scopeManager.recomputeEffective(allAvailable);
             channel.appendLine(
                 `[Chat Wizard] Workspace scope updated — ${newIds.length} workspace(s) selected: ${newIds.join(', ')}`
             );

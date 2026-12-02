@@ -2,8 +2,33 @@
 
 import * as fs from 'fs';
 import * as path from 'path';
-import { Session, Message, CodeBlock, ParseResult } from '../types/index';
+import {
+    CodeBlock,
+    Message,
+    MessageBlock,
+    MessageCommandBlock,
+    MessageFileEditBlock,
+    MessageFileEditOperation,
+    ParseResult,
+    Session,
+} from '../types/index';
 import { extractCodeBlocks } from './claude';
+import {
+    classifyAgentTool,
+    extractCommands,
+    extractCwd,
+    extractFileEditPath,
+    extractPatch,
+    extractSearchReplace,
+    fileOperationOf,
+} from './agentToolMapping';
+import {
+    buildSearchReplaceDiff,
+    countPatchLines,
+    countSearchReplaceLines,
+    parseSearchReplaceBlock,
+} from '../logs/diffText';
+import { BlockPayloadLimits, capMessageBlocks, capPayload } from './blockPayload';
 
 /** Maximum allowed file size (bytes) for api_conversation_history.json. */
 const MAX_FILE_BYTES = 50 * 1024 * 1024; // 50 MB
@@ -19,6 +44,17 @@ const MAX_TITLE_CHARS = 120;
 interface ContentPart {
     type: string;
     text?: string;
+    /** `type: 'thinking'` */
+    thinking?: string;
+    /** `type: 'tool_use'` */
+    id?: string;
+    name?: string;
+    input?: unknown;
+    /** `type: 'tool_result'` */
+    tool_use_id?: string;
+    content?: unknown;
+    is_error?: boolean;
+    success?: boolean;
 }
 
 interface ApiEntry {
@@ -35,6 +71,192 @@ interface UiMessage {
     cwd?: string;
     model?: string;
     modelInfo?: { modelId?: string; providerId?: string; mode?: string };
+    /** Legacy `ask: 'command'` payloads (an XML envelope carrying command + path). */
+    commandString?: string;
+    commandType?: string;
+    /** Legacy `ask: 'tool_use'` / `ask: 'use_mcp_tool'` payloads. */
+    toolName?: string;
+    toolParam?: unknown;
+}
+
+/** Strip common terminal ANSI escape sequences from a captured line. */
+export function cleanTerminalText(text: string): string {
+    // eslint-disable-next-line no-control-regex
+    return text.replace(/\u001b\[[0-9;?]*[A-Za-z]|\u001b\][^\u0007]*\u0007|\u001b[()][0-9A-Z]|\u001b[=>]/g, '');
+}
+
+/**
+ * Extract the relevant pieces from a Cline XML-style command payload, e.g.
+ *
+ *   <execute_command>
+ *   <command>npm test</command>
+ *   <requires_approval>false</requires_approval>
+ *   </execute_command>
+ *
+ * Returns the wrapped command, optional path, optional content and the outer
+ * tag name; a plain string (already a command) is returned as-is.
+ */
+export function parseCommandStringXml(commandString: string): {
+    firstTag?: string;
+    command?: string;
+    path?: string;
+    content?: string;
+} {
+    const trimmed = commandString.trim();
+    const match = /^<([A-Za-z_][A-Za-z0-9_]*)>([\s\S]*)<\/\1>\s*$/.exec(trimmed);
+    if (!match) {
+        return { command: trimmed };
+    }
+    const firstTag = match[1];
+    const body = match[2];
+    const grab = (name: string): string | undefined => {
+        const found = new RegExp(`<${name}>([\\s\\S]*?)</${name}>`).exec(body);
+        return found ? found[1].trim() : undefined;
+    };
+    return {
+        firstTag,
+        command: grab('command') ?? grab('text') ?? body.trim(),
+        path: grab('path') ?? grab('file_path'),
+        content: grab('content'),
+    };
+}
+
+// ─── Tool → block conversion (shared by v3 and v4) ─────────────────────────
+
+/** `ask: 'command'` file-mutating command types → their operation. */
+const CLINE_COMMAND_FILE_OPS: Readonly<Record<string, MessageFileEditOperation>> = {
+    write_to_file: 'patch',
+    writeToFile: 'patch',
+    apply_diff: 'patch',
+    applyDiff: 'patch',
+    apply_patch: 'patch',
+    applyPatch: 'patch',
+    editFile: 'patch',
+    edit_file: 'patch',
+    insert_content: 'patch',
+    newFileCreated: 'create',
+    create_new_file: 'create',
+};
+
+/** Strip the `------- SEARCH … REPLACE` markers from a Cline diff payload. */
+function searchReplaceDiff(filePath: string, payload: string): string | undefined {
+    const split = parseSearchReplaceBlock(payload);
+    if (split) { return buildSearchReplaceDiff(filePath, split.search, split.replace); }
+    return undefined;
+}
+
+/**
+ * Blocks for one tool invocation.
+ *
+ * `tool_use` in a Cline 4.x transcript, `say: 'tool'` JSON and `ask: 'tool_use'`
+ * payloads in a v3 `ui_messages.json` — one vocabulary
+ * (`agentToolMapping`), so a command is a command whichever generation wrote it.
+ */
+function blocksFromToolCall(
+    toolName: string,
+    input: unknown,
+    options: { cwd?: string; limits?: BlockPayloadLimits } = {}
+): MessageBlock[] {
+    const kind = classifyAgentTool(toolName);
+    const blocks: MessageBlock[] = [];
+
+    if (kind === 'command') {
+        const cwd = extractCwd(input) ?? options.cwd;
+        for (const commandText of extractCommands(input)) {
+            const block: MessageCommandBlock = { kind: 'command', commandText, toolId: toolName };
+            if (cwd) { block.cwd = cwd; }
+            blocks.push(block);
+        }
+        return blocks;
+    }
+
+    if (kind === 'fileOp' || kind === 'diff') {
+        const filePath = extractFileEditPath(input) ?? '(unknown)';
+        const operation: MessageFileEditOperation = kind === 'diff'
+            ? 'patch'
+            : fileOperationOf(toolName);
+        const block: MessageFileEditBlock = { kind: 'fileEdit', operation, filePath, toolId: toolName };
+
+        const args = (input ?? {}) as Record<string, unknown>;
+        const oldPath = typeof args['oldPath'] === 'string' ? args['oldPath']
+            : typeof args['previousPath'] === 'string' ? args['previousPath']
+            : typeof args['from'] === 'string' ? args['from']
+            : undefined;
+        if (oldPath) { block.oldPath = oldPath; }
+
+        // A search/replace edit renders as a real diff; a literal patch is kept
+        // verbatim. Either way the block carries the change, not just the path.
+        const payload = extractPatch(input);
+        if (payload) {
+            const diffText = operation === 'patch'
+                ? searchReplaceDiff(filePath, payload) ?? payload
+                : undefined;
+            if (diffText) {
+                block.diffText = diffText;
+                const counts = countPatchLines(diffText);
+                block.addedLines = counts.added;
+                block.removedLines = counts.removed;
+            }
+        } else {
+            const searchReplace = extractSearchReplace(input);
+            if (searchReplace && (searchReplace.search.length > 0 || searchReplace.replace.length > 0)) {
+                block.diffText = buildSearchReplaceDiff(filePath, searchReplace.search, searchReplace.replace);
+                const counts = countSearchReplaceLines(searchReplace.search, searchReplace.replace);
+                block.addedLines = counts.added;
+                block.removedLines = counts.removed;
+            }
+        }
+        blocks.push(block);
+        return blocks;
+    }
+
+    const args = input !== null && typeof input === 'object' && !Array.isArray(input)
+        ? input as Record<string, unknown>
+        : undefined;
+    let pretty: string | undefined;
+    try {
+        pretty = args ? JSON.stringify(args, null, 2) : undefined;
+    } catch {
+        pretty = undefined;
+    }
+    const capped = capPayload(pretty, options.limits);
+    const block: MessageBlock = { kind: 'tool', toolId: toolName, label: toolName };
+    if (capped.text) {
+        (block as { input?: string }).input = capped.text;
+        if (capped.truncated) { (block as { truncated?: boolean }).truncated = true; }
+    }
+    blocks.push(block);
+    return blocks;
+}
+
+/**
+ * Attach a `tool_result` to the blocks its `tool_use` created — the parser holds
+ * the block objects, so no correlation map outlives the parse.
+ */
+function applyToolResult(
+    blocks: MessageBlock[],
+    content: unknown,
+    isError: boolean,
+    limits?: BlockPayloadLimits
+): void {
+    // `[{ query, result, success }, …]` (one entry per command) or a plain value.
+    const entries = Array.isArray(content) ? content as Array<Record<string, unknown>> : undefined;
+
+    const commandBlocks = blocks.filter((block): block is MessageCommandBlock => block.kind === 'command');
+    for (let index = 0; index < commandBlocks.length; index++) {
+        const block = commandBlocks[index];
+        const entry = entries ? (entries[index] ?? entries[entries.length - 1]) : undefined;
+        const success = entry && typeof entry['success'] === 'boolean' ? entry['success'] : undefined;
+        const raw = entry ? entry['result'] ?? entry['output'] : content;
+        const text = typeof raw === 'string' ? raw : raw === undefined ? undefined : JSON.stringify(raw);
+        const capped = capPayload(text, limits, 0.5);
+        if (capped.text) { block.output = capped.text; }
+        if (capped.truncated) { block.truncated = true; }
+        if (success !== undefined) { block.exitCode = success ? 0 : 1; }
+        if (isError || success === false) {
+            block.errorText = block.errorText ?? 'command failed';
+        }
+    }
 }
 
 // ─── Helpers ──────────────────────────────────────────────────────────────
@@ -91,9 +313,17 @@ interface ClineV4ContentPart {
     type?: string;
     /** `type: 'text'` */
     text?: string;
+    /** `type: 'thinking'` (newer Cline builds) */
+    thinking?: string;
     /** `type: 'tool_use'` */
+    id?: string;
     name?: string;
     input?: unknown;
+    /** `type: 'tool_result'` */
+    tool_use_id?: string;
+    content?: unknown;
+    is_error?: boolean;
+    success?: boolean;
 }
 
 /** One message inside `<sessionId>.messages.json`. */
@@ -230,6 +460,9 @@ export async function parseClineV4Session(
     let lastTs: number | undefined;
     let model: string | undefined;
 
+    /** `tool_use` id → the blocks it produced (for `tool_result` correlation). */
+    const blocksByToolUseId = new Map<string, MessageBlock[]>();
+
     for (const entry of v4Messages) {
         if (typeof entry?.ts === 'number' && entry.ts > 0) {
             if (firstTs === undefined) { firstTs = entry.ts; }
@@ -240,25 +473,66 @@ export async function parseClineV4Session(
         }
 
         const role: 'user' | 'assistant' = entry?.role === 'user' ? 'user' : 'assistant';
-        let content = extractV4Content(entry?.content);
+        const parts = Array.isArray(entry?.content) ? entry.content : [];
+        const timestamp = typeof entry?.ts === 'number' && entry.ts > 0
+            ? new Date(entry.ts).toISOString()
+            : undefined;
 
-        // Skip turns with no visible text (thinking-only, tool-only, …).
-        if (!content.trim()) { continue; }
+        // `tool_result` parts arrive in the *next* message and belong to the
+        // blocks the matching `tool_use` created, so correlate them even when the
+        // message itself produces no chat message of its own.
+        for (const part of parts) {
+            if (part?.type !== 'tool_result' || !part.tool_use_id) { continue; }
+            const target = blocksByToolUseId.get(part.tool_use_id);
+            if (target) {
+                applyToolResult(target, part.content, part.is_error === true || part.success === false);
+            }
+        }
 
+        let content = typeof entry?.content === 'string'
+            ? entry.content
+            : extractV4Content(entry?.content);
         if (role === 'user') {
             content = stripUserInputWrapper(stripTaskWrapper(content));
-            if (!content.trim()) { continue; }
         }
+
+        const blocks: MessageBlock[] = [];
+        if (role === 'assistant') {
+            for (const part of parts) {
+                if (part?.type === 'text' && typeof part.text === 'string' && part.text.trim().length > 0) {
+                    blocks.push({ kind: 'text', text: part.text });
+                } else if (part?.type === 'thinking') {
+                    const text = typeof part.thinking === 'string' && part.thinking.trim().length > 0
+                        ? part.thinking
+                        : typeof part.text === 'string' ? part.text : '';
+                    if (text.trim().length > 0) { blocks.push({ kind: 'thinking', text }); }
+                } else if (part?.type === 'tool_use' && typeof part.name === 'string') {
+                    const produced = blocksFromToolCall(part.name, part.input, {
+                        cwd: meta.workspace_root || meta.cwd,
+                    });
+                    blocks.push(...produced);
+                    if (part.id) { blocksByToolUseId.set(part.id, produced); }
+                }
+            }
+        } else if (content.trim().length > 0) {
+            blocks.push({ kind: 'text', text: content });
+        }
+
+        // A turn is emitted when it has prose *or* chips — a tool-only assistant
+        // turn (529 of them in one Cline chat) must exist for the reader and for
+        // the Commands view, which numbers messages by this same array.
+        if (content.trim().length === 0 && blocks.length === 0) { continue; }
 
         const messageIndex = messages.length;
         messages.push({
             id: `${sessionId}-${messageIndex}`,
             role,
             content,
+            // Bounded like every other parser (design §6.3): one message's blocks
+            // may not exceed 32 × the payload cap.
+            blocks: capMessageBlocks(blocks),
             codeBlocks: extractClineCodeBlocks(content, sessionId, messageIndex),
-            timestamp: typeof entry?.ts === 'number' && entry.ts > 0
-                ? new Date(entry.ts).toISOString()
-                : undefined,
+            timestamp,
         });
     }
 
@@ -320,6 +594,216 @@ export async function parseClineV4Session(
         },
         errors,
     };
+}
+
+// ─── Cline v3 `ui_messages.json` → blocks ─────────────────────────────────
+
+/** Legacy `toolParam` (stringified JSON or raw object) → a record. */
+function toolParamRecord(param: unknown): Record<string, unknown> | undefined {
+    if (param === null || param === undefined) { return undefined; }
+    if (typeof param === 'object') { return param as Record<string, unknown>; }
+    if (typeof param !== 'string') { return undefined; }
+    const trimmed = param.trim();
+    if (!trimmed) { return undefined; }
+    try {
+        const parsed = JSON.parse(trimmed) as unknown;
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+            return parsed as Record<string, unknown>;
+        }
+    } catch { /* not JSON */ }
+    return { toolParam: trimmed };
+}
+
+/** Best-effort human message from an `api_req_failed` JSON payload. */
+function apiFailureMessage(text: string): string {
+    try {
+        const parsed = JSON.parse(text) as { message?: unknown };
+        if (typeof parsed?.message === 'string' && parsed.message.trim().length > 0) {
+            return parsed.message.trim();
+        }
+    } catch { /* fall through to the raw text */ }
+    return text.trim();
+}
+
+/**
+ * Attach the actions recorded in a v3 `ui_messages.json` to the assistant turn
+ * they happened in.
+ *
+ * Cline v3 wrote its tool calls as XML inside the assistant prose, so
+ * `api_conversation_history.json` has no structured record of them — the *only*
+ * on-disk trail is `ui_messages.json`. Rather than re-reading and re-parsing it
+ * for the Commands view (the failure mode this design removes), the session
+ * parser turns those records into blocks here: the reader then shows the same
+ * chips, and the projector needs no source-specific knowledge.
+ */
+function attachClineUiBlocks(
+    messages: Message[],
+    uiMessages: UiMessage[],
+    workspacePath?: string
+): void {
+    if (messages.length === 0 || uiMessages.length === 0) { return; }
+
+    /** Assistant message indexes per user-prompt turn. */
+    const turnAssistants: number[][] = [];
+    let turn = -1;
+    for (let index = 0; index < messages.length; index++) {
+        if (messages[index].role === 'user') { turn += 1; }
+        if (turn < 0) { turn = 0; }
+        if (!turnAssistants[turn]) { turnAssistants[turn] = []; }
+        if (messages[index].role === 'assistant') { turnAssistants[turn].push(index); }
+    }
+
+    const lastAssistantOf = (turnIndex: number): number | undefined => {
+        for (let t = Math.min(turnIndex, turnAssistants.length - 1); t >= 0; t--) {
+            const list = turnAssistants[t];
+            if (list && list.length > 0) { return list[list.length - 1]; }
+        }
+        return undefined;
+    };
+
+    /** Appends blocks to the assistant message of the given turn. */
+    const push = (turnIndex: number, produced: MessageBlock[]): void => {
+        if (produced.length === 0) { return; }
+        const targetIndex = lastAssistantOf(turnIndex);
+        if (targetIndex === undefined) { return; }
+        const target = messages[targetIndex];
+        target.blocks = [...(target.blocks ?? []), ...produced];
+    };
+
+    let currentTurn = -1;
+    let lastCommand: MessageCommandBlock | undefined;
+
+    for (const ui of uiMessages) {
+        if (!ui || typeof ui !== 'object') { continue; }
+        if (ui.say === 'task' || ui.say === 'user_feedback') { currentTurn += 1; }
+        const turnIndex = Math.max(currentTurn, 0);
+        const text = typeof ui.text === 'string' ? ui.text.trim() : '';
+        const cwd = typeof ui.cwd === 'string' && ui.cwd.trim() ? ui.cwd.trim() : workspacePath;
+
+        // ── Executed shell commands ────────────────────────────────────────
+        if (ui.say === 'command' && text.length > 0) {
+            const block: MessageCommandBlock = { kind: 'command', commandText: text };
+            if (cwd) { block.cwd = cwd; }
+            lastCommand = block;
+            push(turnIndex, [block]);
+            continue;
+        }
+
+        if (ui.ask === 'command' && typeof ui.commandString === 'string') {
+            const commandType = ui.commandType ?? '';
+            const fileOperation = CLINE_COMMAND_FILE_OPS[commandType];
+            const parsed = parseCommandStringXml(ui.commandString);
+            if (fileOperation) {
+                const filePath = parsed.path;
+                if (filePath) {
+                    const block: MessageFileEditBlock = {
+                        kind: 'fileEdit',
+                        operation: fileOperation,
+                        filePath,
+                        toolId: commandType,
+                    };
+                    if (parsed.content && parsed.content.trim().length > 0) {
+                        const diffText = searchReplaceDiff(filePath, parsed.content)
+                            ?? (fileOperation === 'patch' ? parsed.content : undefined);
+                        if (diffText) {
+                            block.diffText = diffText;
+                            const counts = countPatchLines(diffText);
+                            block.addedLines = counts.added;
+                            block.removedLines = counts.removed;
+                        }
+                    }
+                    push(turnIndex, [block]);
+                }
+            } else {
+                const commandText = (parsed.command ?? ui.commandString).trim();
+                if (commandText.length > 0) {
+                    const block: MessageCommandBlock = {
+                        kind: 'command',
+                        commandText,
+                        toolId: commandType || 'execute_command',
+                    };
+                    if (cwd) { block.cwd = cwd; }
+                    lastCommand = block;
+                    push(turnIndex, [block]);
+                }
+            }
+            continue;
+        }
+
+        // ── Captured output of the command just before it ──────────────────
+        if ((ui.say === 'command_output' || ui.ask === 'command_output') && lastCommand && text.length > 0) {
+            const combined = lastCommand.output ? `${lastCommand.output}\n${text}` : text;
+            const capped = capPayload(combined, undefined, 0.5);
+            lastCommand.output = capped.text ?? combined;
+            if (capped.truncated) { lastCommand.truncated = true; }
+            continue;
+        }
+
+        // ── Modern `say: 'tool'` JSON payload ──────────────────────────────
+        if (ui.say === 'tool' && text.length > 0) {
+            let args: Record<string, unknown> | undefined;
+            try {
+                const parsed = JSON.parse(text) as unknown;
+                if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+                    args = parsed as Record<string, unknown>;
+                }
+            } catch { /* not a tool payload */ }
+            const toolName = typeof args?.['tool'] === 'string' ? args['tool'] as string
+                : typeof args?.['name'] === 'string' ? args['name'] as string
+                : undefined;
+            if (toolName) {
+                const produced = blocksFromToolCall(toolName, args, { cwd });
+                const command = produced.find((item): item is MessageCommandBlock => item.kind === 'command');
+                if (command) { lastCommand = command; }
+                push(turnIndex, produced);
+            }
+            continue;
+        }
+
+        // ── Legacy `ask: 'tool_use'` / `ask: 'use_mcp_tool'` ────────────────
+        if (ui.ask === 'tool_use' || ui.ask === 'use_mcp_tool') {
+            const produced = blocksFromToolCall(
+                ui.toolName ?? 'mcp_tool',
+                toolParamRecord(ui.toolParam),
+                { cwd }
+            );
+            const command = produced.find((item): item is MessageCommandBlock => item.kind === 'command');
+            if (command) { lastCommand = command; }
+            push(turnIndex, produced);
+            continue;
+        }
+
+        // ── Failures ───────────────────────────────────────────────────────
+        if ((ui.say === 'error' || ui.say === 'error_retry') && text.length > 0) {
+            push(turnIndex, [{
+                kind: 'notice',
+                variant: 'error',
+                title: ui.say === 'error' ? 'Error' : 'Error (retry)',
+                text,
+            }]);
+            continue;
+        }
+        if (ui.ask === 'api_req_failed' && text.length > 0) {
+            push(turnIndex, [{
+                kind: 'notice',
+                variant: 'error',
+                title: 'Request failed',
+                text: apiFailureMessage(text),
+            }]);
+            continue;
+        }
+
+        // ── The rendered todo list is a planning step ──────────────────────
+        if (ui.say === 'task_progress' && text.length > 0) {
+            push(turnIndex, [{
+                kind: 'notice',
+                variant: 'progress',
+                title: 'Task progress',
+                text,
+                stepType: 'plan',
+            }]);
+        }
+    }
 }
 
 // ─── Public exports ────────────────────────────────────────────────────────
@@ -465,31 +949,66 @@ export async function parseClineTask(
 
     // ── Map api entries to Messages ──────────────────────────────────────────
     const messages: Message[] = [];
+    /** `tool_use` id → the blocks it produced (for `tool_result` correlation). */
+    const blocksByToolUseId = new Map<string, MessageBlock[]>();
 
     for (const entry of apiEntries) {
         const role: 'user' | 'assistant' =
             entry.role === 'user' ? 'user' : 'assistant';
+        const parts = Array.isArray(entry.content) ? entry.content : [];
+
+        // `tool_result` parts belong to the blocks their `tool_use` created.
+        for (const part of parts) {
+            if (part?.type !== 'tool_result' || !part.tool_use_id) { continue; }
+            const target = blocksByToolUseId.get(part.tool_use_id);
+            if (target) {
+                applyToolResult(target, part.content, part.is_error === true || part.success === false);
+            }
+        }
+
         let content = extractContent(entry.content);
-
-        // Skip turns with no visible text (tool-only, image-only, etc.)
-        if (!content.trim()) { continue; }
-
-        // Cline wraps the user's real prompt in <task>…</task> in the API
-        // conversation history. Strip it so the displayed/searchable content
-        // is just the actual user request without XML noise.
         if (role === 'user') {
             content = stripTaskWrapper(content);
-            if (!content.trim()) { continue; }
         }
+
+        const blocks: MessageBlock[] = [];
+        if (role === 'assistant') {
+            for (const part of parts) {
+                if (part?.type === 'text' && typeof part.text === 'string' && part.text.trim().length > 0) {
+                    blocks.push({ kind: 'text', text: part.text });
+                } else if (part?.type === 'thinking') {
+                    const text = typeof part.thinking === 'string' && part.thinking.trim().length > 0
+                        ? part.thinking
+                        : typeof part.text === 'string' ? part.text : '';
+                    if (text.trim().length > 0) { blocks.push({ kind: 'thinking', text }); }
+                } else if (part?.type === 'tool_use' && typeof part.name === 'string') {
+                    const produced = blocksFromToolCall(part.name, part.input, { cwd: workspacePath });
+                    blocks.push(...produced);
+                    if (part.id) { blocksByToolUseId.set(part.id, produced); }
+                }
+            }
+        } else if (content.trim().length > 0) {
+            blocks.push({ kind: 'text', text: content });
+        }
+
+        // Turns with chips but no prose must survive: the reader shows them as
+        // collapsed chips, and the Commands view numbers messages by this array.
+        if (content.trim().length === 0 && blocks.length === 0) { continue; }
 
         const messageIndex = messages.length;
         messages.push({
             id: `${taskId}-${messageIndex}`,
             role,
             content,
+            blocks: capMessageBlocks(blocks),
             codeBlocks: extractClineCodeBlocks(content, taskId, messageIndex),
         });
     }
+
+    // The v3 execution trail lives in `ui_messages.json` (Cline sent its XML tool
+    // calls as prose, so the API history carries no `tool_use` parts). Attach
+    // those actions to the assistant turn they happened in.
+    attachClineUiBlocks(messages, uiMessages, workspacePath);
 
     // ── Derive title ─────────────────────────────────────────────────────────
     // Priority 1: ui_messages.json task entry — cleanest, no XML wrapper noise.

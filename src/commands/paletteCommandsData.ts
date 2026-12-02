@@ -62,6 +62,8 @@ export const PALETTE_CATEGORIES: readonly PaletteCategory[] = [
         icon: '$(settings-gear)',
         items: [
             { commandId: 'chatwizard.filterSessions',     label: 'Filter Sessions…',      icon: '$(filter)'        },
+            { commandId: 'chatwizard.selectFolderFilter', label: 'Select Folders to Filter…', icon: '$(checklist)'  },
+            { commandId: 'chatwizard.clearFolderFilter',  label: 'Clear Folder Filter',   icon: '$(close)'         },
             { commandId: 'chatwizard.configureSortOrder', label: 'Configure Sort Order…', icon: '$(settings-gear)' },
             { commandId: 'chatwizard.filterCodeBlocks',   label: 'Filter Code Blocks…',   icon: '$(filter)'        },
         ],
@@ -102,6 +104,7 @@ export const PALETTE_CATEGORIES: readonly PaletteCategory[] = [
             { commandId: 'chatwizard.exportExcerpt',  label: 'Export Session Excerpt…',   icon: '$(export)'    },
             { commandId: 'chatwizard.exportSession',  label: 'Export Session to Markdown', icon: '$(export)'  },
             { commandId: 'chatwizard.exportFromTreeSelection', label: 'Export Selected from Tree…', icon: '$(checklist)' },
+            { commandId: 'chatwizard.exportFolder',    label: 'Export Folder to Markdown…', icon: '$(folder)'    },
             { commandId: 'chatwizard.exportToObsidian', label: 'Export to Obsidian',      icon: '$(database)'  },
             { commandId: 'chatwizard.exportToNotion',  label: 'Export to Notion',         icon: '$(database)'  },
             { commandId: 'chatwizard.forgetNotionApiKey', label: 'Forget Notion API Key', icon: '$(key)'       },

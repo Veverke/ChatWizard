@@ -18,9 +18,9 @@ import * as vscode from 'vscode';
 import { LogService } from '../../src/logs/logService';
 import { createDefaultLogSourceRegistry } from '../../src/logs/logSourceRegistry';
 import { ExecutedCommandsProvider, ExecCommandsGroupItem, ExecCommandsLeafItem } from '../../src/logs/executedCommandsProvider';
-import { ToolCallsProvider, ToolCallsGroupItem, ToolCallLeafItem } from '../../src/logs/toolCallsProvider';
+import { ToolCallsProvider, ToolCallsGroupItem, ToolCallLeafItem, ToolCallRunItem } from '../../src/logs/toolCallsProvider';
 import { UnifiedTimelineProvider, TimelineGroupItem, TimelineEventItem } from '../../src/logs/unifiedTimelineProvider';
-import { DiffExplorerProvider, DiffEventLeafItem, DiffFileGroupItem } from '../../src/logs/diffExplorerProvider';
+import { DiffExplorerProvider, DiffEventLeafItem, DiffFileGroupItem, DiffSessionGroupItem } from '../../src/logs/diffExplorerProvider';
 import {
     COMMANDS_SECTIONS,
     CommandsSectionItem,
@@ -107,18 +107,26 @@ suite('CommandsViewProvider — section helpers', () => {
             executedCommands: (new ExecCommandsGroupItem('s', 'S', []).iconPath as vscode.ThemeIcon).id,
             toolCalls: (new ToolCallsGroupItem('s', 'S', []).iconPath as vscode.ThemeIcon).id,
             timeline: (new TimelineGroupItem('s', 'S', []).iconPath as vscode.ThemeIcon).id,
-            diffs: (new DiffFileGroupItem('/repo/a.ts', []).iconPath as vscode.ThemeIcon).id,
+            // The Diff Explorer's group row is its chat row (session-first).
+            diffs: (new DiffSessionGroupItem('s', 'S', []).iconPath as vscode.ThemeIcon).id,
         };
         assert.deepStrictEqual(groupIcons, {
             executedCommands: 'terminal',
             toolCalls: 'tools',
             timeline: 'history',
-            diffs: 'file-code',
+            diffs: 'comment-discussion',
         });
         assert.strictEqual(
             new Set(Object.values(groupIcons)).size,
             4,
             'the session / file rows of the four sections are visually distinct'
+        );
+
+        // Inside the Diff Explorer the file rows keep the file family.
+        assert.strictEqual(
+            (new DiffFileGroupItem('/repo/a.ts', []).iconPath as vscode.ThemeIcon).id,
+            'file-code',
+            'a changed-file row still wears the file icon'
         );
 
         // Leaves are section-specific too: the Unified Timeline no longer
@@ -215,9 +223,12 @@ suite('CommandsViewProvider — composite tree', () => {
         assertAllCollapsed(provider.getChildren(toolCallsSection), 'LLM Tool Calls sessions');
         // Unified Timeline section → session groups.
         assertAllCollapsed(provider.getChildren(timelineSection), 'Unified Timeline sessions');
-        // Diff Explorer section → changed-file groups. The workspace is already in
-        // scope, so there is no workspace binder level any more.
-        const fileGroups = provider.getChildren(diffsSection);
+        // Diff Explorer section → chat groups (newest first) → changed files →
+        // change rows. The workspace is already in scope, so there is no
+        // workspace binder level.
+        const diffSessions = provider.getChildren(diffsSection);
+        assertAllCollapsed(diffSessions, 'Diff Explorer chats');
+        const fileGroups = provider.getChildren(diffSessions[0]);
         assertAllCollapsed(fileGroups, 'Diff Explorer files');
         const changeRows = provider.getChildren(fileGroups[0]);
         assert.ok(changeRows.length > 0, 'a changed file expands to its change rows');
@@ -234,7 +245,39 @@ suite('CommandsViewProvider — composite tree', () => {
         assertAllCollapsed(provider.getChildren(commandsSection), 'Terminal Commands sessions after refresh');
         assertAllCollapsed(provider.getChildren(toolCallsSection), 'LLM Tool Calls sessions after refresh');
         assertAllCollapsed(provider.getChildren(timelineSection), 'Unified Timeline sessions after refresh');
-        assertAllCollapsed(provider.getChildren(diffsSection), 'Diff Explorer files after refresh');
+        assertAllCollapsed(provider.getChildren(diffsSection), 'Diff Explorer chats after refresh');
+    });
+
+    test('a run of identical tool calls is one row the composite can walk', () => {
+        const ts = (minutes: number): string => new Date(2026, 0, 1, 10, minutes, 0).toISOString();
+        service.ingestEvents([
+            makeToolCall({ id: 't1', timestamp: ts(3) }),
+            makeToolCall({ id: 't2', timestamp: ts(2) }),
+            makeToolCall({ id: 't3', timestamp: ts(1), toolName: 'grep', arguments: { query: 'registerLogCommands' } }),
+        ]);
+
+        const toolCallsSection = (provider.getChildren() as CommandsSectionItem[])
+            .find((section) => section.subView === 'toolCalls') as CommandsSectionItem;
+        const [group] = provider.getChildren(toolCallsSection) as ToolCallsGroupItem[];
+
+        const rows = provider.getChildren(group);
+        assert.strictEqual(rows.length, 2, 'two identical calls collapse; the third stays a row');
+
+        const run = rows[0] as ToolCallRunItem;
+        assert.ok(run instanceof ToolCallRunItem);
+        assert.strictEqual(run.label, 'view [src/extension.ts] × 2');
+        assert.strictEqual(subViewOfCommandsNode(run), 'toolCalls');
+        assert.strictEqual(eventOfCommandsNode(run), undefined, 'a run is not a single event');
+
+        const leaves = provider.getChildren(run) as ToolCallLeafItem[];
+        assert.deepStrictEqual(leaves.map((leaf) => leaf.event.id), ['t1', 't2']);
+
+        // The parent chain is real, so `reveal()` and the context menus work.
+        assert.strictEqual(provider.getParent(run), group);
+        assert.strictEqual(provider.getParent(leaves[0]), run);
+
+        // The section count stays a count of calls, not of rows.
+        assert.strictEqual(provider.counts().toolCalls, 3);
     });
 
     test('sections delegate to their provider and count their rows', () => {
@@ -270,9 +313,13 @@ suite('CommandsViewProvider — composite tree', () => {
         // Two commands + two tool calls + one diff are all timeline events.
         assert.strictEqual(timelineLeaves.length, 5);
 
-        const fileGroups = provider.getChildren(diffsSection) as DiffFileGroupItem[];
-        assert.strictEqual(fileGroups.length, 1, 'Diff Explorer section lists changed files');
+        const sessionGroups = provider.getChildren(diffsSection) as DiffSessionGroupItem[];
+        assert.strictEqual(sessionGroups.length, 1, 'Diff Explorer lists chats first');
+        const fileGroups = provider.getChildren(sessionGroups[0]) as DiffFileGroupItem[];
+        assert.strictEqual(fileGroups.length, 1, 'a chat expands into its changed files');
         assert.strictEqual(fileGroups[0].filePath, '/repo/src/a.ts');
+        assert.strictEqual(provider.getParent(fileGroups[0]), sessionGroups[0], 'files hang off their chat');
+        assert.strictEqual(provider.getParent(sessionGroups[0]), diffsSection, 'chats hang off the section');
 
         assert.deepStrictEqual(provider.counts(), {
             commands: 2,
@@ -282,6 +329,12 @@ suite('CommandsViewProvider — composite tree', () => {
             files: 1,
             failedCommands: 0,
             filtered: false,
+            capped: {
+                executedCommands: false,
+                toolCalls: false,
+                timeline: false,
+                diffs: false,
+            },
         });
         assert.strictEqual(commandsSection.description, '2 commands');
         assert.strictEqual(toolCallsSection.description, '2 tool calls');
@@ -397,6 +450,19 @@ suite('CommandsViewProvider — Phase 4 filters', () => {
         assert.strictEqual(describeCommandsSection('toolCalls', { ...base, filtered: true }), '1 tool call · filtered');
         assert.strictEqual(describeCommandsSection('timeline', { ...base, filtered: true }), '4 events · filtered');
         assert.strictEqual(describeCommandsSection('diffs', { ...base, filtered: true }), '1 change · 1 file · filtered');
+    });
+
+    test('describeCommandsSection marks the sections whose row budget ran out', () => {
+        const base = { commands: 2, toolCalls: 1, events: 4, changes: 1, files: 1 };
+
+        // Per section: a capped Diff Explorer must not label the other lists.
+        const capped = { ...base, capped: { diffs: true } };
+        assert.strictEqual(describeCommandsSection('diffs', capped), '1 change · 1 file · capped');
+        assert.strictEqual(describeCommandsSection('timeline', capped), '4 events');
+        assert.strictEqual(
+            describeCommandsSection('executedCommands', { ...base, filtered: true, capped: { executedCommands: true } }),
+            '2 commands · filtered · capped'
+        );
     });
 
     test('counts report failed commands and tool calls', () => {
@@ -535,9 +601,11 @@ suite('CommandsViewProvider — tree plumbing edge cases', () => {
         const timelineGroups = provider.getChildren(timelineSection) as TimelineGroupItem[];
         assert.strictEqual(provider.getParent(timelineGroups[0]), timelineSection);
 
-        // Change rows point at their file group; the file group points at the section.
-        const fileGroups = provider.getChildren(diffsSection) as DiffFileGroupItem[];
-        assert.strictEqual(provider.getParent(fileGroups[0]), diffsSection);
+        // Chats point at the section, files at their chat, changes at their file.
+        const sessionGroups = provider.getChildren(diffsSection) as DiffSessionGroupItem[];
+        assert.strictEqual(provider.getParent(sessionGroups[0]), diffsSection);
+        const fileGroups = provider.getChildren(sessionGroups[0]) as DiffFileGroupItem[];
+        assert.strictEqual(provider.getParent(fileGroups[0]), sessionGroups[0]);
         const [changeRow] = provider.getChildren(fileGroups[0]);
         assert.strictEqual(provider.getParent(changeRow), fileGroups[0]);
 
@@ -560,7 +628,8 @@ suite('CommandsViewProvider — tree plumbing edge cases', () => {
 
     test('getChildren yields nothing for rows it does not own', () => {
         const diffsSection = (provider.getChildren() as CommandsSectionItem[])[3];
-        const fileGroups = provider.getChildren(diffsSection) as DiffFileGroupItem[];
+        const sessionGroups = provider.getChildren(diffsSection) as DiffSessionGroupItem[];
+        const fileGroups = provider.getChildren(sessionGroups[0]) as DiffFileGroupItem[];
         const [changeRow] = provider.getChildren(fileGroups[0]);
 
         assert.deepStrictEqual(provider.getChildren(changeRow), [], 'change rows are leaves');

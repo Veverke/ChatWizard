@@ -250,6 +250,13 @@ So logs are the best options ? Even if commands are part of "Thinking..." states
 
 ### Assistant
 
+> **Correction (2026-11-30).** The claim below is wrong for VS Code Copilot Chat (and for any source that
+> persists reasoning to disk). Copilot writes the reasoning to its own session file as
+> `{"kind":"thinking","value":"…","generatedTitle":"…","reasoningDurationMs":…}` parts — 12,844 characters
+> of it in the aborted `ChanGem` session — and Chat Wizard now reads it into `Message.blocks` and shows it as
+> collapsed chips. What *is* true is that the reasoning is not a *command*: it never executes anything, so the
+> Commands view still (correctly) shows only real tool/terminal activity.
+
 Short answer: **yes — logs are the best (and only real) option**, even if the commands appear only inside the model’s *Thinking…* phase.
 
 And here’s the key truth behind all of this:

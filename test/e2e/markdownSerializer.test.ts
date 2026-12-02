@@ -1,7 +1,12 @@
 // test/suite/markdownSerializer.test.ts
 
 import * as assert from 'assert';
-import { serializeSession, serializeSessions } from '../../src/export/markdownSerializer';
+import {
+    serializeSession,
+    serializeSessions,
+    serializeFolderExport,
+    FOLDER_EXPORT_SEPARATOR,
+} from '../../src/export/markdownSerializer';
 import { Session, Message } from '../../src/types/index';
 
 // ---------------------------------------------------------------------------
@@ -127,3 +132,72 @@ suite('markdownSerializer', () => {
         assert.ok(md.includes('# Session Beta'), 'session 2 H1 should appear');
     });
 });
+
+// ---------------------------------------------------------------------------
+// Folder export — every chat of a folder in one document
+// ---------------------------------------------------------------------------
+
+suite('markdownSerializer — folder export', () => {
+
+    test('the separator is the long rule line, longer than a session turn rule', () => {
+        assert.strictEqual(FOLDER_EXPORT_SEPARATOR, '---------------------------------------');
+        assert.ok(FOLDER_EXPORT_SEPARATOR.length > 3);
+    });
+
+    test('the header names the folder and counts the chats', () => {
+        const s1 = makeSession({ id: 'f1', title: 'First chat', messages: [] });
+        const s2 = makeSession({ id: 'f2', title: 'Second chat', messages: [] });
+        const md = serializeFolderExport([s1, s2], 'Git/Branching');
+        assert.ok(md.includes('# 📁 Git/Branching'), 'the folder becomes the document title');
+        assert.ok(md.includes('- **Chats:** 2'), 'the chat count is reported');
+        assert.ok(md.includes('- **Folder:** Git/Branching'), 'the folder path is reported');
+        assert.ok(md.startsWith('<!-- Chat Wizard export'), 'the SEC-9 preamble is kept');
+    });
+
+    test('every chat heading appears, separated by exactly one rule line between them', () => {
+        const s1 = makeSession({ id: 'g1', title: 'Alpha chat', messages: [] });
+        const s2 = makeSession({ id: 'g2', title: 'Beta chat', messages: [] });
+        const s3 = makeSession({ id: 'g3', title: 'Gamma chat', messages: [] });
+        const md = serializeFolderExport([s1, s2, s3], 'Docs');
+
+        const alpha = md.indexOf('# Alpha chat');
+        const beta = md.indexOf('# Beta chat');
+        const gamma = md.indexOf('# Gamma chat');
+        assert.ok(alpha > -1 && beta > alpha && gamma > beta, 'chats keep their order and their H1s');
+
+        const separators = md.split(FOLDER_EXPORT_SEPARATOR).length - 1;
+        // One between Alpha/Beta, one between Beta/Gamma, plus the trailing one.
+        assert.strictEqual(separators, 3, `expected 3 separators, found ${separators}`);
+        assert.ok(md.indexOf(FOLDER_EXPORT_SEPARATOR) < beta, 'a separator precedes the second chat');
+    });
+
+    test('a chat with turns keeps its own --- rule inside its section', () => {
+        const s1 = makeSession({ id: 'h1', title: 'With turns', messages: [msg('user', 'Question?')] });
+        const s2 = makeSession({ id: 'h2', title: 'Empty chat', messages: [] });
+        const md = serializeFolderExport([s1, s2], 'Mixed');
+        const section = md.slice(md.indexOf('# With turns'), md.indexOf(FOLDER_EXPORT_SEPARATOR, md.indexOf('# With turns')));
+        assert.ok(section.includes('## Question?'), 'the turn heading is inside the chat section');
+        assert.ok(section.includes('\n---\n'), 'the per-turn rule is untouched');
+    });
+
+    test('unsafe links are stripped unless sanitize is off', () => {
+        const s = makeSession({
+            id: 'i1',
+            title: 'Links',
+            messages: [msg('assistant', 'Click [me](javascript:alert(1)) or [docs](https://example.com).')],
+        });
+        const safe = serializeFolderExport([s], 'Links');
+        assert.ok(!safe.includes('javascript:'), 'javascript: URLs must be stripped');
+        assert.ok(safe.includes('https://example.com'), 'https URLs survive');
+
+        const raw = serializeFolderExport([s], 'Links', false);
+        assert.ok(raw.includes('javascript:alert(1)'), 'sanitize=false keeps the raw text');
+    });
+
+    test('an empty list still produces a valid, self-describing document', () => {
+        const md = serializeFolderExport([], 'Empty Folder');
+        assert.ok(md.includes('- **Chats:** 0'));
+        assert.ok(md.includes('# 📁 Empty Folder'));
+    });
+});
+

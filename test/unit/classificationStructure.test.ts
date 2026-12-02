@@ -89,6 +89,19 @@ suite('classificationStructure', () => {
             assert.deepStrictEqual(structure.roots, ['Orphan']);
             assert.deepStrictEqual(structure.paths.get('x'), ['Orphan']);
         });
+
+        test('separates the root folders the user created from the computed ones', () => {
+            const structure = indexFolderStructure(tree());
+            // "Kubernetes" is `manual` — a user folder, not a classifier category.
+            assert.deepStrictEqual(structure.userRoots, ['Kubernetes']);
+            assert.strictEqual(structure.userFolderCount, 1);
+
+            const noUserFolders = indexFolderStructure(new Map([
+                ['git', folder({ id: 'git', name: 'Git', sessionIds: ['a'] })],
+            ]));
+            assert.deepStrictEqual(noUserFolders.userRoots, []);
+            assert.strictEqual(noUserFolders.userFolderCount, 0);
+        });
     });
 
 
@@ -144,6 +157,17 @@ suite('classificationStructure', () => {
                 withUnplaced.categoryOrder,
                 ['Bugs', 'Git', 'Kubernetes', UNCLASSIFIED_CATEGORY],
             );
+        });
+
+        test('reports the user folders so views can tell them from categories', () => {
+            const applied = applyFolderStructure([classify('a', 'Git')], tree());
+            assert.deepStrictEqual(applied.userCategories, ['Kubernetes']);
+            assert.strictEqual(applied.userFolderCount, 1);
+
+            // No tree → nothing is the user's (the model labels are the structure).
+            const noTree = applyFolderStructure([classify('a', 'Git')], new Map());
+            assert.strictEqual(noTree.userCategories, undefined);
+            assert.strictEqual(noTree.userFolderCount, 0);
         });
     });
 });

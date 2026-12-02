@@ -3,7 +3,8 @@
 // Pure rendering helpers for the session webview panel.
 // No VS Code dependency — safe to import in unit tests.
 
-import { Message } from '../types/index';
+import { Message, MessageBlock } from '../types/index';
+import { blocksToPlainText, formatBlockDuration, hasVisibleBlocks } from '../utils/messageBlocks';
 
 export interface VisibleMessage {
     msg:     Message;
@@ -89,11 +90,10 @@ export class MessageRenderer {
         start: number,
         end: number,
         assistantLabel: string,
-        withFade: boolean,
-        commandChips?: ReadonlyMap<number, string>
+        withFade: boolean
     ): string {
         return renderChunk(
-            visibleMessages, renderedMessages, start, end, assistantLabel, withFade, commandChips
+            visibleMessages, renderedMessages, start, end, assistantLabel, withFade
         );
     }
 }
@@ -106,11 +106,11 @@ export class MessageRenderer {
  * CSS fade-in styles (`--cw-i`) rendered fresh (without affecting the cache
  * entries which always store the style-free version).
  *
- * `commandChips` maps a message's `origIdx` to the rendered **Commands** chip
- * HTML (see `sessionCommandChips.ts`). Chips are appended *outside* the
- * per-message cache — inside a `.cw-cmd-chip-slot` wrapper — so a later
- * `commandsUpdated` refresh can replace them without invalidating the cached
- * message HTML.
+ * Executions are rendered **inside** each response as block chips
+ * (`renderBlockChip`) — a command, a tool call and a file edit each get their
+ * own collapsed chip, straight from `Message.blocks`. There is deliberately no
+ * per-response summary chip: it duplicated what the turn already shows and had
+ * to be correlated separately from the blocks it summarized.
  */
 export function renderChunk(
     visibleMessages:  VisibleMessage[],
@@ -118,8 +118,7 @@ export function renderChunk(
     start:     number,
     end:       number,
     assistantLabel: string,
-    withFade:  boolean,
-    commandChips?: ReadonlyMap<number, string>
+    withFade:  boolean
 ): string {
     const parts: string[] = [];
 
@@ -156,14 +155,222 @@ export function renderChunk(
             }
             parts.push(renderedMessages[i]!);
         }
-
-        const chip = commandChips?.get(origIdx);
-        if (chip) {
-            parts.push(
-                `\n<div class="cw-cmd-chip-slot" data-for-msg="${origIdx}">${chip}</div>`
-            );
-        }
     }
+    return parts.join('\n');
+}
+
+// ── Message content blocks (reasoning / tools / notices) ──────────────────────
+//
+// Sources persist far more than prose. Chips mirror how GitHub Copilot and Cline
+// render that data: a one-line summary, **collapsed by default**, expanded on
+// click. `<details>` gives us that behaviour without any webview scripting.
+
+/** Unicode markers for chip summaries (no icon-font dependency). */
+const BLOCK_ICONS: Record<string, string> = {
+    thinking: '&#128161;',    // 💡
+    tool: '&#9881;',          // ⚙
+    command: '&#9881;',       // ⚙ — a shell command the agent ran
+    fileEdit: '&#9998;',      // ✎ — a file mutation
+    confirmation: '&#10067;', // ❔
+    progress: '&#8230;',      // …
+    mcp: '&#128268;',         // 🔌
+    error: '&#9888;',         // ⚠
+    limit: '&#9209;',         // ⏹
+    reference: '&#128279;',   // 🔗
+    terminal: '&#9000;',      // ⌨ — terminal notification
+    other: '&#8226;',         // •
+};
+
+// Copilot's past-tense tool labels embed markdown file links with an empty label:
+// `Created [](file:///c%3A/src/app/container.ts)` → `Created container.ts`.
+const RE_EMPTY_LINK = /\[\]\(([^)]+)\)/g;
+const RE_FILE_SCHEME = /^file:\/\/\/?/;
+
+/** Replace `[](file:///…)` tool-label links with the bare file name. */
+export function humanizeToolLabel(label: string): string {
+    return label.replace(RE_EMPTY_LINK, (_match, uri: string) => {
+        let decoded = uri;
+        try {
+            decoded = decodeURIComponent(uri);
+        } catch {
+            // Keep the raw URI when it is not valid percent-encoding.
+        }
+        decoded = decoded.replace(RE_FILE_SCHEME, '');
+        const base = decoded.split(/[\\/]/).pop();
+        return base && base.length > 0 ? base : decoded;
+    });
+}
+
+/** Build a collapsed chip shell. `extraClass` adds the per-variant styling hook. */
+function renderChip(
+    extraClass: string,
+    icon: string,
+    titleHtml: string,
+    detailHtml: string,
+    bodyHtml: string
+): string {
+    return `<details class="cw-block-chip ${extraClass}">
+  <summary class="cw-block-chip-summary"><span class="cw-block-chip-icon">${icon}</span><span class="cw-block-chip-title">${titleHtml}</span>${detailHtml}</summary>
+  <div class="cw-block-chip-body">${bodyHtml}</div>
+</details>`;
+}
+
+/** Chip summary detail span (secondary, dimmed text). */
+function chipDetail(text: string): string {
+    return `<span class="cw-block-chip-detail">${escapeHtml(text)}</span>`;
+}
+
+/** First non-empty line of a text, capped for a one-line chip summary. */
+function chipTitle(text: string, max = 120): string {
+    const line = (text ?? '').split('\n').map((l) => l.trim()).find((l) => l.length > 0) ?? '';
+    return line.length > max ? `${line.slice(0, max)}…` : line;
+}
+
+/** Base name of a path (`c:\src\a\merge.ts` → `merge.ts`). */
+function baseName(filePath: string): string {
+    const parts = filePath.split(/[\\/]/);
+    return parts[parts.length - 1] || filePath;
+}
+
+/** `+12 −3` line stats, when the source logged them. */
+function lineStats(added: number | undefined, removed: number | undefined): string {
+    if (added === undefined && removed === undefined) { return ''; }
+    return `+${added ?? 0} \u2212${removed ?? 0}`;
+}
+
+/** Verb a `fileEdit` chip shows. */
+const FILE_EDIT_VERBS: Record<string, string> = {
+    create: 'Created',
+    delete: 'Deleted',
+    move: 'Moved',
+    rename: 'Renamed',
+    mkdir: 'Created folder',
+    patch: 'Updated',
+};
+
+/** One non-prose block → one collapsed chip. */
+function renderBlockChip(
+    block: Exclude<MessageBlock, { kind: 'text' }>
+): string {
+    if (block.kind === 'thinking') {
+        const duration = block.durationMs !== undefined ? formatBlockDuration(block.durationMs) : '';
+        const title = duration ? `Thought for ${duration}` : 'Thought';
+        const detail = block.title ? chipDetail(block.title) : '';
+        const body = block.text ? markdownToHtml(block.text) : '';
+        return renderChip('cw-block-chip-thinking', BLOCK_ICONS.thinking, escapeHtml(title), detail, body);
+    }
+
+    if (block.kind === 'tool') {
+        const statusClass = block.status === 'error' ? ' cw-block-chip-error'
+            : block.status === 'running' ? ' cw-block-chip-running'
+            : '';
+        const title = escapeHtml(humanizeToolLabel(block.label));
+        const detail = chipDetail(block.toolId);
+        let body = '';
+        if (block.input) {
+            body += `<div class="cw-block-label">Arguments</div><pre class="cw-block-pre">${escapeHtml(block.input)}</pre>`;
+        }
+        if (block.result) {
+            body += `<div class="cw-block-label">Result</div><pre class="cw-block-pre">${escapeHtml(block.result)}</pre>`;
+        }
+        if (block.error) {
+            body += `<div class="cw-block-label">Error</div><pre class="cw-block-pre cw-block-pre-error">${escapeHtml(block.error)}</pre>`;
+        }
+        return renderChip(`cw-block-chip-tool${statusClass}`, BLOCK_ICONS.tool, title, detail, body);
+    }
+
+    if (block.kind === 'command') {
+        const failed = block.exitCode !== undefined && block.exitCode !== 0;
+        const title = `<code>${escapeHtml(chipTitle(block.commandText))}</code>`;
+        const exitLabel = block.exitCode === undefined
+            ? (block.errorText ? 'failed' : '')
+            : `exit ${block.exitCode}`;
+        let body = `<div class="cw-block-label">Command</div><pre class="cw-block-pre">${escapeHtml(block.commandText)}</pre>`;
+        const context = [block.cwd, block.shell].filter((part): part is string => !!part).join(' · ');
+        if (context) {
+            body += `<div class="cw-block-label">Context</div><pre class="cw-block-pre">${escapeHtml(context)}</pre>`;
+        }
+        if (block.output) {
+            body += `<div class="cw-block-label">Output</div><pre class="cw-block-pre">${escapeHtml(block.output)}</pre>`;
+        }
+        if (block.errorText) {
+            body += `<div class="cw-block-label">Error</div><pre class="cw-block-pre cw-block-pre-error">${escapeHtml(block.errorText)}</pre>`;
+        }
+        return renderChip(
+            `cw-block-chip-command${failed ? ' cw-block-chip-error' : ''}`,
+            BLOCK_ICONS.command,
+            title,
+            exitLabel ? chipDetail(exitLabel) : '',
+            body
+        );
+    }
+
+    if (block.kind === 'fileEdit') {
+        const verb = FILE_EDIT_VERBS[block.operation] ?? 'Updated';
+        const title = escapeHtml(`${verb} ${baseName(block.filePath)}`);
+        const stats = [lineStats(block.addedLines, block.removedLines),
+            block.omittedEditGroups ? `+${block.omittedEditGroups} edits omitted` : '']
+            .filter((part) => part.length > 0)
+            .join(' · ');
+        let body = `<div class="cw-block-label">File</div><pre class="cw-block-pre">${escapeHtml(block.filePath)}</pre>`;
+        if (block.oldPath) {
+            body += `<div class="cw-block-label">From</div><pre class="cw-block-pre">${escapeHtml(block.oldPath)}</pre>`;
+        }
+        if (block.toolId) {
+            body += `<div class="cw-block-label">Tool</div><pre class="cw-block-pre">${escapeHtml(block.toolId)}</pre>`;
+        }
+        return renderChip(
+            `cw-block-chip-file-edit cw-block-chip-${block.operation}`,
+            BLOCK_ICONS.fileEdit,
+            title,
+            stats ? chipDetail(stats) : '',
+            body
+        );
+    }
+
+    // notice
+    const icon = BLOCK_ICONS[block.variant] ?? BLOCK_ICONS.other;
+    const title = block.title ? escapeHtml(block.title) : escapeHtml(block.variant);
+    const isError = block.variant === 'error';
+    const body = `<div class="cw-block-notice">${escapeHtml(block.text).replace(/\r?\n/g, '<br>')}</div>`;
+    return renderChip(
+        `cw-block-chip-notice cw-block-chip-${block.variant}${isError ? ' cw-block-chip-error' : ''}`,
+        icon,
+        title,
+        '',
+        body
+    );
+}
+
+/**
+ * Render an ordered block list to HTML.
+ *
+ * Consecutive `text` blocks form a single Markdown run (sources stream prose in
+ * arbitrary chunks, so rendering each chunk separately would break fences and
+ * lists). Everything else becomes a collapsed chip.
+ */
+export function renderMessageBlocks(blocks: MessageBlock[]): string {
+    const parts: string[] = [];
+    let textRun: string[] = [];
+
+    const flushText = (): void => {
+        if (textRun.length === 0) { return; }
+        const markdown = textRun.join('\n').trim();
+        textRun = [];
+        if (markdown.length === 0) { return; }
+        parts.push(`<div class="cw-block-text">${markdownToHtml(markdown)}</div>`);
+    };
+
+    for (const block of blocks) {
+        if (block.kind === 'text') {
+            textRun.push(block.text);
+            continue;
+        }
+        flushText();
+        parts.push(renderBlockChip(block));
+    }
+    flushText();
+
     return parts.join('\n');
 }
 
@@ -210,7 +417,18 @@ export function renderMessage(
 </div>`;
     }
 
-    const renderedContent = markdownToHtml(msg.content);
+    // Prefer the ordered block list (prose + reasoning/tool/notice chips) when the
+    // source persisted one; fall back to the flattened content otherwise.
+    const useBlocks = hasVisibleBlocks(msg.blocks);
+    const renderedContent = useBlocks
+        ? renderMessageBlocks(msg.blocks as MessageBlock[])
+        : markdownToHtml(msg.content);
+    // `data-raw` feeds "copy as reference"/quoting: when the turn has no prose of
+    // its own (aborted runs), fall back to the plain-text rendering of its chips so
+    // the reasoning and tool trail travel with the copy.
+    const rawForCopy = msg.content.trim() !== '' || !useBlocks
+        ? msg.content
+        : blocksToPlainText(msg.blocks as MessageBlock[]);
 
     const bookmarkBtn = `<button class="cw-bookmark-btn" data-msg-orig-idx="${origIdx}" title="Bookmark this message">&#9733;</button>`;
     const annotationBtn = `<button class="cw-annotation-btn" data-msg-orig-idx="${origIdx}" title="Add note">&#128221;</button>`;
@@ -221,7 +439,7 @@ export function renderMessage(
   <div class="message-header">
     <span class="role-label">${label}</span><span class="cw-turn-label">${turnLabel}</span>${timestamp}${bookmarkBtn}${annotationBtn}<button class="cw-copy-ref-btn" data-turn="${turnLabel}" title="Copy as reference (${turnLabel})">&#10697;</button>${removeBtn}
   </div>
-  <div class="message-body" data-raw="${escapeHtml(msg.content)}">${renderedContent}</div>
+  <div class="message-body" data-raw="${escapeHtml(rawForCopy)}">${renderedContent}</div>
 </div>`;
 
     // Response placeholder after each user message that has no following assistant reply.

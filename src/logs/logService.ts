@@ -1,7 +1,7 @@
-/**
+﻿/**
  * src/logs/logService.ts
  *
- * Phase 1 — Facade over the logs subsystem.
+ * Phase 1 â€” Facade over the logs subsystem.
  *
  * This is the deliverable API from the work plan:
  *
@@ -9,11 +9,12 @@
  *
  * It owns the SqlLogEventStore (storage/indexing) and the LogSourceRegistry
  * (source config), exposing a single entry point for the rest of ChatWizard.
- * Phase 2 adapters will call `ingestEvents()` after parsing tool logs; until
- * then the service is fully functional as a store + query layer.
+ * Events enter through **one** path — `ingestSession(session)` — which projects
+ * the Session the session index already parsed; no per-tool adapter reads a chat
+ * artifact a second time.
  */
 
-import * as path from 'path';
+import { Session } from '../types/index';
 import { LogEvent, LogEventFilter } from './types';
 import {
     ILogEventStore,
@@ -23,14 +24,9 @@ import {
     LOG_SCHEMA_VERSION,
     MAX_EVENTS_PER_QUERY,
 } from './logEventStore';
+import { projectSessionToEvents } from './projectSessionToEvents';
 import { createLogger } from '../utils/logger';
 import { LogSourceRegistry, LogSourceConfig } from './logSourceRegistry';
-import { parseCopilotLogEvents } from './adapters/copilotLogAdapter';
-import { parseCopilotAgentLogEvents } from './adapters/copilotAgentLogAdapter';
-import { parseClineLogEvents } from './adapters/clineLogAdapter';
-import { parseClineV4LogEvents } from './adapters/clineV4LogAdapter';
-import { parseAiderLogEvents } from './adapters/aiderLogAdapter';
-import { parseWindsurfCascadeJson, parseWindsurfLogEvents } from './adapters/windsurfLogAdapter';
 
 export interface ILogService {
     /** Query normalized agent log events (the Phase 1 deliverable). */
@@ -47,7 +43,7 @@ export interface ILogService {
      *
      * The Commands view labels each session group with the chat title the
      * Sessions view shows. It resolves that live from the session index, but
-     * that index only holds the currently-scoped sessions — so harvesters call
+     * that index only holds the currently-scoped sessions â€” so harvesters call
      * this once per ingested session to keep a durable copy of the title next
      * to the events.
      */
@@ -57,70 +53,19 @@ export interface ILogService {
     /** Number of stored events that were parsed from a given source file. */
     getEventCountForSource(sourcePath: string): number;
     /**
-     * Phase 2 — Parse a Copilot session JSONL and (re)index its normalized
-     * agent-execution events. Events previously parsed from the same file are
-     * removed first, so live rewrites never leave stale rows.
-     */
-    ingestCopilotSessionFile(
-        filePath: string,
-        workspaceId: string,
-        workspacePath?: string
-    ): { ingested: number; errors: string[] };
-    /**
-     * Phase 3 — Parse a Cline / Roo Code task dir's ui_messages.json and
-     * (re)index its normalized agent-execution events. Events previously
-     * parsed from the same ui_messages.json are removed first.
-     */
-    ingestClineTaskFile(
-        taskDir: string,
-        source?: 'cline' | 'roocode'
-    ): { ingested: number; errors: string[] };
-    /**
-     * Cline 4.x / Roo Code 4.x — parse `<dir>/<id>.messages.json` (`tool_use` /
-     * `tool_result` parts) and (re)index its normalized agent-execution events.
+     * Project one parsed `Session` into `agent_events`.
      *
-     * The legacy `ui_messages.json` trail stops being written when Cline
-     * upgrades, so without this newer chats would show no commands at all.
-     */
-    ingestClineV4SessionFile(
-        sessionDir: string,
-        source?: 'cline' | 'roocode',
-        workspacePath?: string
-    ): { ingested: number; errors: string[] };
-    /**
-     * Copilot agent host — parse `<dir>/events.jsonl`
-     * (`tool.execution_start` / `tool.execution_complete`) and (re)index its
-     * normalized agent-execution events.
-     */
-    ingestCopilotAgentSessionFile(
-        sessionDir: string,
-        workspacePath?: string
-    ): { ingested: number; errors: string[] };
-    /**
-     * Phase 3 — Parse an Aider `.aider.chat.history.md` and (re)index its
-     * normalized agent-execution events. Events previously parsed from the same
-     * file are removed first, so a growing transcript never leaves stale rows.
-     */
-    ingestAiderHistoryFile(
-        historyFile: string,
-        workspacePath?: string,
-        sessionId?: string
-    ): { ingested: number; errors: string[] };
-    /**
-     * Phase 3 — Parse a Windsurf workspace `state.vscdb` (its
-     * `cascade.sessionData` payload) and (re)index the normalized events of
-     * every Cascade session it contains. Async because the database read goes
-     * through better-sqlite3 with a sql.js fallback.
+     * **The single ingest entry point.** Every source goes through it: the
+     * session index emits an event when a chat file is read or re-read, the
+     * Session it already parsed is handed over, and the Commands view shows a
+     * projection of that same Session. There is no second read of the artifact
+     * and no second interpretation of its format.
      *
-     * @param rawCascadeData Pre-read payload (lets callers/harvesters avoid a
-     *                       second SQLite read); omitted → the adapter reads it.
+     * Rows previously derived from the same session are dropped first: ids are
+     * stable, so an update is an upsert, but a *vanished* block (a pruned turn,
+     * a shorter re-parse) must not linger as a ghost row.
      */
-    ingestWindsurfWorkspaceFile(
-        vscdbPath: string,
-        workspaceId: string,
-        workspacePath?: string,
-        rawCascadeData?: string
-    ): Promise<{ ingested: number; errors: string[] }>;
+    ingestSession(session: Session): { ingested: number; errors: string[] };
     /** Drop every stored event. */
     clear(): void;
     /** Registered log source configs (optionally only enabled ones). */
@@ -145,7 +90,7 @@ export interface ILogService {
 const logServiceLog = createLogger().withContext('WatchLogs');
 
 /**
- * LogService — owns storage + registry.
+ * LogService â€” owns storage + registry.
  *
  * `storeDir` is the directory where `chatwizard-log-events.db` is created.
  * Pass the same shared cache directory used by the session cache so events
@@ -162,7 +107,7 @@ export class LogService implements ILogService {
      *
      * The SQLite backend is preferred; if it cannot be opened (missing native
      * binding in the extension dev host / non-VS Code IDE, unwritable cache
-     * dir, newer shared schema, …) the service degrades to an in-memory store
+     * dir, newer shared schema, â€¦) the service degrades to an in-memory store
      * instead of throwing. Throwing here used to abort the whole watch-logs
      * UI registration (empty panels + "command not found" on refresh).
      */
@@ -192,8 +137,8 @@ export class LogService implements ILogService {
      * Query normalized events.
      *
      * Phase 4 hardening: a store that cannot be queried (native binding
-     * mismatch, corrupt DB, partially-closed handle, …) degrades to "no events"
-     * instead of throwing into a tree provider — the panels stay usable and the
+     * mismatch, corrupt DB, partially-closed handle, â€¦) degrades to "no events"
+     * instead of throwing into a tree provider â€” the panels stay usable and the
      * reason lands in the Chat Wizard output channel.
      */
     getEvents(filter?: LogEventFilter): LogEvent[] {
@@ -258,108 +203,34 @@ export class LogService implements ILogService {
         return this.store.countBySourcePath(sourcePath);
     }
 
-    ingestCopilotSessionFile(
-        filePath: string,
-        workspaceId: string,
-        workspacePath?: string
-    ): { ingested: number; errors: string[] } {
-        const result = parseCopilotLogEvents(filePath, workspaceId, workspacePath);
-        if (result.events.length > 0 || this.store.countBySourcePath(filePath) > 0) {
-            this.store.removeBySourcePath(filePath);
-        }
-        if (result.events.length > 0) {
-            this.store.upsertEvents(result.events);
-        }
-        return { ingested: result.events.length, errors: result.errors };
-    }
-
-    ingestClineTaskFile(
-        taskDir: string,
-        source: 'cline' | 'roocode' = 'cline'
-    ): { ingested: number; errors: string[] } {
-        const result = parseClineLogEvents(taskDir, source);
-        const sourcePath = path.join(taskDir, 'ui_messages.json');
-        if (result.events.length > 0 || this.store.countBySourcePath(sourcePath) > 0) {
-            this.store.removeBySourcePath(sourcePath);
-        }
-        if (result.events.length > 0) {
-            this.store.upsertEvents(result.events);
-        }
-        return { ingested: result.events.length, errors: result.errors };
-    }
-
     /**
-     * Cline 4.x / Roo Code 4.x — `<dir>/<id>.messages.json`.
+     * Project one parsed `Session` into `agent_events`.
      *
-     * The transcript is rewritten on every agent turn, so events previously
-     * parsed from the same file are dropped before the new set is stored.
+     * **The single ingest entry point.** Every source goes through it: the
+     * session index emits an event when a chat file is read or re-read, the
+     * Session it already parsed is handed over, and the Commands view shows a
+     * projection of that same Session — no second read of the artifact and no
+     * second interpretation of its format.
+     *
+     * Rows previously derived from the same session are dropped first: ids are
+     * stable, so an update is an upsert, but a *vanished* block (a pruned turn,
+     * a shorter re-parse) must not linger as a ghost row. The delete is a single
+     * indexed statement, and the insert is one transaction.
      */
-    ingestClineV4SessionFile(
-        sessionDir: string,
-        source: 'cline' | 'roocode' = 'cline',
-        workspacePath?: string
-    ): { ingested: number; errors: string[] } {
-        const sessionId = path.basename(sessionDir);
-        const sourcePath = path.join(sessionDir, `${sessionId}.messages.json`);
-        const result = parseClineV4LogEvents(sessionDir, source, workspacePath);
-        if (result.events.length > 0 || this.store.countBySourcePath(sourcePath) > 0) {
-            this.store.removeBySourcePath(sourcePath);
-        }
-        if (result.events.length > 0) {
-            this.store.upsertEvents(result.events);
-        }
-        return { ingested: result.events.length, errors: result.errors };
-    }
+    ingestSession(session: Session): { ingested: number; errors: string[] } {
+        const events = projectSessionToEvents(session);
+        const errors = session.parseErrors ?? [];
 
-    /**
-     * Copilot agent host — `<dir>/events.jsonl` (tool execution trail).
-     */
-    ingestCopilotAgentSessionFile(
-        sessionDir: string,
-        workspacePath?: string
-    ): { ingested: number; errors: string[] } {
-        const sourcePath = path.join(sessionDir, 'events.jsonl');
-        const result = parseCopilotAgentLogEvents(sessionDir, workspacePath);
-        if (result.events.length > 0 || this.store.countBySourcePath(sourcePath) > 0) {
-            this.store.removeBySourcePath(sourcePath);
+        try {
+            this.store.removeEventsForSession(session.id);
+            if (events.length > 0) {
+                this.store.upsertEvents(events);
+            }
+        } catch (err) {
+            logServiceLog.warn('ingestSession write failed (session %s): %s', session.id, err);
+            return { ingested: 0, errors: [...errors, err instanceof Error ? err.message : String(err)] };
         }
-        if (result.events.length > 0) {
-            this.store.upsertEvents(result.events);
-        }
-        return { ingested: result.events.length, errors: result.errors };
-    }
-
-    ingestAiderHistoryFile(
-        historyFile: string,
-        workspacePath?: string,
-        sessionId?: string
-    ): { ingested: number; errors: string[] } {
-        const result = parseAiderLogEvents(historyFile, workspacePath, sessionId);
-        if (result.events.length > 0 || this.store.countBySourcePath(historyFile) > 0) {
-            this.store.removeBySourcePath(historyFile);
-        }
-        if (result.events.length > 0) {
-            this.store.upsertEvents(result.events);
-        }
-        return { ingested: result.events.length, errors: result.errors };
-    }
-
-    async ingestWindsurfWorkspaceFile(
-        vscdbPath: string,
-        workspaceId: string,
-        workspacePath?: string,
-        rawCascadeData?: string
-    ): Promise<{ ingested: number; errors: string[] }> {
-        const result = rawCascadeData === undefined
-            ? await parseWindsurfLogEvents(vscdbPath, workspaceId, workspacePath)
-            : parseWindsurfCascadeJson(rawCascadeData, { workspaceId, workspacePath, sourcePath: vscdbPath });
-        if (result.events.length > 0 || this.store.countBySourcePath(vscdbPath) > 0) {
-            this.store.removeBySourcePath(vscdbPath);
-        }
-        if (result.events.length > 0) {
-            this.store.upsertEvents(result.events);
-        }
-        return { ingested: result.events.length, errors: result.errors };
+        return { ingested: events.length, errors };
     }
 
     clear(): void {

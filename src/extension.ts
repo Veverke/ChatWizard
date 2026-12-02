@@ -3,6 +3,7 @@ import { SessionIndex } from './index/sessionIndex';
 import { Session, ScopedWorkspace, SessionSource, ChronicleData } from './types/index';
 import { ChatWizardWatcher, startWatcher } from './watcher/fileWatcher';
 import { WorkspaceScopeManager, workspacePathsForIds } from './watcher/workspaceScope';
+import { WorkspaceLinker, readFollowRenamesMode } from './workspace/workspaceLinker';
 import { isSessionInScope } from './watcher/sessionScopeFilter';
 import { discoverCopilotWorkspacesAsync } from './readers/copilotWorkspace';
 import { discoverClaudeWorkspacesAsync } from './readers/claudeWorkspace';
@@ -25,6 +26,7 @@ import {
     SessionParseWarningDecorationProvider,
     GroupMode,
     getDateBucket,
+    branchGroupKey,
 } from './views/sessionTreeProvider';
 import { CodeBlockTreeProvider, CodeBlockFilter, CbSortMode, CodeBlockSessionRef, CbGroupMode } from './views/codeBlockTreeProvider';
 import { SessionWebviewPanel } from './views/sessionWebviewPanel';
@@ -118,10 +120,6 @@ import {
     showEventWebview,
     registerDiffViewer,
     openVisualDiff,
-    CopilotLogHarvester,
-    ClineLogHarvester,
-    AiderLogHarvester,
-    WindsurfLogHarvester,
     resolveWorkspaceScope,
 } from './logs';
 import * as path from 'path';
@@ -233,6 +231,14 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     // offers it when the cache is available.
     SessionWebviewPanel._cacheStore = cacheIntegration?.cacheManager;
 
+    // ── Rename tracking (workspace identity + folder links) ────────────────
+    // The cache also stores repository fingerprints and accepted folder links, so
+    // the linker needs it. Without a cache the feature degrades to "off": nothing
+    // is fingerprinted and nothing is linked.
+    const workspaceLinker = cacheIntegration
+        ? new WorkspaceLinker(cacheIntegration.cacheManager, channel)
+        : undefined;
+
     // ── Commands view workspace scope (structural) ──────────────────────────
     // The agent-log store is shared by every workspace on the machine (it lives
     // in the shared cache directory), so the Commands view must be scoped — or
@@ -314,20 +320,14 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     } catch (err) {
         channel.appendLine(`[Chat Wizard] Watch-logs store init failed (continuing without it): ${err}`);
     }
-    // The session reader shows a "Commands" chip after every response that
-    // triggered agent actions; it reads the same store the Commands view does.
-    if (logService) {
-        SessionWebviewPanel._logService = logService;
-    }
-
-    // ── Watch-logs Phase 2/3: Copilot + Cline adapters + panels ───────────
-    // The Copilot adapter replays each session's JSONL (the file the watcher
-    // already parses for chat) into normalized CommandEvent/ToolCallEvent/
-    // DiffEvent/… rows. The Cline adapter does the same for Cline/Roo Code
-    // `ui_messages.json` task files. Both hook the session index's typed
-    // events so initial indexing *and* live rewrites/removals keep the event
-    // store in sync with zero extra watching. Phase 3 adds the Unified
-    // Timeline + Diff Explorer panels on top of the same store.
+    // ── Commands view: one pipeline, fed by the session index ──────────────
+    // Every Commands source is the chat artifact itself, so the Commands view
+    // never reads a file of its own: it subscribes to the session index's typed
+    // events and *projects* the Session the index already parsed
+    // (`LogService.ingestSession` → `projectSessionToEvents`). Initial indexing
+    // and live rewrites/removals therefore keep `agent_events` in sync with
+    // zero extra watching, and the reader and the Commands view share one
+    // message numbering by construction.
     if (logService) {
         try {
             /**
@@ -359,7 +359,9 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
             const executedCommandsProvider = new ExecutedCommandsProvider(logService, resolveLogSessionTitle);
             const toolCallsProvider = new ToolCallsProvider(logService, resolveLogSessionTitle);
             const timelineProvider = new UnifiedTimelineProvider(logService, resolveLogSessionTitle);
-            const diffExplorerProvider = new DiffExplorerProvider(logService);
+            // The Diff Explorer is session-first too, so its chat rows use the
+            // same live title resolver as the other three sections.
+            const diffExplorerProvider = new DiffExplorerProvider(logService, resolveLogSessionTitle);
             // One sidebar view ("Commands") whose four sections are Terminal
             // Commands / LLM Tool Calls / Unified Timeline / Diff Explorer.
             const commandsViewProvider = new CommandsViewProvider(
@@ -389,41 +391,57 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
                 refreshTimer = setTimeout(() => {
                     refreshTimer = undefined;
                     commandsViewProvider.refresh();
-                    // Keep the per-response chips of every open reader in sync.
-                    SessionWebviewPanel.refreshCommandChips();
                 }, 250);
             };
             context.subscriptions.push({
                 dispose: () => { if (refreshTimer) { clearTimeout(refreshTimer); } },
             });
-            const logHarvester = new CopilotLogHarvester(logService);
-            logHarvester.onEventsChanged = refreshLogPanels;
-            const clineLogHarvester = new ClineLogHarvester(logService);
-            clineLogHarvester.onEventsChanged = refreshLogPanels;
-            const aiderLogHarvester = new AiderLogHarvester(logService);
-            aiderLogHarvester.onEventsChanged = refreshLogPanels;
-            const windsurfLogHarvester = new WindsurfLogHarvester(logService);
-            windsurfLogHarvester.onEventsChanged = refreshLogPanels;
+            /**
+             * Project one parsed session into the Commands-view store.
+             *
+             * This is the whole ingest path: the session index hands over the
+             * Session it already parsed (the same object the reader renders), and
+             * `LogService.ingestSession` turns its `blocks` into events. No chat
+             * artifact is read twice, and no format is interpreted twice — which
+             * is what kept the Commands view and the reader in sync for Copilot
+             * and broke them for everything else.
+             */
+            const ingestSessionIntoLedger = (session: Session): void => {
+                const result = logService.ingestSession(session);
+                if (result.errors.length > 0) {
+                    createLogger().withContext('WatchLogs')
+                        .warn('session %s: %d projection issue(s): %s',
+                            session.id, result.errors.length, result.errors[0]);
+                }
+                // No title stamp needed: the projection already writes the session's
+                // current title onto every row it inserts, so re-reading the rows
+                // after each ingest would only add a query + a write per session to
+                // the startup burst. `stampSessionTitle` stays for renames of a
+                // session that is no longer re-parsed.
+                refreshLogPanels();
+            };
             const sessionEventListener = index.addTypedChangeListener((event) => {
                 try {
-                    logHarvester.handleIndexEvent(event);
-                } catch {
+                    switch (event.type) {
+                        case 'upsert':
+                            ingestSessionIntoLedger(event.session);
+                            break;
+                        case 'batch':
+                            for (const session of event.sessions) {
+                                ingestSessionIntoLedger(session);
+                            }
+                            break;
+                        case 'remove':
+                            logService.removeEventsForSession(event.sessionId);
+                            refreshLogPanels();
+                            break;
+                        default:
+                            break;
+                    }
+                } catch (err) {
                     // Log harvesting must never break session indexing.
-                }
-                try {
-                    clineLogHarvester.handleIndexEvent(event);
-                } catch {
-                    // Log harvesting must never break session indexing.
-                }
-                try {
-                    aiderLogHarvester.handleIndexEvent(event);
-                } catch {
-                    // Log harvesting must never break session indexing.
-                }
-                try {
-                    windsurfLogHarvester.handleIndexEvent(event);
-                } catch {
-                    // Log harvesting must never break session indexing.
+                    createLogger().withContext('WatchLogs')
+                        .warn('session projection failed: %s', err);
                 }
             });
             context.subscriptions.push(sessionEventListener);
@@ -455,10 +473,6 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
                 }
                 showEventWebview(event, context.subscriptions);
             };
-            // The reader's per-response Commands chip rows open the exact same
-            // detail surface (visual diff for diff events, webview otherwise).
-            SessionWebviewPanel._onOpenLogEvent = openLogEvent;
-
             // Single-click / selection activation: guarantees the detail webview
             // opens on a plain click too — belt-and-braces on top of each tree
             // row's `command` (double-click / Enter) so "show full contents"
@@ -543,7 +557,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     context.subscriptions.push(brandingBar);
 
     // Did-You-Know nudge — parses section headings from user-guide.md and
-    // cycles through them on the squirrel mascot every 5 minutes.
+    // cycles through them on the squirrel mascot every 15 minutes.
     const userGuidePath = path.join(context.extensionPath, 'docs', 'user-guide.md');
     const didYouKnowNudge = new DidYouKnowNudge(brandingBar, userGuidePath, context.extensionPath);
     context.subscriptions.push(didYouKnowNudge);
@@ -567,6 +581,26 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     SessionWebviewPanel._onSessionMutated = (session: import('./types/index').Session) => {
         index.upsert(session);
     };
+    // A re-parse that *adds information without touching the transcript* — the
+    // block pass that fills `messages[].blocks`, a changed
+    // `chatwizard.maxBlockPayloadChars`, a re-projection after the execution
+    // pipeline cutover — leaves `session.updatedAt` byte-identical. An already
+    // open reader would then keep showing the prose-only transcript it rendered
+    // before the upgrade (the exact complaint: "still no Thought / Edited /
+    // Updated chips"). `refreshSession` compares a render signature and re-streams
+    // the panel only when the rendered output can actually differ; for every
+    // session without an open reader it is a single `Map` lookup.
+    context.subscriptions.push(
+        index.addTypedChangeListener((event) => {
+            if (event.type === 'upsert') {
+                SessionWebviewPanel.refreshSession(event.session);
+            } else if (event.type === 'batch') {
+                for (const session of event.sessions) {
+                    SessionWebviewPanel.refreshSession(session);
+                }
+            }
+        })
+    );
 
     // Migrate legacy pin state from globalState → sidecarStore (run once, version-gated).
     if (context.globalState.get<string>('chatwizard.sidecarMigrationVersion') !== '1') {
@@ -1146,7 +1180,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
             if (!result.ran) { return; }
             if (!autoFolderStore.getCached()) { provider.setAutoFolderStore(autoFolderStore); }
             provider.refresh();
-            treeView.description = provider.getDescription();
+            syncTreeChrome();
         },
     });
     context.subscriptions.push({ dispose: () => arranger.stop() });
@@ -1169,16 +1203,66 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     context.subscriptions.push(autoClassifyConfigListener);
 
     // ── Folder actions: which tree do they edit? ───────────────────────────
-    // In the auto-classified view ("Group by Context") folder actions amend the
-    // classifier's tree; everywhere else they edit the manual folder tree. The
-    // two trees stay completely separate.
-    function activeFolderStore(): FolderStore {
-        return provider.getGroupMode() === 'context' ? autoFolderStore : folderStore;
-    }
+    // Folder actions are driven by the row they act on: a row of the
+    // auto-classified tree amends the classifier's tree, a row of your own tree
+    // edits it. The two stores stay separate, but **Group by Context renders
+    // both** (your folders are listed after the categories), so a folder you
+    // create is visible in Group by Folder as well — and vice versa.
 
     /** The store that owns a folder tree item. */
     function storeForFolderItem(item?: FolderGroupTreeItem): FolderStore {
         return item?.origin === 'auto' ? autoFolderStore : folderStore;
+    }
+
+    /**
+     * Folder quick pick used by **Filter Sessions… → Folders… → Select folders…**.
+     *
+     * Lists every folder of both trees — your own and the auto-classified one —
+     * with a checkbox each (VS Code renders a multi-select QuickPick as tick
+     * boxes), pre-ticked with the current selection. Returns the ticked folder
+     * IDs, or `undefined` when the picker was dismissed.
+     */
+    async function pickFolderIdsForFilter(selectedIds: string[] | undefined): Promise<string[] | undefined> {
+        const selected = new Set(selectedIds ?? []);
+        type FolderPick = vscode.QuickPickItem & { folderIds: string[] };
+        const picks: FolderPick[] = [];
+
+        const trees: Array<{ store: FolderStore; label: string }> = [
+            { store: folderStore, label: 'Your folders' },
+            { store: autoFolderStore, label: 'Auto-classified folders' },
+        ];
+        for (const { store, label } of trees) {
+            const folders = store.getCached() ?? await store.load();
+            const rows = Array.from(folders.values())
+                .map(folder => ({ folder, path: store.getPath(folder.id) || folder.name }))
+                .sort((a, b) => a.path.localeCompare(b.path));
+            if (rows.length === 0) { continue; }
+            picks.push({ label, kind: vscode.QuickPickItemKind.Separator, folderIds: [] });
+            for (const { folder, path } of rows) {
+                const count = folder.sessionIds.length;
+                picks.push({
+                    label: `${folder.origin === 'auto' ? '$(symbol-folder)' : '$(folder)'}  ${path}`,
+                    description: `${count} session${count === 1 ? '' : 's'}${folder.manual ? ' · yours' : ''}`,
+                    picked: selected.has(folder.id),
+                    folderIds: [folder.id],
+                });
+            }
+        }
+
+        if (picks.length === 0) {
+            void vscode.window.showInformationMessage(
+                'No folders exist yet. Create one with the new-folder button in the Sessions view.',
+            );
+            return undefined;
+        }
+
+        const chosen = await vscode.window.showQuickPick(picks, {
+            title: 'Filter by folder — tick the folders to keep',
+            placeHolder: 'Sessions in a ticked folder (and in its subfolders) stay visible',
+            canPickMany: true,
+        });
+        if (!chosen) { return undefined; }
+        return chosen.flatMap(c => c.folderIds);
     }
 
     /**
@@ -1274,7 +1358,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
                     await placeSessionInFolder(id, target.folder.id, store);
                 }
                 provider.refresh();
-                treeView.description = provider.getDescription();
+                syncTreeChrome();
                 return;
             }
 
@@ -1285,7 +1369,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
                     await folderStore.moveSessionToFolder(id, undefined);
                 }
                 provider.refresh();
-                treeView.description = provider.getDescription();
+                syncTreeChrome();
                 return;
             }
 
@@ -1296,7 +1380,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
                     await placeSessionInFolder(id, undefined, autoFolderStore);
                 }
                 provider.refresh();
-                treeView.description = provider.getDescription();
+                syncTreeChrome();
                 return;
             }
 
@@ -1320,7 +1404,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
                     }
                 }
                 provider.refresh();
-                treeView.description = provider.getDescription();
+                syncTreeChrome();
                 return;
             }
 
@@ -1331,7 +1415,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
             if (target && 'summary' in target) {
                 provider.reorder(ids, (target as SessionTreeItem).summary.id);
             }
-            treeView.description = provider.getDescription();
+            syncTreeChrome();
             provider.refresh();
             savePins();
         },
@@ -1341,17 +1425,143 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
         treeDataProvider: provider,
         dragAndDropController: dragDropController,
         canSelectMany: true,
+        // Folder checkboxes drive the folder filter; the extension owns the state
+        // (a ticked parent must not silently tick its children — a folder filter
+        // already includes subfolders).
+        manageCheckboxStateManually: true,
     });
-    treeView.description = provider.getDescription();
     context.subscriptions.push(treeView);
+
+    /**
+     * Keeps the view chrome in sync with the provider's state: the description
+     * (count · sort · filter summary) and the message line.
+     *
+     * A folder filter hides every chat outside the chosen folders — including the
+     * whole `(uncategorized)` bucket and every other date group — which is
+     * indistinguishable from a broken tree when it is only mentioned in the
+     * description. So the message says what is filtered, and a **Clear Folder
+     * Filter** button appears in the title bar for as long as it says it
+     * (`when: chatwizard.folderFilterActive`).
+     */
+    function syncTreeChrome(): void {
+        treeView.description = provider.getDescription();
+        // A classification run in flight: the Context tree shows a spinner row only,
+        // so say what is happening (and do not report a partial category count).
+        if (provider.getGroupMode() === 'context' && provider.isClassificationBusy()) {
+            void vscode.commands.executeCommand('setContext', 'chatwizard.folderFilterActive', false);
+            treeView.message =
+                `${provider.getClassificationBusyLabel() ?? 'Auto-classification is running…'} ` +
+                `The topic folders and your folders stay hidden until it completes — the categories built so far are not the final classification.`;
+            return;
+        }
+        const summary = provider.getFolderFilterSummary();
+        void vscode.commands.executeCommand('setContext', 'chatwizard.folderFilterActive', summary !== null);
+        if (summary) {
+            treeView.message =
+                `Showing only chats filed in ${summary}. ` +
+                `Every other chat is hidden by this filter — use “Clear Folder Filter” in the title bar to see them again.`;
+            return;
+        }
+        treeView.message = index.size === 0 ? makeEmptyStateMsg('sessions') : undefined;
+    }
+    syncTreeChrome();
+
+    // ── Group by Context: spinner for as long as a classification runs ─────
+    // The store announces every (re)classification in flight. While it runs the
+    // Context tree renders a single animated row instead of a partial structure,
+    // and the spinner disappears exactly when the run reports it is done.
+    // Showing is delayed (like the KB overlay) so a run that finishes in a few
+    // milliseconds never makes the tree blink.
+    const CLASSIFYING_SPINNER_DELAY_MS = 400;
+    let classifyingSpinnerTimer: ReturnType<typeof setTimeout> | null = null;
+    const clearClassifyingSpinnerTimer = (): void => {
+        if (classifyingSpinnerTimer) { clearTimeout(classifyingSpinnerTimer); classifyingSpinnerTimer = null; }
+    };
+    provider.setClassificationBusy(classificationStore.isBusy(), classificationStore.getBusyLabel());
+    context.subscriptions.push(classificationStore.onDidChangeBusy((busy, label) => {
+        clearClassifyingSpinnerTimer();
+        if (busy) {
+            classifyingSpinnerTimer = setTimeout(() => {
+                classifyingSpinnerTimer = null;
+                provider.setClassificationBusy(true, classificationStore.getBusyLabel() ?? label);
+                syncTreeChrome();
+            }, CLASSIFYING_SPINNER_DELAY_MS);
+            return;
+        }
+        provider.setClassificationBusy(false);
+        syncTreeChrome();
+    }));
+    context.subscriptions.push({ dispose: clearClassifyingSpinnerTimer });
+
+    context.subscriptions.push(
+        vscode.commands.registerCommand('chatwizard.clearFolderFilter', () => {
+            const cleared = provider.clearFolderFilter();
+            syncContext();
+            provider.refresh();
+            syncTreeChrome();
+            vscode.window.showInformationMessage(
+                cleared
+                    ? 'Chat Wizard: folder filter cleared — every session is back in the view.'
+                    : 'Chat Wizard: no folder filter is active.',
+            );
+        }),
+    );
+
+    // ── Filter by Folder — folder rows as checkboxes ──────────────────────
+    // "Select Folders to Filter…" turns every folder row into a checkbox;
+    // ticking one keeps only that folder's chats (subfolders included), which
+    // is exactly `SessionFilter.folderIds`.
+    context.subscriptions.push(
+        treeView.onDidChangeCheckboxState(event => {
+            const current = provider.getFilter();
+            const ids = new Set(current.folderIds ?? []);
+            for (const [item, state] of event.items) {
+                if (!(item instanceof FolderGroupTreeItem)) { continue; }
+                if (state === vscode.TreeItemCheckboxState.Checked) { ids.add(item.folder.id); }
+                else { ids.delete(item.folder.id); }
+            }
+            provider.setFilter({ ...current, folderIds: ids.size > 0 ? [...ids] : undefined });
+            syncTreeChrome();
+            provider.refresh();
+            void vscode.commands.executeCommand('setContext', 'chatwizard.hasFilter', provider.hasActiveFilter());
+        }),
+    );
+
+    context.subscriptions.push(
+        vscode.commands.registerCommand('chatwizard.selectFolderFilter', () => {
+            const next = !provider.isFolderCheckboxMode();
+            // Checkboxes only exist on folder rows — make sure the view shows them.
+            if (next && provider.getGroupMode() !== 'folder' && provider.getGroupMode() !== 'context') {
+                provider.setGroupMode('folder');
+                saveUiStateNow();
+                syncContext();
+            }
+            const hadFolderFilter = provider.hasFolderFilter();
+            provider.setFolderCheckboxMode(next);
+            if (!next && hadFolderFilter && !provider.hasFolderFilter()) {
+                // The mode owned the ticked folders; leaving it clears them, and
+                // saying so explains why the tree suddenly shows everything again.
+                vscode.window.showInformationMessage(
+                    'Chat Wizard: folder filter cleared — every session is back in the view.',
+                );
+            }
+            syncTreeChrome();
+            void vscode.commands.executeCommand('setContext', 'chatwizard.hasFilter', provider.hasActiveFilter());
+            if (next) {
+                void vscode.window.showInformationMessage(
+                    'Chat Wizard: tick the folders in the view to filter by folder — untick all of them to clear it.',
+                );
+            }
+        }),
+    );
 
     // ── Register session lifecycle commands (Features 28-32, 35) ──────────
     registerSessionLifecycleCommands(context, sidecarStore, index, provider, treeView as vscode.TreeView<SessionTreeItem>);
 
-    // Keep treeView description (session count + sort) fresh when index changes
+    // Keep treeView description (session count + sort) and the filter message fresh
+    // when the index changes.
     const sessionDescListener = index.addChangeListener(() => {
-        treeView.description = provider.getDescription();
-        treeView.message = index.size === 0 ? makeEmptyStateMsg('sessions') : undefined;
+        syncTreeChrome();
     });
     context.subscriptions.push(sessionDescListener);
 
@@ -1384,7 +1594,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     /** Apply a single-key primary sort (toolbar buttons). */
     function applySort(mode: SortMode): void {
         provider.setSortMode(mode);
-        treeView.description = provider.getDescription();
+        syncTreeChrome();
         provider.refresh();
         syncContext();
         saveUiStateNow();
@@ -1393,7 +1603,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     /** Apply a full sort stack (from the sort builder). */
     function applyStack(stack: SortStack): void {
         provider.setSortStack(stack);
-        treeView.description = provider.getDescription();
+        syncTreeChrome();
         provider.refresh();
         syncContext();
         saveUiStateNow();
@@ -1504,6 +1714,12 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
             const current = provider.getFilter();
 
             type FilterItem = vscode.QuickPickItem & { id: string };
+            const folderFilterSummary = [
+                current.folderName ? `"${current.folderName}"` : '',
+                current.folderIds && current.folderIds.length > 0
+                    ? `${current.folderIds.length} folder${current.folderIds.length === 1 ? '' : 's'} selected`
+                    : '',
+            ].filter(Boolean).join(' · ');
             const items: FilterItem[] = [
                 {
                     id: 'title',
@@ -1576,6 +1792,11 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
                         : undefined,
                 },
                 {
+                    id: 'folders',
+                    label: '$(folder)  Folders…',
+                    description: folderFilterSummary ? `current: ${folderFilterSummary}` : undefined,
+                },
+                {
                     id: '_clear',
                     label: '$(close)  Clear all filters',
                     alwaysShow: true,
@@ -1590,7 +1811,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 
             if (pick.id === '_clear') {
                 provider.clearFilter();
-                treeView.description = provider.getDescription();
+                syncTreeChrome();
                 provider.refresh();
                 void vscode.commands.executeCommand('setContext', 'chatwizard.hasFilter', false);
                 return;
@@ -1620,7 +1841,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
                         next.content = query || undefined;
                         next.contentSessionIds = query ? new Set(matchedSessionIds) : undefined;
                         provider.setFilter(next);
-                        treeView.description = provider.getDescription();
+                        syncTreeChrome();
                         provider.refresh();
                         void vscode.commands.executeCommand('setContext', 'chatwizard.hasFilter', provider.hasActiveFilter());
                         vscode.window.showInformationMessage(
@@ -1735,10 +1956,52 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
                 });
                 if (chosen === undefined) { return; }
                 newFilter.tags = chosen.length > 0 ? chosen.map(c => c.label.slice(1)) : undefined;
+
+            } else if (pick.id === 'folders') {
+                // Filter by Folder — either narrow the folders by name, or tick
+                // the folders you want in a checkable list. Both write the same
+                // criterion; the tree shows the folder subtree either way.
+                type FolderAction = vscode.QuickPickItem & { action: 'name' | 'pick' | 'clear' };
+                const action = await vscode.window.showQuickPick<FolderAction>([
+                    {
+                        action: 'name',
+                        label: '$(symbol-text)  Folder name contains…',
+                        description: current.folderName ? `current: "${current.folderName}"` : undefined,
+                    },
+                    {
+                        action: 'pick',
+                        label: '$(checklist)  Select folders…',
+                        description: current.folderIds && current.folderIds.length > 0
+                            ? `current: ${current.folderIds.length} selected`
+                            : undefined,
+                    },
+                    { action: 'clear', label: '$(close)  Clear folder filter' },
+                ], {
+                    title: 'Filter by Folder',
+                    placeHolder: 'Search folders by name, or pick them from a list',
+                });
+                if (!action) { return; }
+
+                if (action.action === 'clear') {
+                    newFilter.folderName = undefined;
+                    newFilter.folderIds = undefined;
+                } else if (action.action === 'name') {
+                    const val = await vscode.window.showInputBox({
+                        title: 'Filter by folder name (case-insensitive, matches the folder path)',
+                        value: current.folderName ?? '',
+                        placeHolder: 'e.g. Git  —  matches "Git" and "Git/Branching"  —  blank to remove',
+                    });
+                    if (val === undefined) { return; }
+                    newFilter.folderName = val.trim() || undefined;
+                } else {
+                    const picked = await pickFolderIdsForFilter(current.folderIds);
+                    if (picked === undefined) { return; }
+                    newFilter.folderIds = picked.length > 0 ? picked : undefined;
+                }
             }
 
             provider.setFilter(newFilter);
-            treeView.description = provider.getDescription();
+            syncTreeChrome();
             provider.refresh();
             void vscode.commands.executeCommand('setContext', 'chatwizard.hasFilter', provider.hasActiveFilter());
         })
@@ -1972,19 +2235,22 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
             savePins();
         })
     );
+    // Reveals the file behind a session in the OS file explorer, with that file
+    // selected. Archived sessions no longer have a source file, so the
+    // ChatWizard archive copy is revealed instead. Shared by the Sessions tree
+    // context menu and the chat reader's metadata header link.
+    const revealSessionFile = async (sessionId: string, filePath: string, archived: boolean): Promise<void> => {
+        const target = archived ? (await archive.findAnySource(sessionId))?.filePath : filePath;
+        if (!target) {
+            vscode.window.showErrorMessage('Archived file not found in the ChatWizard archive.');
+            return;
+        }
+        await vscode.commands.executeCommand('revealFileInOS', vscode.Uri.file(target));
+    };
+    SessionWebviewPanel._revealSessionFile = revealSessionFile;
     context.subscriptions.push(
         vscode.commands.registerCommand('chatwizard.revealSessionInExplorer', async (item: SessionTreeItem) => {
-            if (item.summary.archived) {
-                // Original source file has been deleted — reveal the JSON copy in the ChatWizard archive.
-                const entry = await archive.findAnySource(item.summary.id);
-                if (!entry) {
-                    vscode.window.showErrorMessage('Archived file not found in the ChatWizard archive.');
-                    return;
-                }
-                vscode.commands.executeCommand('revealFileInOS', vscode.Uri.file(entry.filePath));
-            } else {
-                vscode.commands.executeCommand('revealFileInOS', vscode.Uri.file(item.summary.filePath));
-            }
+            await revealSessionFile(item.summary.id, item.summary.filePath, !!item.summary.archived);
         })
     );
     context.subscriptions.push(
@@ -2121,7 +2387,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
             }
 
             provider.setGroupMode(picked.mode);
-            treeView.description = provider.getDescription();
+            syncTreeChrome();
             saveUiStateNow();
             syncContext();
 
@@ -2136,7 +2402,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     context.subscriptions.push(
         vscode.commands.registerCommand('chatwizard.enableSessionGrouping', () => {
             provider.setGroupMode('date');
-            treeView.description = provider.getDescription();
+            syncTreeChrome();
             saveUiStateNow();
             syncContext();
         })
@@ -2144,7 +2410,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     context.subscriptions.push(
         vscode.commands.registerCommand('chatwizard.disableSessionGrouping', () => {
             provider.setGroupMode('none');
-            treeView.description = provider.getDescription();
+            syncTreeChrome();
             saveUiStateNow();
             syncContext();
         })
@@ -2156,40 +2422,37 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 
     context.subscriptions.push(
         vscode.commands.registerCommand('chatwizard.createFolder', async () => {
-            const store = activeFolderStore();
-            const inAutoTree = store === autoFolderStore;
+            // A folder the user creates is *theirs*, whichever view it is created
+            // in: it goes into their own folder tree (`chatwizard-folders.json`),
+            // which both **Group by Folder** and **Group by Context** render. That
+            // is what keeps a folder created under one grouping visible after
+            // switching to the other — the reported bug was the auto tree being
+            // edited instead, which the manual tree never shows.
+            const inContextTree = provider.getGroupMode() === 'context';
             const name = await vscode.window.showInputBox({
-                title: inAutoTree ? 'Create Topic Folder (auto-classified tree)' : 'Create New Folder',
+                title: inContextTree ? 'Create your own folder (shown in both folder views)' : 'Create New Folder',
                 placeHolder: 'Folder name',
-                prompt: inAutoTree
-                    ? 'Enter a name for the new topic folder. It is kept as an amendment across re-classification.'
+                prompt: inContextTree
+                    ? 'Enter a name for the new folder. Your folders are listed under the auto-classified categories and stay when you switch to Group by Folder.'
                     : 'Enter a name for the new folder',
                 validateInput: v => v && v.trim().length > 0 ? undefined : 'Name is required',
             });
             if (!name) { return; }
             try {
-                const folder = await store.createFolder(
-                    name,
-                    undefined,
-                    inAutoTree ? { origin: 'auto', manual: true } : {},
-                );
-                if (inAutoTree) {
-                    // Re-creating a folder by hand lifts an earlier deletion suppression.
-                    await arranger.clearSuppressedPath(store.getPath(folder.id));
-                } else {
-                    // If folder store wasn't attached yet, attach it
-                    if (!provider.getFolderStore()) {
-                        provider.setFolderStore(folderStore);
-                    }
-                    // Auto-switch to folder group mode (never away from the auto view)
-                    if (provider.getGroupMode() !== 'folder') {
-                        provider.setGroupMode('folder');
-                        saveUiStateNow();
-                        syncContext();
-                    }
+                await folderStore.createFolder(name);
+                // If folder store wasn't attached yet, attach it
+                if (!provider.getFolderStore()) {
+                    provider.setFolderStore(folderStore);
+                }
+                // Auto-switch to folder group mode — never away from the auto view,
+                // where the new folder is listed alongside the categories already.
+                if (!inContextTree && provider.getGroupMode() !== 'folder') {
+                    provider.setGroupMode('folder');
+                    saveUiStateNow();
+                    syncContext();
                 }
                 provider.refresh();
-                treeView.description = provider.getDescription();
+                syncTreeChrome();
             } catch (err) {
                 void vscode.window.showErrorMessage(`Failed to create folder: ${err}`);
             }
@@ -2218,7 +2481,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
                     await arranger.clearSuppressedPath(store.getPath(folder.id));
                 }
                 provider.refresh();
-                treeView.description = provider.getDescription();
+                syncTreeChrome();
             } catch (err) {
                 void vscode.window.showErrorMessage(`Failed to create subfolder: ${err}`);
             }
@@ -2243,7 +2506,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
                     await store.markManual(item.folder.id);
                 }
                 provider.refresh();
-                treeView.description = provider.getDescription();
+                syncTreeChrome();
             } catch (err) {
                 void vscode.window.showErrorMessage(`Failed to rename folder: ${err}`);
             }
@@ -2273,7 +2536,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
                 }
                 await store.deleteFolder(item.folder.id);
                 provider.refresh();
-                treeView.description = provider.getDescription();
+                syncTreeChrome();
             } catch (err) {
                 void vscode.window.showErrorMessage(`Failed to delete folder: ${err}`);
             }
@@ -2282,47 +2545,69 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 
     context.subscriptions.push(
         vscode.commands.registerCommand('chatwizard.moveSessionToFolder', async (item: SessionTreeItem) => {
-            const store = activeFolderStore();
-            const inAutoTree = store === autoFolderStore;
-            const allFolders = await store.getAll();
-            if (allFolders.size === 0) {
+            // Group by Context shows the auto-classified categories **and** the
+            // user's own folders side by side, so both trees are valid targets
+            // there; Group by Folder (and every other mode) targets your tree.
+            const inAutoTree = provider.getGroupMode() === 'context';
+            const stores = inAutoTree ? [autoFolderStore, folderStore] : [folderStore];
+            const targets: Array<{ store: FolderStore; folderId: string; path: string; current: boolean }> = [];
+            for (const store of stores) {
+                const allFolders = await store.getAll();
+                const currentFolderId = await store.getSessionFolderId(item.summary.id);
+                for (const f of allFolders.values()) {
+                    targets.push({
+                        store,
+                        folderId: f.id,
+                        path: store.getPath(f.id) || f.name,
+                        current: f.id === currentFolderId,
+                    });
+                }
+            }
+            if (targets.length === 0) {
                 void vscode.window.showInformationMessage(
                     inAutoTree
-                        ? 'The auto-classified tree has no folders yet. It is built in the background from the shared classification — or pick "Group by Context" again in a moment.'
+                        ? 'No folders exist yet — neither the auto-classified tree nor yours. They are built/created in the Sessions view.'
                         : 'No folders exist. Create one first.',
                 );
                 return;
             }
-            const currentFolderId = await store.getSessionFolderId(item.summary.id);
-            const picks = Array.from(allFolders.values())
-                .map(f => ({ f, path: store.getPath(f.id) || f.name }))
+            const inAnyFolder = targets.some(t => t.current);
+            const picks: Array<vscode.QuickPickItem & { folderId: string; store?: FolderStore }> = targets
                 .sort((a, b) => a.path.localeCompare(b.path))
-                .map(({ f, path }) => ({
-                    label: `📁 ${path}`,
-                    description: currentFolderId === f.id ? 'current' : undefined,
-                    folderId: f.id,
+                .map(t => ({
+                    label: `${t.store === autoFolderStore ? '$(symbol-folder)' : '$(folder)'} ${t.path}`,
+                    description: t.current
+                        ? 'current'
+                        : (inAutoTree ? (t.store === autoFolderStore ? 'auto-classified' : 'your folder') : undefined),
+                    folderId: t.folderId,
+                    store: t.store,
                 }));
             picks.unshift({
-                label: inAutoTree ? '$(close) Release to auto-classification' : '$(close) Remove from folder',
-                description: currentFolderId ? undefined : 'current',
+                label: '$(close) Remove from folder',
+                description: inAnyFolder ? undefined : 'current',
                 folderId: '__none__',
             });
 
             const chosen = await vscode.window.showQuickPick(picks, {
                 title: inAutoTree
-                    ? `Move "${item.summary.title}" to auto-classified folder`
+                    ? `Move "${item.summary.title}" to a folder`
                     : `Move "${item.summary.title}" to folder`,
                 placeHolder: 'Choose a folder',
             });
             if (!chosen) { return; }
             try {
-                await placeSessionInFolder(
-                    item.summary.id,
-                    chosen.folderId === '__none__' ? undefined : chosen.folderId,
-                    store,
-                );
+                if (chosen.folderId === '__none__') {
+                    // Unfile from the user's tree and, in the auto view, release the
+                    // manual placement so the classifier's folder owns it again.
+                    await folderStore.moveSessionToFolder(item.summary.id, undefined);
+                    if (inAutoTree) {
+                        await placeSessionInFolder(item.summary.id, undefined, autoFolderStore);
+                    }
+                } else {
+                    await placeSessionInFolder(item.summary.id, chosen.folderId, chosen.store ?? folderStore);
+                }
                 provider.refresh();
-                treeView.description = provider.getDescription();
+                syncTreeChrome();
             } catch (err) {
                 void vscode.window.showErrorMessage(`Failed to move session: ${err}`);
             }
@@ -2337,7 +2622,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
                 const store = isAutoFolder ? autoFolderStore : folderStore;
                 await placeSessionInFolder(item.summary.id, folderId, store);
                 provider.refresh();
-                treeView.description = provider.getDescription();
+                syncTreeChrome();
             } catch (err) {
                 void vscode.window.showErrorMessage(`Failed to add session to folder: ${err}`);
             }
@@ -2698,16 +2983,24 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     );
 
     context.subscriptions.push(
-        vscode.commands.registerCommand('chatwizard.rescan', () => {
+        vscode.commands.registerCommand('chatwizard.rescan', async () => {
+            // A "reload the window" hint used to live here, but a reload is exactly the
+            // warm start that skips the full parse — so it could not recover a session
+            // file that was never cached. Restart the watcher instead: it clears the
+            // index, which makes `start()` fall through to `buildInitialIndex()`.
+            if (!watcher) {
+                void vscode.window.showInformationMessage(
+                    'Chat Wizard is still starting up — try again in a moment.'
+                );
+                return;
+            }
+            await vscode.window.withProgress(
+                { location: vscode.ProgressLocation.Notification, title: 'Chat Wizard: rescanning session files…', cancellable: false },
+                async () => { await watcher?.restart(); }
+            );
             void vscode.window.showInformationMessage(
-                'Chat Wizard indexes sessions automatically via file system events. ' +
-                'If sessions are missing, reload the window to trigger a fresh scan.',
-                'Reload Window'
-            ).then(action => {
-                if (action === 'Reload Window') {
-                    void vscode.commands.executeCommand('workbench.action.reloadWindow');
-                }
-            });
+                `Chat Wizard: rescan complete — ${index.size} session(s) indexed.`
+            );
         })
     );
 
@@ -3229,7 +3522,18 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
         })
     );
 
-    registerExportCommands(context, index, () => provider.getSortedSummaries());
+    registerExportCommands(
+        context,
+        index,
+        () => provider.getSortedSummaries(),
+        // A folder row can come from either tree; the export walks the same store
+        // the view renders, so nested folders are always part of the file.
+        () => ({ user: provider.getFolderStore(), auto: provider.getAutoFolderStore() }),
+        // Non-folder rows (date buckets, branch / tag / work-item groups, the
+        // (uncategorized) / (unclassified) buckets) export exactly what the row
+        // expands to in the view.
+        (item) => provider.getSessionsUnderNode(item),
+    );
 
     // Export sessions selected via Ctrl+Click in the tree view.
     // VS Code passes (primaryItem, allSelectedItems) when canSelectMany is true.
@@ -3269,6 +3573,94 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     );
     registerPaletteCommands(context);
 
+    // ── Rename tracking commands ───────────────────────────────────────────
+    // `Link Previous Location…` covers the case the automatic matcher cannot: no
+    // repository fingerprint (folder never seen by Chat Wizard, or no git) and no
+    // obvious name similarity. `Unlink` restores the previous view.
+    if (workspaceLinker) {
+        const scopedFromDiscovery = async (): Promise<ScopedWorkspace[]> => {
+            const list = await discoverCopilotWorkspacesAsync().catch(() => []);
+            return list.map(ws => ({
+                id: ws.workspaceId,
+                source: 'copilot' as const,
+                workspacePath: ws.workspacePath,
+                storageDir: ws.storageDir,
+                missing: ws.missing,
+            }));
+        };
+        const refreshScopeAndWatcher = async (): Promise<void> => {
+            const available = await scopedFromDiscovery();
+            scopeManager.setWorkspaceAliases(workspaceLinker.activeAliases());
+            scopeManager.recomputeEffective(available);
+            await watcher?.restart();
+        };
+
+        context.subscriptions.push(
+            vscode.commands.registerCommand('chatwizard.linkPreviousLocation', async () => {
+                const openFolders = scopeManager.getOpenFolderPaths();
+                if (openFolders.length === 0) {
+                    void vscode.window.showInformationMessage(
+                        'Chat Wizard: open the folder the repository lives in before linking a previous location.'
+                    );
+                    return;
+                }
+                const available = await scopedFromDiscovery();
+                const linked = new Set(workspaceLinker.activeAliases().map(a => a.oldPath.toLowerCase()));
+                const knownPaths = new Set<string>();
+                for (const ws of available) { knownPaths.add(ws.workspacePath); }
+                for (const identity of cacheIntegration?.cacheManager.getWorkspaceIdentities() ?? []) {
+                    knownPaths.add(identity.path);
+                }
+                const candidates = [...knownPaths]
+                    .filter(p => !linked.has(p.toLowerCase()))
+                    .filter(p => !openFolders.some(open => p.toLowerCase() === open))
+                    .sort();
+                if (candidates.length === 0) {
+                    void vscode.window.showInformationMessage(
+                        'Chat Wizard: no other workspace folders are known — nothing to link.'
+                    );
+                    return;
+                }
+                const picked = await vscode.window.showQuickPick(
+                    candidates.map(p => ({
+                        label: p,
+                        description: available.some(ws => ws.workspacePath === p) ? 'has Copilot chats' : '',
+                    })),
+                    { placeHolder: 'Previous location of this repository (chats recorded under the old folder)' }
+                );
+                if (!picked) { return; }
+                let target = openFolders[0];
+                if (openFolders.length > 1) {
+                    const folder = await vscode.window.showQuickPick(openFolders, { placeHolder: 'Link it to which open folder?' });
+                    if (!folder) { return; }
+                    target = folder;
+                }
+                workspaceLinker.link(picked.label, target);
+                await refreshScopeAndWatcher();
+                void vscode.window.showInformationMessage(
+                    `Chat Wizard: linked "${picked.label}" — its chats are now part of this workspace.`
+                );
+            })
+        );
+
+        context.subscriptions.push(
+            vscode.commands.registerCommand('chatwizard.unlinkPreviousLocation', async () => {
+                const aliases = workspaceLinker.activeAliases();
+                if (aliases.length === 0) {
+                    void vscode.window.showInformationMessage('Chat Wizard: there are no linked previous locations.');
+                    return;
+                }
+                const picked = await vscode.window.showQuickPick(
+                    aliases.map(a => ({ label: a.oldPath, description: `→ ${a.newPath} (${a.status})` })),
+                    { placeHolder: 'Previous location to unlink (its chats will stop being shown)' }
+                );
+                if (!picked) { return; }
+                workspaceLinker.unlink(picked.label);
+                await refreshScopeAndWatcher();
+            })
+        );
+    }
+
     // Yield for webview IPC round-trips, then start the file watcher in the background.
     // activate() returns immediately so VS Code is never blocked — the tree view is already
     // registered (empty) and will populate when batchUpsert() fires the change listeners.
@@ -3297,10 +3689,59 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
             `[Chat Wizard] Discovered ${allAvailable.length} workspace(s) for scope detection: ` +
             allAvailable.map(ws => `${ws.source}:${ws.id} (${ws.workspacePath})`).join(', ')
         );
-        await scopeManager.initDefault(allAvailable);
 
-        const selectedIds = scopeManager.getSelectedIds();
-        const openFolderPaths = scopeManager.getOpenFolderPaths();
+        // ── Rename tracking ───────────────────────────────────────────────
+        // 1. Fingerprint every folder we can still see (repo root commit + remote).
+        // 2. Match previously seen folders against the open one(s).
+        // 3. Adopt the confident matches (or ask, per `chatwizard.followRenames`).
+        // 4. Widen the effective scope with the adopted previous locations, so the
+        //    chats recorded under the old folder name are loaded/parsed again.
+        const scopeRecompute = () => {
+            scopeManager.setWorkspaceAliases(workspaceLinker?.activeAliases() ?? []);
+            scopeManager.recomputeEffective(allAvailable);
+        };
+        if (workspaceLinker) {
+            const openFolders = scopeManager.getOpenFolderPaths();
+            const foldersToFingerprint = [
+                ...openFolders,
+                ...allAvailable.filter(ws => !ws.missing).map(ws => ws.workspacePath),
+            ];
+            try {
+                workspaceLinker.refreshIdentities(foldersToFingerprint);
+            } catch (err) {
+                channel.appendLine(`[identity] fingerprinting failed: ${err}`);
+            }
+            // Renames are matched against the open folder; with no folder open there
+            // is no "current location" to link to, so nothing is proposed.
+            if (openFolders.length > 0) {
+                try {
+                    const candidates = workspaceLinker.candidates(openFolders);
+                    const linkedNow = workspaceLinker.applyCandidates(
+                        candidates,
+                        readFollowRenamesMode(),
+                        // An accepted question arrives after activation: restart the
+                        // watcher so the newly linked chats are loaded right away.
+                        () => {
+                            scopeRecompute();
+                            void watcher?.restart();
+                        },
+                    );
+                    if (linkedNow > 0) {
+                        channel.appendLine(`[identity] ${linkedNow} previous location(s) adopted automatically.`);
+                    }
+                } catch (err) {
+                    channel.appendLine(`[identity] link matching failed: ${err}`);
+                }
+            }
+        }
+
+        await scopeManager.initDefault(allAvailable);
+        scopeRecompute();
+
+        // Effective ids/paths include adopted previous locations, so both the cache
+        // restore and the initial parse see the chats stored under the old name.
+        const selectedIds = scopeManager.getEffectiveIds();
+        const openFolderPaths = scopeManager.getEffectivePaths();
         channel.appendLine(
             `[Chat Wizard] Workspace scope initialised — ${selectedIds.length} workspace(s) selected: ${selectedIds.join(', ')}`
         );
@@ -3321,7 +3762,13 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
                 // sources (Copilot agent chats) are no longer dropped just because
                 // their workspace id is not a VS Code workspace hash.
                 await cacheIntegration.loadIntoIndex(index, selectedIds, openFolderPaths);
-                channel.appendLine(`[Chat Wizard] Loaded ${cachedCount} cached sessions — only changed files will be re-parsed.`);
+                const withheld = cacheIntegration.cacheManager.skippedParseVersions;
+                channel.appendLine(
+                    `[Chat Wizard] Loaded ${index.size} of ${cachedCount} cached session(s) — `
+                    + (withheld.length > 0
+                        ? `the rest were parsed by an older build (parse version ${withheld.map((v) => v ?? 'unknown').join(', ')}) and are being re-parsed now.`
+                        : 'only changed files will be re-parsed.')
+                );
             } else {
                 channel.appendLine('[Chat Wizard] Empty cache — will re-parse all source files.');
             }
@@ -3584,8 +4031,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
                         if (item.groupMode === 'branch') {
                             const session = index.get(s.id);
                             if (!session) { return false; }
-                            const branch = session.chronicleData?.branch ?? '[no branch recorded]';
-                            return branch === item.groupKey;
+                            return branchGroupKey(session) === item.groupKey;
                         } else if (item.groupMode === 'tag') {
                             const tags = (index.getSidecarMeta(s.id)?.tags) ?? [];
                             return tags.length === 0 ? item.groupKey === '(untagged)' : tags.includes(item.groupKey);

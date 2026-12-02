@@ -25,7 +25,7 @@ import {
     TimelineEventItem,
     MAX_TIMELINE_EVENTS,
 } from './unifiedTimelineProvider';
-import { DiffExplorerProvider, DiffEventLeafItem, renderPatchMarkdown } from './diffExplorerProvider';
+import { DiffExplorerProvider, DiffEventLeafItem, DiffSessionGroupItem, NO_SESSION_KEY, renderPatchMarkdown } from './diffExplorerProvider';
 import { openVisualDiff } from './diffViewer';
 import { showEventWebview } from './logEventWebview';
 import { runCommandInTerminal } from './runInTerminal';
@@ -492,6 +492,13 @@ export function registerLogCommands(
         }
         logWatch.info('diff.viewDiff → %s (%s)', event.type, event.id);
         return true;
+    });
+
+    push('chatwizard.logs.diffs.openSession', (item?: DiffSessionGroupItem) => {
+        if (!item) { return; }
+        // The aggregate row of changes that carry no session id has nothing to
+        // open — say so instead of asking the sessions panel for `(no session)`.
+        openSessionById(item.sessionId === NO_SESSION_KEY ? undefined : item.sessionId);
     });
 
     push('chatwizard.logs.diff.openPatch', (item?: DiffEventLeafItem) => {

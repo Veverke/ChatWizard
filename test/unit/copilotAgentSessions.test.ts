@@ -21,7 +21,10 @@ import {
     parseCopilotAgentSession,
     parseCopilotAgentWorkspaceYaml,
     stripCopilotAgentPreamble,
+    readCopilotAgentWorkspaceMeta,
+    copilotAgentTitleFromMeta,
 } from '../../src/parsers/copilotAgent';
+import { projectSessionToEvents } from '../../src/logs/projectSessionToEvents';
 
 const SESSION_ID = 'eafa37da-58b9-401e-94c0-15fdd56a42d1';
 
@@ -275,18 +278,110 @@ suite('Copilot agent-host — parseCopilotAgentSession', () => {
         assert.ok((session.fileSizeBytes ?? 0) > 0);
     });
 
-    test('renders user/assistant turns and skips tool-only assistant turns', () => {
+    test('renders user/assistant turns and keeps tool-only turns as chip-only messages', () => {
         const dir = writeSession(root, SESSION_ID, EVENTS);
 
         const { session } = parseCopilotAgentSession(dir);
 
-        assert.deepStrictEqual(session.messages.map(m => m.role), ['user', 'assistant']);
+        // Phase C: the turn that only requested a tool used to be dropped; it now
+        // survives as a chip-only assistant message carrying its `tool` block.
+        assert.deepStrictEqual(session.messages.map(m => m.role), ['user', 'assistant', 'assistant']);
         assert.strictEqual(session.messages[0].content, 'testing - today is  nov 13rd');
-        assert.ok(session.messages[1].content.startsWith('Here you go:'));
-        assert.strictEqual(session.messages[1].codeBlocks.length, 1, 'fenced code blocks are extracted');
-        assert.strictEqual(session.messages[1].codeBlocks[0].language, 'typescript');
+        assert.strictEqual(session.messages[1].content, '', 'a tool-only turn has no prose');
+        assert.strictEqual(session.messages[1].blocks?.[0]?.kind, 'tool');
+        assert.ok(session.messages[2].content.startsWith('Here you go:'));
+        assert.strictEqual(session.messages[2].codeBlocks.length, 1, 'fenced code blocks are extracted');
+        assert.strictEqual(session.messages[2].codeBlocks[0].language, 'typescript');
         assert.strictEqual(session.messages[0].timestamp, '2026-11-12T23:23:49.070Z');
-        assert.deepStrictEqual(session.messages.map(m => m.id), [`${SESSION_ID}-0`, `${SESSION_ID}-1`]);
+        assert.deepStrictEqual(session.messages.map(m => m.id),
+            [`${SESSION_ID}-0`, `${SESSION_ID}-1`, `${SESSION_ID}-2`]);
+    });
+
+    test('the agent-host tool vocabulary reaches the Commands view (commands, file ops, diffs)', () => {
+        // The tool names an agent host really writes: `powershell`, `edit`,
+        // `create` and a patch-only `apply_patch` (measured on this machine:
+        // 1 425 powershell / 707 edit / 178 create calls in c:\src\selling).
+        // Every one of them used to land as a generic `tool` block → a
+        // `toolCall` event and nothing else, so Terminal Commands and the Diff
+        // Explorer read 0 for the whole workspace.
+        const EVENTS_WITH_AGENT_TOOLS = [
+            {
+                type: 'user.message',
+                data: { content: 'fix the metric docs' },
+                id: 'e1',
+                timestamp: '2026-11-12T23:23:49.070Z',
+            },
+            {
+                type: 'assistant.message',
+                data: {
+                    content: '',
+                    toolRequests: [
+                        { toolCallId: 'c1', name: 'powershell', arguments: { command: 'npm test' } },
+                        { toolCallId: 'c2', name: 'view', arguments: { path: 'docs/metrics.md' } },
+                        { toolCallId: 'c3', name: 'create', arguments: { path: 'docs/new.md', file_text: '# Title\n\nbody' } },
+                        { toolCallId: 'c4', name: 'edit', arguments: { path: 'docs/metrics.md', old_str: 'old', new_str: 'new' } },
+                        {
+                            toolCallId: 'c5',
+                            name: 'apply_patch',
+                            arguments: '*** Begin Patch\n*** Update File: src/a.ts\n@@\n-old\n+new\n*** End Patch',
+                        },
+                    ],
+                },
+                id: 'e2',
+                timestamp: '2026-11-12T23:23:50.000Z',
+            },
+            {
+                type: 'tool.execution_complete',
+                data: { toolCallId: 'c1', success: true, result: 'tests passed' },
+                id: 'e3',
+                timestamp: '2026-11-12T23:24:10.000Z',
+            },
+        ];
+        const dir = writeSession(root, SESSION_ID, EVENTS_WITH_AGENT_TOOLS);
+
+        const { session } = parseCopilotAgentSession(dir);
+
+        const blocks = session.messages.find(m => m.role === 'assistant')?.blocks ?? [];
+        assert.deepStrictEqual(
+            blocks.map(b => b.kind),
+            ['command', 'tool', 'fileEdit', 'fileEdit', 'fileEdit'],
+            'a shell tool is a command, edit/create/apply_patch are file edits'
+        );
+
+        const command = blocks[0] as { commandText: string; exitCode?: number; output?: string };
+        assert.strictEqual(command.commandText, 'npm test');
+        assert.strictEqual(command.exitCode, 0, 'the completion record supplies the exit code');
+        assert.strictEqual(command.output, 'tests passed');
+
+        const create = blocks[2] as { operation: string; filePath: string; addedLines?: number };
+        assert.strictEqual(create.operation, 'create');
+        assert.strictEqual(create.filePath, 'docs/new.md');
+        assert.strictEqual(create.addedLines, 3, 'the created file keeps its size');
+
+        const edit = blocks[3] as { operation: string; filePath: string; diffText?: string };
+        assert.strictEqual(edit.operation, 'patch');
+        assert.ok(edit.diffText?.includes('+new'), String(edit.diffText));
+
+        // A patch-only call names its target inside the patch, not in an argument.
+        const patched = blocks[4] as { filePath: string; diffText?: string };
+        assert.strictEqual(patched.filePath, 'src/a.ts', 'never grouped under "(unknown)"');
+        assert.ok(patched.diffText?.startsWith('*** Begin Patch'), String(patched.diffText));
+
+        // …and the Commands view is a projection of exactly these blocks.
+        const events = projectSessionToEvents(session);
+        const byType = (type: string): number => events.filter(e => e.type === type).length;
+        assert.strictEqual(byType('command'), 1, 'Terminal Commands is no longer empty');
+        assert.strictEqual(byType('fileOperation'), 3, 'create + edit + patch');
+        assert.strictEqual(byType('diff'), 2, 'edit and patch carry a diff');
+        assert.strictEqual(
+            byType('toolCall'),
+            2,
+            'the shell command also projects its tool call, plus the plain `view` call'
+        );
+        assert.deepStrictEqual(
+            events.filter(e => e.type === 'fileOperation').map(e => (e as { filePath: string }).filePath),
+            ['docs/new.md', 'docs/metrics.md', 'src/a.ts']
+        );
     });
 
     test('falls back to the first user turn when workspace.yaml has no name', () => {
@@ -392,5 +487,64 @@ suite('Copilot agent-host — parseCopilotAgentSession', () => {
         const dir = writeSession(root, SESSION_ID, EVENTS);
         const { session } = parseCopilotAgentSession(dir, 'workspace-hash-123');
         assert.strictEqual(session.workspaceId, 'workspace-hash-123');
+    });
+});
+
+suite('Copilot agent-host — chat renames', () => {
+    let root: string;
+
+    setup(() => { root = tmpDir(); });
+    teardown(() => { fs.rmSync(root, { recursive: true, force: true }); });
+
+    test('readCopilotAgentWorkspaceMeta exposes name + user_named', () => {
+        const dir = writeSession(root, SESSION_ID, EVENTS);
+
+        const meta = readCopilotAgentWorkspaceMeta(dir);
+
+        assert.strictEqual(meta['name'], 'testing - today is  nov 13rd');
+        assert.strictEqual(meta['user_named'], 'false');
+    });
+
+    test('readCopilotAgentWorkspaceMeta returns {} when workspace.yaml is missing', () => {
+        const dir = writeSession(root, SESSION_ID, EVENTS, null);
+        assert.deepStrictEqual(readCopilotAgentWorkspaceMeta(dir), {});
+    });
+
+    test('copilotAgentTitleFromMeta is undefined without a name', () => {
+        assert.strictEqual(copilotAgentTitleFromMeta({}), undefined);
+        assert.strictEqual(copilotAgentTitleFromMeta({ name: '   ' }), undefined);
+        assert.strictEqual(copilotAgentTitleFromMeta({ name: 'Review PR comments' }), 'Review PR comments');
+    });
+
+    // The exact Copilot behaviour: a rename rewrites `name` + `user_named: true`
+    // and appends nothing to events.jsonl, so re-parsing must pick up the new
+    // title from the metadata alone.
+    test('a rename is picked up from workspace.yaml with an untouched transcript', () => {
+        const dir = writeSession(root, SESSION_ID, EVENTS);
+        const before = parseCopilotAgentSession(dir).session;
+        assert.strictEqual(before.title, 'testing - today is  nov 13rd');
+
+        const eventsFile = path.join(dir, 'events.jsonl');
+        const transcriptBefore = fs.readFileSync(eventsFile, 'utf8');
+        fs.writeFileSync(
+            path.join(dir, 'workspace.yaml'),
+            [
+                `id: ${SESSION_ID}`,
+                'cwd: C:\\Repos\\Mine\\ChatWizard',
+                'name: Review PR comments',
+                'user_named: true',
+                'created_at: 2026-11-12T23:23:17.872Z',
+                'updated_at: 2026-11-13T09:00:00.000Z',
+                '',
+            ].join('\n'),
+            'utf8'
+        );
+
+        const after = parseCopilotAgentSession(dir).session;
+
+        assert.strictEqual(fs.readFileSync(eventsFile, 'utf8'), transcriptBefore, 'transcript must be unchanged');
+        assert.strictEqual(after.title, 'Review PR comments');
+        assert.strictEqual(after.updatedAt, '2026-11-13T09:00:00.000Z');
+        assert.deepStrictEqual(after.messages.map(m => m.content), before.messages.map(m => m.content));
     });
 });

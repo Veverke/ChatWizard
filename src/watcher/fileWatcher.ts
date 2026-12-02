@@ -3,7 +3,14 @@ import * as path from 'path';
 import * as fs from 'fs';
 import { SessionIndex } from '../index/sessionIndex';
 import { parseCopilotSession } from '../parsers/copilot';
-import { parseCopilotAgentSession } from '../parsers/copilotAgent';
+import {
+    parseCopilotAgentSession,
+    readCopilotAgentSourceTitle,
+} from '../parsers/copilotAgent';
+import {
+    getCopilotAgentHostDbPaths,
+    primeCopilotAgentHostTitlesAsync,
+} from '../readers/copilotAgentHostDb';
 import { parseClaudeSession, DEFAULT_MAX_LINE_CHARS } from '../parsers/claude';
 import {
     discoverCopilotWorkspaces,
@@ -36,8 +43,8 @@ import { discoverAntigravityConversationsAsync } from '../readers/antigravityWor
 import { parseAntigravityConversation, parseAntigravityJsonConversation } from '../parsers/antigravity';
 import { discoverAntigravityJsonConversationsAsync, getAntigravityConversationsRoot } from '../readers/antigravityWorkspace';
 import { discoverChronicleDbsAsync } from '../readers/chronicleWorkspace';
-import { readChronicleCheckpoints } from '../parsers/chronicle';
-import { ChronicleData } from '../types/index';
+import { readChronicleCheckpoints, readChronicleSessions } from '../parsers/chronicle';
+import { ChronicleData, GitContext } from '../types/index';
 import { discoverContinueSessionFilesAsync } from '../readers/continueWorkspace';
 import { parseContinueSession } from '../parsers/continueDev';
 import { discoverAmazonQSessionFilesAsync } from '../readers/amazonQWorkspace';
@@ -48,7 +55,7 @@ import { parseGeminiCodeAssistSession } from '../parsers/geminiCodeAssist';
 import { discoverTabnineConversationsAsync } from '../readers/tabnineWorkspace';
 import { parseTabnineConversation } from '../parsers/tabnine';
 import type { ICacheManager } from '../cache/cacheManager';
-import { readGitContextAsync, GitContextCache } from '../utils/gitContextReader';
+import { GitContextCache } from '../utils/gitContextReader';
 
 export class ChatWizardWatcher implements vscode.Disposable {
     private disposables: vscode.Disposable[] = [];
@@ -59,6 +66,8 @@ export class ChatWizardWatcher implements vscode.Disposable {
     private _nodeWatchers: fs.FSWatcher[] = [];
     /** Per-file debounce timers for native watcher events. */
     private _nodeDebounceMap = new Map<string, ReturnType<typeof setTimeout>>();
+    /** Debounce timer for agent-host database (chat title) changes. */
+    private _agentHostDbTimer: ReturnType<typeof setTimeout> | undefined;
     /** Fingerprints of already-logged parse warnings — suppresses duplicate noise from live updates. */
     private _loggedParseWarnings = new Set<string>();
     /** Optional live session tracker — fed by every live (non-batch) upsert. */
@@ -67,6 +76,14 @@ export class ChatWizardWatcher implements vscode.Disposable {
     private _cacheManager: ICacheManager | undefined;
     /** Feature 25: Cached git context reader — avoids repeated subprocess calls. */
     private _gitContextCache: GitContextCache;
+    /**
+     * Warm-start reconciliation: session files already represented in the index.
+     * While non-null, collectors skip these files, so only never-parsed files are
+     * read. Set for the duration of `reconcileMissingSessionsAsync()`.
+     */
+    private _skipKnownFiles: Set<string> | null = null;
+    /** Guards against two concurrent reconciliation passes (restart while running). */
+    private _reconciling = false;
 
     constructor(index: SessionIndex, channel: vscode.OutputChannel, scopeManager: WorkspaceScopeManager) {
         this.index = index;
@@ -133,9 +150,37 @@ export class ChatWizardWatcher implements vscode.Disposable {
         const indexAlreadyPopulated = this.index.size > 0;
         if (indexAlreadyPopulated) {
             this.channel.appendLine(`[Chat Wizard] Index already has ${this.index.size} sessions from cache — skipping full re-parse.`);
+            // The SQLite cache stores neither `chronicleData` nor `gitContext`, so a
+            // warm start would otherwise leave **Group by Branch** empty of real
+            // branches ("[no branch recorded]") until files change on disk.
+            // Chronicle first — a Copilot chat has an authoritative branch there and
+            // must not be given a reflog guess — then the git backfill.
+            void (async () => {
+                // Titles first: a chat renamed in its own extension rewrites only a
+                // metadata sidecar, which no cache entry and no transcript watcher
+                // ever notices (see `refreshSessionTitlesAsync`). Running it before
+                // the Chronicle/git backfills means a re-parsed session still gets
+                // its branch and checkpoint data attached.
+                await this.refreshSessionTitlesAsync();
+                if (indexCopilot && indexChronicle) { await this.mergeChronicleDataAsync(); }
+                await this.backfillGitContextAsync();
+                // A warm start skips `buildInitialIndex()`, so a session file that was
+                // never cached (created while its workspace was out of scope, or older
+                // than the cache) would stay invisible forever: no watcher event fires
+                // for an existing file. Reconcile disk against the index afterwards.
+                await this.reconcileMissingSessionsAsync();
+            })();
         } else {
-            this.channel.appendLine('[Chat Wizard] No cached sessions found — performing full re-parse of source files.');
+            this.channel.appendLine(
+                '[Chat Wizard] No restorable cache (empty, or written by an older parser) — performing full re-parse of source files.'
+            );
             await this.buildInitialIndex(indexClaude, indexCopilot, indexCline, indexRooCode, indexCursor, indexWindsurf, indexAider, indexAntigravity, indexChronicle, indexContinue, indexAmazonQ, indexGemini, indexTabnine);
+            // Nothing to stamp here: every session the scan parses is written
+            // with `sessions.parse_version = CACHE_SCHEMA_VERSION`, so the next
+            // start restores it — while a chat this scan could not reach keeps
+            // its older stamp and is re-parsed on that later start (see
+            // `CacheManager.loadAll`). An interrupted scan therefore cannot
+            // vouch for chats it never read.
         }
 
         if (indexClaude) {
@@ -186,7 +231,9 @@ export class ChatWizardWatcher implements vscode.Disposable {
             let copilotWorkspaces: ReturnType<typeof discoverCopilotWorkspaces> = [];
             try {
                 const all = discoverCopilotWorkspaces();
-                const selectedIds = this.scopeManager.getSelectedIds();
+                // Effective ids = the user's selection *plus* workspaces that are a
+                // previous location of the open folder (rename tracking).
+                const selectedIds = this.scopeManager.getEffectiveIds();
                 // Empty selectedIds means no workspace in scope — watch nothing.
                 copilotWorkspaces = all.filter(ws => selectedIds.includes(ws.workspaceId));
             } catch (err) {
@@ -249,7 +296,19 @@ export class ChatWizardWatcher implements vscode.Disposable {
                 });
 
                 this.disposables.push(agentWatcher);
+
+                // Supplemental native watcher: the agent root lives outside every
+                // workspace folder, where VS Code's watcher can lag by seconds — a
+                // transcript append must not wait for a poll.
+                this._watchCopilotAgentRootFast(agentRoot);
             }
+
+            // Chat *titles* do not live in the session directory at all: a rename
+            // rewrites only VS Code's agent-host database (`globalStorage/
+            // agent-host.db`, `chats_v2.metadata.summary`), see
+            // `readers/copilotAgentHostDb.ts`. Watch that database so a rename
+            // reaches the Sessions view without a restart.
+            this._watchCopilotAgentHostDbFast();
         }
 
         if (indexCline) {
@@ -474,6 +533,10 @@ this.index.remove(taskId);
         this._nodeWatchers = [];
         for (const t of this._nodeDebounceMap.values()) { clearTimeout(t); }
         this._nodeDebounceMap.clear();
+        if (this._agentHostDbTimer) {
+            clearTimeout(this._agentHostDbTimer);
+            this._agentHostDbTimer = undefined;
+        }
     }
 
     /**
@@ -504,6 +567,310 @@ this.index.remove(taskId);
         } catch {
             // fs.watch not supported on this filesystem — fall back to VS Code watcher only
         }
+    }
+    /**
+     * Recursive native watcher over the Copilot agent-host session root.
+     *
+     * One handle covers every `session-state/<id>/{events.jsonl,workspace.yaml}`,
+     * so a *metadata-only* rewrite — i.e. a chat rename, which never touches the
+     * transcript — is noticed in ~300 ms instead of waiting for the next turn.
+     * Recursive `fs.watch` is unavailable on some platforms/filesystems; the
+     * try/catch leaves the VS Code watcher in charge there.
+     */
+    private _watchCopilotAgentRootFast(root: string): void {
+        try {
+            const w = fs.watch(root, { persistent: false, recursive: true }, (_event, filename) => {
+                if (!filename) { return; }
+                const relative = filename.toString();
+                if (!relative.endsWith('events.jsonl') && !relative.endsWith('workspace.yaml')) { return; }
+                const sessionDir = path.dirname(path.join(root, relative));
+                const prev = this._nodeDebounceMap.get(sessionDir);
+                if (prev) { clearTimeout(prev); }
+                this._nodeDebounceMap.set(sessionDir, setTimeout(() => {
+                    this._nodeDebounceMap.delete(sessionDir);
+                    this.onCopilotAgentSessionDirChanged(sessionDir);
+                }, 300));
+            });
+            w.on('error', () => { /* swallow — e.g. remote/network filesystem */ });
+            this._nodeWatchers.push(w);
+        } catch {
+            // Recursive fs.watch not supported here — the VS Code watcher still applies.
+        }
+    }
+
+    /**
+     * Native watcher over the folder holding VS Code's agent-host database.
+     *
+     * A **rename never touches the session directory**: Copilot rewrites
+     * `chats_v2.metadata.summary` in `<userData>/globalStorage/agent-host.db`
+     * and leaves `events.jsonl` and `workspace.yaml` byte-identical. Neither the
+     * transcript watcher nor the warm-start path comparison can therefore see
+     * it, so the only way a rename reaches the Sessions view is to watch the
+     * database itself. The directory is watched (not the file) because SQLite
+     * writes through `agent-host.db-wal` and may replace/truncate it; every
+     * `agent-host.db*` event is debounced into one title refresh.
+     */
+    private _watchCopilotAgentHostDbFast(): void {
+        for (const dbPath of getCopilotAgentHostDbPaths()) {
+            const dir = path.dirname(dbPath);
+            const base = path.basename(dbPath);
+            // The database and its write-ahead log only. `-shm` is the shared
+            // WAL index and is touched by mere readers (including our own), so
+            // watching it would feed this refresh its own reads.
+            const watched = new Set([base, `${base}-wal`]);
+            try {
+                const w = fs.watch(dir, { persistent: false }, (_event, filename) => {
+                    if (!filename) { return; }
+                    if (!watched.has(filename.toString())) { return; }
+                    if (this._agentHostDbTimer) { clearTimeout(this._agentHostDbTimer); }
+                    this._agentHostDbTimer = setTimeout(() => {
+                        this._agentHostDbTimer = undefined;
+                        // `refreshSessionTitlesAsync` primes the title cache from
+                        // the database first, so this picks up the new title.
+                        void this.refreshSessionTitlesAsync();
+                    }, 500);
+                });
+                w.on('error', () => { /* swallow — watcher unavailable here */ });
+                this._nodeWatchers.push(w);
+            } catch {
+                // Directory unreadable / watch handles exhausted — the warm-start
+                // refresh still runs on every activation.
+            }
+        }
+    }
+
+
+
+    /**
+     * True when `filePath` is already represented in the index, i.e. the warm
+     * start restored it from the cache and the file does not need re-parsing.
+     *
+     * Always `false` outside a reconciliation pass, so normal (live) ingestion is
+     * unaffected.
+     */
+    private _isKnownFile(filePath: string | undefined): boolean {
+        if (!this._skipKnownFiles || !filePath) { return false; }
+        try {
+            return this._skipKnownFiles.has(path.resolve(filePath));
+        } catch {
+            return false;
+        }
+    }
+
+    /**
+     * Warm-start reconciliation — the fix for "the chat exists but Chat Wizard
+     * never shows it".
+     *
+     * `start()` skips `buildInitialIndex()` whenever the cache restored at least
+     * one session (`indexAlreadyPopulated`), on the assumption that the cache is
+     * complete. It is not: a session file that was created while its workspace
+     * was out of scope — or that simply predates the cache — is not in the
+     * database, and no watcher event ever fires for a file that just sits there.
+     * The chat then stays invisible forever, surviving restarts and even the
+     * "Rescan" command (which only suggests reloading the window, and a reload is
+     * another warm start).
+     *
+     * This pass closes the gap: it enumerates the same sources as a full scan but
+     * parses only files the index does not know (see `_isKnownFile`). Enumeration
+     * is `readdir`-cheap, so startup stays fast; the results are indexed and —
+     * via the index's `batch` event — persisted to the cache.
+     */
+    async reconcileMissingSessionsAsync(): Promise<void> {
+        if (this._reconciling) { return; }
+        const cfg = vscode.workspace.getConfiguration('chatwizard');
+        if (!cfg.get<boolean>('enabled', true)) { return; }
+
+        this._reconciling = true;
+        const started = Date.now();
+        const known = new Set<string>();
+        for (const filePath of this.index.getAllFilePaths()) {
+            try { known.add(path.resolve(filePath)); } catch { /* ignore */ }
+        }
+        this._skipKnownFiles = known;
+
+        try {
+            const ids = this.scopeManager.getEffectiveIds();
+            if (ids.length === 0) {
+                this.channel.appendLine('[reconcile] Scope is empty — nothing to reconcile.');
+                return;
+            }
+            const enabled = (key: string) => cfg.get<boolean>(key, true);
+
+            const [
+                claudeSessions, copilotSessions, clineSessions, rooCodeSessions,
+                cursorSessions, windsurfSessions, aiderSessions, antigravitySessions,
+                antigravityJsonSessions, continueSessions, amazonQSessions,
+                geminiSessions, tabnineSessions,
+            ] = await Promise.all([
+                enabled('indexClaude')      ? this.collectClaudeSessionsAsync(undefined, ids) : Promise.resolve([]),
+                enabled('indexCopilot')     ? this.collectAllCopilotSessionsAsync(undefined, ids) : Promise.resolve([]),
+                enabled('indexCline')       ? this.collectClineSessionsAsync() : Promise.resolve([]),
+                enabled('indexRooCode')     ? this.collectRooCodeTasksAsync() : Promise.resolve([]),
+                enabled('indexCursor')      ? this.collectCursorSessionsAsync(undefined, undefined, undefined, ids) : Promise.resolve([]),
+                enabled('indexWindsurf')    ? this.collectWindsurfSessionsAsync(undefined, undefined, ids) : Promise.resolve([]),
+                enabled('indexAider')       ? this.collectAiderSessionsAsync() : Promise.resolve([]),
+                enabled('indexAntigravity') ? this.collectAntigravitySessionsAsync() : Promise.resolve([]),
+                enabled('indexAntigravity') ? this.collectAntigravityJsonSessionsAsync() : Promise.resolve([]),
+                enabled('indexContinue')    ? this.collectContinueSessionsAsync() : Promise.resolve([]),
+                enabled('indexAmazonQ')     ? this.collectAmazonQSessionsAsync() : Promise.resolve([]),
+                enabled('indexGeminiCodeAssist') ? this.collectGeminiSessionsAsync() : Promise.resolve([]),
+                enabled('indexTabnine')     ? this.collectTabnineSessionsAsync() : Promise.resolve([]),
+            ]);
+
+            const brainIds = new Set(antigravitySessions.map(s => s.id));
+            const deduplicatedJson = antigravityJsonSessions.filter(s => !brainIds.has(s.id));
+
+            const collected = [
+                ...claudeSessions, ...copilotSessions, ...clineSessions, ...rooCodeSessions,
+                ...cursorSessions, ...windsurfSessions, ...aiderSessions, ...antigravitySessions,
+                ...deduplicatedJson, ...continueSessions, ...amazonQSessions,
+                ...geminiSessions, ...tabnineSessions,
+            ];
+            const scoped = filterSessionsByWorkspaceScope(
+                applySessionFilters(collected, cfg, this.channel),
+                ids,
+                this.scopeManager.getEffectivePaths(),
+            );
+            // Belt and braces: collectors already skip known files, but a parser may
+            // report several sessions per file (Cursor/Windsurf DBs) — keep only ids
+            // the index has never seen.
+            const fresh = scoped.filter(s => !this.index.get(s.id));
+
+            if (fresh.length > 0) {
+                this.index.batchUpsert(fresh);
+                this.channel.appendLine(
+                    `[reconcile] Indexed ${fresh.length} session(s) that were on disk but not in the cache ` +
+                    `(${Date.now() - started}ms).`
+                );
+            } else {
+                this.channel.appendLine(`[reconcile] Nothing missing (${Date.now() - started}ms).`);
+            }
+        } catch (err) {
+            this.channel.appendLine(`[reconcile] failed: ${err}`);
+        } finally {
+            this._skipKnownFiles = null;
+            this._reconciling = false;
+        }
+    }
+
+    /**
+     * Re-reads the *title carrier* of every session whose title is not stored in
+     * the transcript, and re-parses the ones that were renamed.
+     *
+     * Renaming a chat in GitHub Copilot updates **only** VS Code's agent-host
+     * database (`<userData>/globalStorage/agent-host.db`,
+     * `chats_v2.metadata.summary`) — it appends nothing to `events.jsonl` and
+     * (on current builds, verified against a live 1.148 install) does not even
+     * touch `workspace.yaml`. A rename is not an event, so nothing in the
+     * transcript path can notice it:
+     *
+     *   - a warm start restores titles from the SQLite cache, and `loadAll` never
+     *     re-validates source files;
+     *   - `reconcileMissingSessionsAsync()` compares *paths*, and the path
+     *     (`events.jsonl`) of a renamed chat does not change;
+     *   - the transcript watcher only fires when the chat is written to again.
+     *
+     * The result was a rename that never reached the Sessions view — the chat
+     * kept its old title until something appended to its transcript.
+     *
+     * Cheap by construction: one read of a ~100-row table per changed database
+     * (`primeCopilotAgentHostTitlesAsync` is stamp-cached on the db + WAL), one
+     * small file read per candidate session, and a full re-parse only for the
+     * sessions whose title actually moved. A title the user set in Chat Wizard
+     * (`chatwizard.renameSession`, sidecar `customTitle`) always wins over the
+     * source's, so this never overwrites it.
+     *
+     * @returns the number of sessions whose title was refreshed.
+     */
+    async refreshSessionTitlesAsync(): Promise<number> {
+        const cfg = vscode.workspace.getConfiguration('chatwizard');
+        if (!cfg.get<boolean>('enabled', true) || !cfg.get<boolean>('indexCopilot', true)) { return 0; }
+        if (this.index.size === 0) { return 0; }
+
+        const started = Date.now();
+        let candidates = 0;
+        let refreshed = 0;
+
+        // Titles live in the agent-host database; load them before comparing.
+        const titles = await primeCopilotAgentHostTitlesAsync();
+        for (const error of titles.errors) {
+            this.channel.appendLine(`[warn] Copilot agent-host titles: ${error}`);
+        }
+
+        for (const summary of this.index.getSummariesBySource('copilot')) {
+            // `getSummariesBySource` (not `getAllSummaries`) on purpose: the latter
+            // applies the retention window, and a renamed chat older than that
+            // window would keep its stale title for good.
+            const carrier = this._titleCarrierFor(summary.id);
+            if (!carrier) { continue; }
+            candidates++;
+            // `getTitleFor` applies the sidecar `customTitle` — when the user
+            // named the chat in Chat Wizard the source title is irrelevant.
+            if (this.index.getTitleFor(summary.id) === carrier.title) { continue; }
+
+            const session = await carrier.reparse();
+            if (!session) { continue; }
+            // The chat's own `cwd` decides scope: a rename must not pull a chat of
+            // another repository into this window, and must not evict one either.
+            if (!this._isInScope(session)) { continue; }
+            if (this.index.getTitleFor(session.id) === session.title) { continue; }
+
+            this.index.upsert(session);
+            refreshed++;
+            this.channel.appendLine(`[title] refreshed "${session.title}" (${session.id})`);
+        }
+
+        if (refreshed > 0) {
+            this.channel.appendLine(
+                `[title] Refreshed ${refreshed} renamed session(s) from source metadata ` +
+                `(${candidates} candidate(s) checked, ${titles.titles.size} agent-host title(s), ` +
+                `${Date.now() - started}ms).`
+            );
+        }
+        return refreshed;
+    }
+
+    /**
+     * Locates the source that carries a session's title when that is *not* the
+     * transcript already indexed as `session.filePath`.
+     *
+     * Today only the Copilot agent-host layout qualifies: the transcript is
+     * `events.jsonl` while the title lives in VS Code's agent-host database
+     * (renames) or the sibling `workspace.yaml` (first prompt).
+     * Returning `undefined` means "the transcript is authoritative" — for those
+     * sources the regular watcher and reconcile paths already cover a change.
+     */
+    private _titleCarrierFor(
+        sessionId: string
+    ): { title: string; reparse: () => Promise<Session | undefined> } | undefined {
+        const session = this.index.get(sessionId);
+        if (!session || session.source !== 'copilot') { return undefined; }
+        const filePath = session.filePath;
+        if (!filePath || path.basename(filePath) !== 'events.jsonl') { return undefined; }
+
+        const sessionDir = path.dirname(filePath);
+        // Same rule the parser applies — the two must never disagree, otherwise
+        // every warm start would see a phantom rename.
+        const title = readCopilotAgentSourceTitle(sessionDir);
+        if (!title) { return undefined; }
+
+        return {
+            title,
+            reparse: async (): Promise<Session | undefined> => {
+                const result = parseCopilotAgentSession(sessionDir);
+                if (result.errors.length > 0) {
+                    this.channel.appendLine(
+                        `[warn] Copilot agent session parse errors in ${sessionDir}: ${result.errors.join('; ')}`
+                    );
+                }
+                // Same acceptance rule the collectors use.
+                if (result.session.messages.length === 0 ||
+                    result.session.createdAt === new Date(0).toISOString()) {
+                    return undefined;
+                }
+                return result.session;
+            },
+        };
     }
 
     private async buildInitialIndex(indexClaude: boolean, indexCopilot: boolean, indexCline: boolean, indexRooCode: boolean = true, indexCursor: boolean = true, indexWindsurf: boolean = true, indexAider: boolean = true, indexAntigravity: boolean = true, indexChronicle: boolean = true, indexContinue: boolean = true, indexAmazonQ: boolean = true, indexGemini: boolean = true, indexTabnine: boolean = true): Promise<void> {
@@ -541,7 +908,9 @@ this.index.remove(taskId);
                     if (gTotal > 0) { progress.report({ message: `${gCurrent}/${gTotal}` }); }
                 };
 
-                const selectedIds = this.scopeManager.getSelectedIds();
+                // Effective scope: the user's selection plus the workspaces that are a
+                // previous location of an open folder (rename tracking).
+                const selectedIds = this.scopeManager.getEffectiveIds();
                 if (selectedIds.length === 0) {
                     this.channel.appendLine('[Chat Wizard] Scope is empty — no sessions will be indexed.');
                 } else {
@@ -576,7 +945,9 @@ this.index.remove(taskId);
                 // are already filtered upstream via `selectedIds`. Sources that surface no
                 // workspace path (Antigravity, Continue, Amazon Q, Gemini, Tabnine) cannot
                 // be scoped by path and are kept as-is.
-                const openFolderPaths = this.scopeManager.getOpenFolderPaths();
+                // `getEffectivePaths()` = open folders + their aliased previous
+                // locations, so chats recorded before a folder rename stay in scope.
+                const openFolderPaths = this.scopeManager.getEffectivePaths();
                 const allScoped = filterSessionsByWorkspaceScope(
                     all,
                     selectedIds,
@@ -584,28 +955,10 @@ this.index.remove(taskId);
                 );
 
                 // Feature 25: Enrich sessions with git context (best-effort, non-blocking).
-                // Collect unique workspace paths that lack gitContext, fetch once per path, then apply.
                 {
-                    const wsPaths = new Set<string>();
-                    for (const s of allScoped) {
-                        const p = s.workspacePath;
-                        if (p && !s.gitContext) { wsPaths.add(p); }
-                    }
-                    if (wsPaths.size > 0) {
-                        const ctxMap = new Map<string, Awaited<ReturnType<typeof readGitContextAsync>>>();
-                        await Promise.all(Array.from(wsPaths).map(async (p) => {
-                            ctxMap.set(p, await this._gitContextCache.getOrFetch(p));
-                        }));
-                        let enriched = 0;
-                        for (const s of allScoped) {
-                            if (!s.gitContext && s.workspacePath) {
-                                const ctx = ctxMap.get(s.workspacePath);
-                                if (ctx) { s.gitContext = ctx; enriched++; }
-                            }
-                        }
-                        if (enriched > 0) {
-                            this.channel.appendLine(`[init] Enriched ${enriched} session(s) with git context`);
-                        }
+                    const enriched = await this._enrichSessionsWithGitContextAsync(allScoped);
+                    if (enriched.length > 0) {
+                        this.channel.appendLine(`[init] Enriched ${enriched.length} session(s) with git context`);
                     }
                 }
 
@@ -688,6 +1041,11 @@ this.index.remove(taskId);
                         onProgress?.(current, total);
                         continue;
                     }
+                    if (this._isKnownFile(filePath)) {
+                        current++;
+                        onProgress?.(current, total);
+                        continue;
+                    }
                     const session = this.parseFile(filePath, 'claude');
                     if (session) { dirSessions.push(session); }
                     current++;
@@ -751,6 +1109,11 @@ this.index.remove(taskId);
                         onProgress?.(current, total);
                         continue;
                     }
+                    if (this._isKnownFile(filePath)) {
+                        current++;
+                        onProgress?.(current, total);
+                        continue;
+                    }
                     const session = this.parseFile(filePath, 'copilot', workspace.workspaceId, workspace.workspacePath);
                     if (session) { wsSessions.push(session); }
                     current++;
@@ -809,7 +1172,28 @@ this.index.remove(taskId);
             const total = infos.length;
             let current = 0;
 
+            // Chat titles — including renames, which touch nothing but this
+            // database — live in VS Code's agent-host DB; the parser is
+            // synchronous, so load them once up front. Skipped when the caller
+            // points at another root (tests), because then the machine's real
+            // database is not the source of truth.
+            if (sessionStateRootOverride === undefined) {
+                try {
+                    const snapshot = await primeCopilotAgentHostTitlesAsync();
+                    for (const error of snapshot.errors) {
+                        this.channel.appendLine(`[warn] Copilot agent-host titles: ${error}`);
+                    }
+                } catch (err) {
+                    this.channel.appendLine(`[warn] Copilot agent-host titles unavailable: ${err}`);
+                }
+            }
+
             const results = await Promise.all(infos.map(async (info) => {
+                if (this._isKnownFile(info.eventsFile)) {
+                    current++;
+                    onProgress?.(current, total);
+                    return null;
+                }
                 const result = parseCopilotAgentSession(info.sessionDir);
                 current++;
                 onProgress?.(current, total);
@@ -842,6 +1226,11 @@ this.index.remove(taskId);
             let current = 0;
 
             const results = await Promise.all(tasks.map(async (task) => {
+                if (this._isKnownFile(path.join(task.storageDir, 'api_conversation_history.json'))) {
+                    current++;
+                    onProgress?.(current, total);
+                    return null;
+                }
                 const result = await parseClineTask(task.storageDir);
                 current++;
                 onProgress?.(current, total);
@@ -894,6 +1283,11 @@ this.index.remove(taskId);
             let current = 0;
 
             const results = await Promise.all(sessions.map(async (info) => {
+                if (this._isKnownFile(info.storageDir)) {
+                    current++;
+                    onProgress?.(current, total);
+                    return null;
+                }
                 const result = await parseClineV4Session(info.storageDir);
                 current++;
                 onProgress?.(current, total);
@@ -926,6 +1320,11 @@ this.index.remove(taskId);
             let current = 0;
 
             const results = await Promise.all(tasks.map(async (task) => {
+                if (this._isKnownFile(path.join(task.storageDir, 'api_conversation_history.json'))) {
+                    current++;
+                    onProgress?.(current, total);
+                    return null;
+                }
                 const result = await parseClineTask(task.storageDir, undefined, 'roocode');
                 current++;
                 onProgress?.(current, total);
@@ -970,6 +1369,11 @@ this.index.remove(taskId);
 
             const wsResults = await Promise.all(workspaces.map(async (ws) => {
                 const vscdbPath = require('path').join(ws.storageDir, 'state.vscdb');
+                if (this._isKnownFile(vscdbPath)) {
+                    current++;
+                    onProgress?.(current, total);
+                    return [] as Session[];
+                }
                 const parseResults = await parseCursorWorkspace(vscdbPath, ws.id, ws.workspacePath);
                 current++;
                 onProgress?.(current, total);
@@ -1070,6 +1474,11 @@ this.index.remove(taskId);
 
             const wsResults = await Promise.all(workspaces.map(async (ws) => {
                 const vscdbPath = require('path').join(ws.storageDir, 'state.vscdb');
+                if (this._isKnownFile(vscdbPath)) {
+                    current++;
+                    onProgress?.(current, total);
+                    return [] as Session[];
+                }
                 const parseResults = await parseWindsurfWorkspace(vscdbPath, ws.id, ws.workspacePath);
                 current++;
                 onProgress?.(current, total);
@@ -1118,6 +1527,11 @@ this.index.remove(taskId);
             let current = 0;
 
             const results = await Promise.all(infos.map(async (info) => {
+                if (this._isKnownFile(info.historyFile)) {
+                    current++;
+                    onProgress?.(current, total);
+                    return null;
+                }
                 const result = parseAiderHistory(info);
                 current++;
                 onProgress?.(current, total);
@@ -1150,6 +1564,11 @@ this.index.remove(taskId);
             let current = 0;
 
             const results = await Promise.all(infos.map(async (info) => {
+                if (this._isKnownFile(info.overviewFile)) {
+                    current++;
+                    onProgress?.(current, total);
+                    return null;
+                }
                 const result = parseAntigravityConversation(info);
                 current++;
                 onProgress?.(current, total);
@@ -1177,14 +1596,15 @@ this.index.remove(taskId);
     async collectAntigravityJsonSessionsAsync(): Promise<Session[]> {
         try {
             const infos = await discoverAntigravityJsonConversationsAsync();
-            const results = await Promise.all(infos.map(async info => {
+            const results = await Promise.all(infos.map(async (info): Promise<Session | null> => {
+                if (this._isKnownFile(info.jsonFile)) { return null; }
                 const result = parseAntigravityJsonConversation(info);
                 if (result.errors.length > 0) {
                     this.channel.appendLine(`[antigravity-json] Parse errors for ${info.jsonFile}: ${result.errors.join('; ')}`);
                 }
                 return result.session;
             }));
-            return results;
+            return results.filter((s): s is Session => s !== null);
         } catch (err) {
             this.channel.appendLine(`[error] Failed to collect Antigravity JSON sessions: ${err}`);
             return [];
@@ -1196,6 +1616,7 @@ this.index.remove(taskId);
             const files = await discoverContinueSessionFilesAsync();
             const sessions: Session[] = [];
             for (const filePath of files) {
+                if (this._isKnownFile(filePath)) { continue; }
                 try {
                     const result = parseContinueSession(filePath);
                     if (result.errors.length > 0) {
@@ -1219,6 +1640,7 @@ this.index.remove(taskId);
             const files = await discoverAmazonQSessionFilesAsync();
             const sessions: Session[] = [];
             for (const filePath of files) {
+                if (this._isKnownFile(filePath)) { continue; }
                 try {
                     const result = parseAmazonQSession(filePath);
                     if (result.errors.length > 0) {
@@ -1242,6 +1664,7 @@ this.index.remove(taskId);
             const files = await discoverTabnineConversationsAsync();
             const sessions: Session[] = [];
             for (const filePath of files) {
+                if (this._isKnownFile(filePath)) { continue; }
                 try {
                     const result = parseTabnineConversation(filePath);
                     if (result.errors.length > 0) {
@@ -1265,6 +1688,7 @@ this.index.remove(taskId);
             const files = await discoverGeminiCodeAssistSessionFilesAsync();
             const sessions: Session[] = [];
             for (const filePath of files) {
+                if (this._isKnownFile(filePath)) { continue; }
                 try {
                     const result = parseGeminiCodeAssistSession(filePath);
                     if (result.errors.length > 0) {
@@ -1284,6 +1708,84 @@ this.index.remove(taskId);
     }
 
     /**
+     * Feature 25 (follow-up) — attach `gitContext` to sessions that have none.
+     *
+     * Chat files of Cline / Roo / Claude / … do not record a branch, and the
+     * SQLite session cache does not store `gitContext`, so a warm start left
+     * every cached chat under **[no branch recorded]** in Group by Branch.
+     *
+     * The branch is reconstructed from the repository's HEAD reflog at the
+     * session's last-activity timestamp — a chat from three branches ago is
+     * attributed to the branch that was checked out *then*, not to today's HEAD.
+     * When the reflog does not reach back that far (fresh clone, git missing)
+     * the current HEAD is used as a fallback.
+     *
+     * Copilot sessions are skipped: their branch comes from Chronicle
+     * (`chronicleData.branch`) and must not be overwritten by a guess.
+     *
+     * @returns the sessions that received a git context (mutated in place).
+     */
+    private async _enrichSessionsWithGitContextAsync(sessions: Session[]): Promise<Session[]> {
+        const pending = sessions.filter(s => s.workspacePath && !s.gitContext && !s.chronicleData?.branch);
+        if (pending.length === 0) { return []; }
+
+        const byPath = new Map<string, Session[]>();
+        for (const session of pending) {
+            const workspacePath = session.workspacePath as string;
+            const list = byPath.get(workspacePath);
+            if (list) { list.push(session); } else { byPath.set(workspacePath, [session]); }
+        }
+
+        const enriched: Session[] = [];
+        await Promise.all(Array.from(byPath.entries()).map(async ([workspacePath, list]) => {
+            // Current HEAD is only needed for sessions the reflog cannot date.
+            let head: GitContext | undefined;
+            let headFetched = false;
+
+            for (const session of list) {
+                const branch = await this._gitContextCache.getBranchAtAsync(workspacePath, session.updatedAt);
+                if (branch) {
+                    session.gitContext = { branch, repoRoot: workspacePath };
+                    enriched.push(session);
+                    continue;
+                }
+                if (!headFetched) {
+                    head = await this._gitContextCache.getOrFetch(workspacePath);
+                    headFetched = true;
+                }
+                if (head?.branch) {
+                    session.gitContext = head;
+                    enriched.push(session);
+                }
+            }
+        }));
+        return enriched;
+    }
+
+    /**
+     * Rebuild `gitContext` for sessions restored from the SQLite cache.
+     *
+     * Called (fire-and-forget) by {@link start} when the index came from cache,
+     * so **Group by Branch** is correct without waiting for a full re-parse of
+     * the chat history. One `git reflog` read per repository, cached for the
+     * lifetime of the watcher's git-context cache.
+     */
+    async backfillGitContextAsync(): Promise<void> {
+        try {
+            const all = this.index.getAllSummaries()
+                .map(s => this.index.get(s.id))
+                .filter((s): s is Session => s !== undefined);
+            const enriched = await this._enrichSessionsWithGitContextAsync(all);
+            if (enriched.length === 0) { return; }
+            // One notification for the whole batch: the tree refreshes once.
+            this.index.batchUpsert(enriched);
+            this.channel.appendLine(`[git] Attached branch context to ${enriched.length} cached session(s)`);
+        } catch (err) {
+            this.channel.appendLine(`[git] Error backfilling branch context: ${err}`);
+        }
+    }
+
+    /**
      * Discovers all Chronicle session-store.db files, reads their checkpoints,
      * and calls `mergeChronicleData` on the session index.
      * Best-effort: any individual DB that fails is silently skipped.
@@ -1296,26 +1798,57 @@ this.index.remove(taskId);
                 return;
             }
 
-            const entries: Array<{ sessionId: string; data: ChronicleData }> = [];
+            // One record per session, built from both tables of every DB: a chat
+            // can have a branch without a checkpoint, and vice versa.
+            const dataBySession = new Map<string, ChronicleData>();
+            const ensure = (sessionId: string): ChronicleData => {
+                let data = dataBySession.get(sessionId);
+                if (!data) {
+                    data = {
+                        overview: null,
+                        workDone: null,
+                        technicalDetails: null,
+                        nextSteps: null,
+                        createdAt: null,
+                    };
+                    dataBySession.set(sessionId, data);
+                }
+                return data;
+            };
+
             for (const { dbPath } of dbs) {
                 const checkpoints = await readChronicleCheckpoints(dbPath);
                 for (const cp of checkpoints) {
-                    entries.push({
-                        sessionId: cp.sessionId,
-                        data: {
-                            overview:         cp.overview,
-                            workDone:         cp.workDone,
-                            technicalDetails: cp.technicalDetails,
-                            nextSteps:        cp.nextSteps,
-                            createdAt:        cp.createdAt,
-                            importantFiles:   cp.importantFiles,
-                        },
+                    Object.assign(ensure(cp.sessionId), {
+                        overview:         cp.overview,
+                        workDone:         cp.workDone,
+                        technicalDetails: cp.technicalDetails,
+                        nextSteps:        cp.nextSteps,
+                        createdAt:        cp.createdAt,
+                        importantFiles:   cp.importantFiles,
                     });
                 }
+
+                // Copilot's own record of the branch a chat ran on. This used to be
+                // ignored, which is why Group by Branch filed every Copilot chat
+                // under "[no branch recorded]" even when Chronicle knew the branch.
+                const metas = await readChronicleSessions(dbPath);
+                for (const meta of metas) {
+                    const data = ensure(meta.sessionId);
+                    if (meta.branch) { data.branch = meta.branch; }
+                    if (meta.repository) { data.repository = meta.repository; }
+                }
             }
+
+            const entries = Array.from(dataBySession.entries())
+                .map(([sessionId, data]) => ({ sessionId, data }));
+
             if (entries.length > 0) {
                 this.index.mergeChronicleData(entries);
-                this.channel.appendLine(`[chronicle] Merged ${entries.length} checkpoint(s)`);
+                const withBranch = entries.filter(e => e.data.branch).length;
+                this.channel.appendLine(
+                    `[chronicle] Merged ${entries.length} checkpoint(s) — ${withBranch} with branch data`
+                );
             }
         } catch (err) {
             this.channel.appendLine(`[chronicle] Error merging Chronicle data: ${err}`);
@@ -1531,8 +2064,8 @@ this.index.remove(taskId);
     private _isInScope(session: Session): boolean {
         return isSessionInScope(
             session,
-            this.scopeManager.getSelectedIds(),
-            this.scopeManager.getOpenFolderPaths()
+            this.scopeManager.getEffectiveIds(),
+            this.scopeManager.getEffectivePaths()
         );
     }
 

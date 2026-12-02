@@ -1,6 +1,8 @@
 import * as vscode from 'vscode';
 import { LogService } from './logService';
-import { LogViewFilters, emptyLogFilters, hasActiveFilters, matchesLogFilters } from './logFilters';
+import { LogViewFilters, emptyLogFilters, hasActiveFilters } from './logFilters';
+import { queryScopedEvents } from './scopedEventQuery';
+import { ExecSessionTitleResolver, resolveGroupTitle } from './executedCommandsProvider';
 import { createLogger } from '../utils/logger';
 import {
     DiffEvent,
@@ -15,34 +17,59 @@ import {
  *
  * Phase 3 — "Diff Explorer" panel.
  *
- * A file-centric, cross-agent view of every code change the watch-logs store
+ * A session-first, cross-agent view of every code change the watch-logs store
  * captured: `diff` events (inline edit groups, apply_patch payloads) plus the
  * file operations that never produce a paired diff (create/delete/rename/
- * move/mkdir). Grouped **per changed file**, the changed files listed
- * **alphabetically** (`compareDiffFilePaths`) and each file expanding into its
- * change rows **newest first**, so the section reads like a file index whose
- * entries keep the timeline of the edits made to them:
+ * move/mkdir), grouped **per chat session** (newest first, with the chat title
+ * the Sessions view shows), then **per changed file** (alphabetical inside the
+ * session) and finally into the change rows of that file (**newest first**):
  *
- *   - open the visual diff — the change in VS Code's native diff editor
- *     (side-by-side / inline, `src/logs/diffViewer.ts`)
- *   - open the patch — renders the raw diff text in a disposable markdown editor
- *   - copy the diff text to the clipboard
- *   - open the affected file (when it still exists on disk)
+ *   Chat A · 42 changes · 9 files
+ *   └── src/views/sessionWebviewPanel.ts   · 6 changes · src/views
+ *       ├── diff  · +12 −3 · cline
+ *       └── delete · cline
  *
+ * The session level is deliberate. A change belongs to the chat turn that made
+ * it — every event carries `sessionId`, `sessionTitle` and `messageIndex` — so
+ * grouping per file *across* sessions (the previous shape) merged a file's
+ * edits from every chat and every day into one undated, unattributed list
+ * (`sessionWebviewPanel.ts` read as 135 rows from 11 chats over 12 days) and
+ * left this section as the only one that could not answer "what did this chat
+ * change".
+ *
+ * Change rows offer:
  * The section is scoped to the active workspace (see `resolveWorkspaceScope`),
  * so the changed files are the section's direct children — a workspace binder
  * level would only repeat the folder that is already in scope on every row.
+ * That scope is applied **in the query** (`LogEventFilter.workspacePaths`) and
+ * the read is paged, so `MAX_DIFFS_PER_QUERY` counts change rows *of this
+ * workspace*: it used to be spent on the newest rows of the whole store, and
+ * the section then dropped the other repositories' rows — a day of edits could
+ * render as a few hundred changes from the last hour. When the budget does run
+ * out, `isCapped()` says so and the section subtitle shows `· capped`.
  *
  * Feeds today from the GitHub Copilot, Cline / Roo Code, Aider and Windsurf
  * adapters — all of them stream into the same normalized store.
  *
  * Phase 4 honours the shared view filters: the free-text search and the agent
  * filter narrow this section exactly like the other two.
+ *
+ * Phase 5 — the section is session-first (`DiffSessionGroupItem`), so a chat row
+ * answers "what did this conversation change" the way the other three sections
+ * do, and every change row inherits its session from the parent instead of
+ * being an unattributed entry in a twelve-day file history.
  */
 
 const logWatch = createLogger().withContext('WatchLogs');
 
-/** Hard cap on rows pulled out of the store for one render. */
+/**
+ * Hard cap on change rows rendered for one section render.
+ *
+ * `queryScopedEvents` keeps paging until this many *matching* rows are
+ * collected, so the budget is spent on the rows the section actually shows
+ * (scoped to the active workspace, `patch` file operations excluded) instead of
+ * on whatever the newest rows of the whole store happened to be.
+ */
 export const MAX_DIFFS_PER_QUERY = 2000;
 
 // ---------------------------------------------------------------------------
@@ -206,15 +233,61 @@ export function compareDiffFilePaths(a: string, b: string): number {
 // Tree items
 // ---------------------------------------------------------------------------
 
-export type DiffExplorerTreeNode = DiffFileGroupItem | DiffEventLeafItem;
+export type DiffExplorerTreeNode = DiffSessionGroupItem | DiffFileGroupItem | DiffEventLeafItem;
 
 /**
- * A distinct changed file — the section's root rows.
+ * Codicon of a session row.
  *
- * Starts **collapsed**, like every group in the Commands view, so opening the
- * "Diff Explorer" section lists the changed files rather than every individual
- * change row.
+ * The section's icon family is the file family below this level (`file-code`
+ * for a changed file, one operation icon per change row), so a chat row wears
+ * the discussion icon — the same one the Sessions view uses for a chat — and
+ * no row of this section can be mistaken for one of the other three.
  */
+const DIFF_SESSION_ICON = 'comment-discussion';
+
+/**
+ * One chat session's changes — the section's root rows.
+ *
+ * The changes of a chat are a unit: they answer "what did this conversation
+ * change", which is the question the other three sections answer too. Grouping
+ * the changes by file *across sessions* (the previous shape) mixed a file's
+ * edits from every chat and every day into one list — `sessionWebviewPanel.ts`
+ * read as 135 rows from 11 chats spanning 12 days — and left every row
+ * unattributed, so the section could not be read as the execution log of a
+ * chat.
+ *
+ * Starts **collapsed**, like every group in the Commands view: opening the
+ * section lists the chats, a chat lists its changed files, a file lists its
+ * changes.
+ */
+export class DiffSessionGroupItem extends vscode.TreeItem {
+    readonly sessionId: string;
+    /** The session's changed files, alphabetically. */
+    readonly fileGroups: DiffFileGroupItem[];
+
+    constructor(sessionId: string, title: string, fileGroups: DiffFileGroupItem[], workspacePath?: string) {
+        const changes = fileGroups.reduce((total, file) => total + file.events.length, 0);
+        const files = fileGroups.length;
+        super(title, changes > 0
+            ? vscode.TreeItemCollapsibleState.Collapsed
+            : vscode.TreeItemCollapsibleState.None);
+        this.sessionId = sessionId;
+        this.fileGroups = fileGroups;
+
+        const parts = [`${changes} change${changes === 1 ? '' : 's'}`, `${files} file${files === 1 ? '' : 's'}`];
+        if (workspacePath && workspacePath.length > 0) { parts.push(workspacePath); }
+        this.description = parts.join(' · ');
+        this.tooltip = [
+            title,
+            sessionId.startsWith('(') ? '' : `Session: ${sessionId}`,
+            workspacePath ?? '',
+        ].filter((line) => line.length > 0).join('\n');
+        this.contextValue = 'logsDiffSession';
+        this.iconPath = new vscode.ThemeIcon(DIFF_SESSION_ICON);
+    }
+}
+
+/** A changed file inside one session — a chat's rows, listed alphabetically. */
 export class DiffFileGroupItem extends vscode.TreeItem {
     readonly filePath: string;
     readonly events: LogEvent[];
@@ -262,13 +335,20 @@ export class DiffExplorerProvider implements vscode.TreeDataProvider<DiffExplore
     private readonly _onDidChangeTreeData = new vscode.EventEmitter<DiffExplorerTreeNode | undefined | void>();
     readonly onDidChangeTreeData = this._onDidChangeTreeData.event;
 
-    /** Changed files, alphabetically — the section's direct children. */
+    /** Changed files, alphabetically — flattened across the session groups. */
     private _fileGroups: DiffFileGroupItem[] = [];
+    /** Chat sessions, newest first — the section's root rows. */
+    private _sessionGroups: DiffSessionGroupItem[] = [];
     private _filters: LogViewFilters = emptyLogFilters();
     /** Phase 4: cache "filtered to nothing" so empty sections stop re-querying. */
     private _built = false;
+    /** True when the row budget stopped the query (older changes exist). */
+    private _capped = false;
 
-    constructor(private readonly logService: LogService) { }
+    constructor(
+        private readonly logService: LogService,
+        private readonly resolveSessionTitle?: ExecSessionTitleResolver
+    ) { }
 
     /**
      * Replace the active filters and rebuild. Only the search + agent facets
@@ -307,15 +387,17 @@ export class DiffExplorerProvider implements vscode.TreeDataProvider<DiffExplore
 
     /** Re-query the store and rebuild the tree. */
     refresh(): void {
-        this._fileGroups = this._buildFileGroups();
-        this._built = true;
+        this._rebuild();
         this._onDidChangeTreeData.fire();
     }
 
     getChildren(element?: DiffExplorerTreeNode): DiffExplorerTreeNode[] {
         if (!element) {
             if (!this._built) { this.refresh(); }
-            return this._fileGroups;
+            return this._sessionGroups;
+        }
+        if (element instanceof DiffSessionGroupItem) {
+            return element.fileGroups;
         }
         if (element instanceof DiffFileGroupItem) {
             return element.events.map((e) => new DiffEventLeafItem(e));
@@ -331,70 +413,148 @@ export class DiffExplorerProvider implements vscode.TreeDataProvider<DiffExplore
         if (element instanceof DiffEventLeafItem) {
             return this._fileGroups.find((g) => g.events.some((e) => e.id === element.event.id));
         }
-        // File groups are the roots of this section, so they report the section
-        // row as their parent (the composite view falls back to it).
+        if (element instanceof DiffFileGroupItem) {
+            return this._sessionGroups.find((s) => s.fileGroups.includes(element));
+        }
+        // Session groups are the roots of this section, so they report the
+        // section row as their parent (the composite view falls back to it).
         return undefined;
     }
 
-    /** Changed-file groups currently rendered (useful for tests + stats). */
+    /**
+     * Chat sessions currently rendered, newest first — the section's roots,
+     * exactly like the other three Commands sections.
+     */
+    getSessionGroups(): DiffSessionGroupItem[] {
+        this._ensureBuilt();
+        return this._sessionGroups;
+    }
+
+    /**
+     * Changed-file groups currently rendered, flattened across sessions.
+     *
+     * A file touched by three chats contributes three groups (one per chat) —
+     * `getDistinctFileCount()` is what the section subtitle counts.
+     */
     getFileGroups(): DiffFileGroupItem[] {
-        // Lazily build on first read so callers that inspect the tree before
-        // VS Code renders it still see the store contents.
-        if (!this._built) {
-            this._fileGroups = this._buildFileGroups();
-            this._built = true;
-        }
+        this._ensureBuilt();
         return this._fileGroups;
     }
 
-    /** Total number of change events rendered across all files. */
-    getTotalEvents(): number {
-        return this._fileGroups.reduce((total, file) => total + file.events.length, 0);
+    /** How many *distinct* files the rendered sessions changed. */
+    getDistinctFileCount(): number {
+        return new Set(this.getFileGroups().map((group) => group.filePath)).size;
     }
 
-    private _buildFileGroups(): DiffFileGroupItem[] {
+    /** Total number of change events rendered across all files and sessions. */
+    getTotalEvents(): number {
+        return this.getFileGroups().reduce((total, file) => total + file.events.length, 0);
+    }
+
+    /**
+     * True when `MAX_DIFFS_PER_QUERY` stopped the query, i.e. older changes of
+     * this workspace exist in the store but are not rendered (the section
+     * subtitle says so instead of pretending the history starts here).
+     */
+    isCapped(): boolean {
+        return this._capped;
+    }
+
+    /** Build both views (sessions, and files flattened across them). */
+    private _rebuild(): void {
+        this._sessionGroups = this._buildSessionGroups();
+        this._fileGroups = this._sessionGroups.flatMap((session) => session.fileGroups);
+        this._built = true;
+    }
+
+    /** Lazily build on first read (VS Code may render before any accessor). */
+    private _ensureBuilt(): void {
+        if (!this._built) { this._rebuild(); }
+    }
+
+    private _buildSessionGroups(): DiffSessionGroupItem[] {
         let events: LogEvent[];
         try {
-            events = this.logService.getEvents({
-                types: ['diff', 'fileOperation'],
-                tool: this._filters.tool,
-                order: 'desc',
+            // The search + workspace scope are applied by `queryScopedEvents`,
+            // and the scope itself runs in SQL: the row budget must be spent on
+            // *this* workspace, otherwise another repository's newest changes
+            // push the active workspace's history out of the page (the bug that
+            // made this section show only the last hour of a full day's work).
+            // `isDiffCandidate` is the section predicate, so `patch` file
+            // operations — already represented by their paired DiffEvent — do
+            // not eat the budget either.
+            const result = queryScopedEvents(this.logService, {
+                filter: {
+                    types: ['diff', 'fileOperation'],
+                    tool: this._filters.tool,
+                    order: 'desc',
+                },
+                filters: {
+                    search: this._filters.search,
+                    workspacePaths: this._filters.workspacePaths,
+                },
+                accept: isDiffCandidate,
                 limit: MAX_DIFFS_PER_QUERY,
             });
+            events = result.events;
+            this._capped = result.capped;
         } catch (err) {
             // A broken/degraded store must never break tree rendering.
             logWatch.warn('diff explorer query failed: %s', err);
+            this._capped = false;
             return [];
         }
 
-        events = events
-            .filter(isDiffCandidate)
-            .filter((event) => matchesLogFilters(event, {
-                search: this._filters.search,
-                workspacePaths: this._filters.workspacePaths,
-            }));
-
-        // The section is already scoped to the active workspace, so the changed
-        // files are grouped directly — no workspace binder level.
-        const byFile = new Map<string, LogEvent[]>();
+        const bySession = new Map<string, LogEvent[]>();
         for (const event of events) {
-            const key = getEventFilePath(event) ?? '';
-            const bucket = byFile.get(key);
-            if (bucket) { bucket.push(event); } else { byFile.set(key, [event]); }
+            const key = event.sessionId ?? NO_SESSION_KEY;
+            const bucket = bySession.get(key);
+            if (bucket) { bucket.push(event); } else { bySession.set(key, [event]); }
         }
 
-        const fileGroups: DiffFileGroupItem[] = [];
-        for (const [filePath, fileEvents] of byFile) {
-            // Change rows inside one file keep the edit timeline: newest
-            // first, so a file's history reads chronologically.
-            fileEvents.sort((a, b) => (b.timestamp ?? '').localeCompare(a.timestamp ?? ''));
-            fileGroups.push(new DiffFileGroupItem(filePath, fileEvents));
+        const sessionGroups: DiffSessionGroupItem[] = [];
+        for (const [sessionId, sessionEvents] of bySession) {
+            const byFile = new Map<string, LogEvent[]>();
+            for (const event of sessionEvents) {
+                const key = getEventFilePath(event) ?? '';
+                const bucket = byFile.get(key);
+                if (bucket) { bucket.push(event); } else { byFile.set(key, [event]); }
+            }
+
+            const fileGroups: DiffFileGroupItem[] = [];
+            for (const [filePath, fileEvents] of byFile) {
+                // Change rows inside one file keep the edit timeline: newest
+                // first, so a session's edits to a file read chronologically.
+                fileEvents.sort((a, b) => (b.timestamp ?? '').localeCompare(a.timestamp ?? ''));
+                fileGroups.push(new DiffFileGroupItem(filePath, fileEvents));
+            }
+            // Files stay alphabetical inside a session (case-insensitive, with a
+            // case-sensitive tiebreaker) so a file is found by name instead of
+            // by "when was it last touched".
+            fileGroups.sort((a, b) => compareDiffFilePaths(a.filePath, b.filePath));
+
+            const workspacePath = sessionEvents.find(
+                (event) => event.workspacePath && event.workspacePath.length > 0
+            )?.workspacePath;
+            const title = resolveGroupTitle(sessionId, this.resolveSessionTitle, sessionEvents);
+            sessionGroups.push(new DiffSessionGroupItem(sessionId, title, fileGroups, workspacePath));
         }
 
-        // The section's direct children are the changed files, listed
-        // alphabetically (case-insensitive, with a case-sensitive tiebreaker)
-        // so a file is found by name instead of by "when was it last touched".
-        fileGroups.sort((a, b) => compareDiffFilePaths(a.filePath, b.filePath));
-        return fileGroups;
+        // Newest change first across sessions, matching the other sections.
+        sessionGroups.sort((a, b) => newestChangeOf(b).localeCompare(newestChangeOf(a)));
+        return sessionGroups;
     }
+}
+
+/** Group key for events that carry no session id. */
+export const NO_SESSION_KEY = '(no session)';
+
+/** Timestamp of the newest change inside a session group. */
+function newestChangeOf(group: DiffSessionGroupItem): string {
+    let newest = '';
+    for (const file of group.fileGroups) {
+        const timestamp = file.events[0]?.timestamp ?? '';
+        if (timestamp > newest) { newest = timestamp; }
+    }
+    return newest;
 }

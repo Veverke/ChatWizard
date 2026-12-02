@@ -268,4 +268,35 @@ suite('Extension Lifecycle', function () {
         assert.ok(command, 'chatwizard.combineChats is not declared in contributes.commands');
         assert.strictEqual(command?.icon, '$(git-merge)', 'Combine Chats needs an icon to render as a title-bar button');
     });
+
+    // ── Test 3g: Select Folders to Filter lives in the Sessions title bar ─────
+    // The toggle turns folder rows into checkboxes that drive `SessionFilter.folderIds`,
+    // so it is only useful — and only contributed — where folders are on screen.
+
+    test('Sessions view title bar offers Select Folders to Filter', () => {
+        const ext = vscode.extensions.getExtension(EXTENSION_ID);
+        assert.ok(ext, 'extension must be present');
+
+        const pkg = ext!.packageJSON as {
+            contributes?: {
+                commands?: Array<{ command: string; icon?: string }>;
+                menus?: Record<string, Array<{ command: string; when?: string; group?: string }>>;
+            };
+        };
+
+        const titleItems = (pkg.contributes?.menus?.['view/title'] ?? [])
+            .filter(item => (item.when ?? '').includes('view == chatwizardSessions'));
+
+        const toggle = titleItems.find(i => i.command === 'chatwizard.selectFolderFilter');
+        assert.ok(toggle, 'Select Folders to Filter is not contributed to the Sessions view/title toolbar');
+        assert.ok((toggle!.group ?? '').startsWith('navigation'), 'Select Folders to Filter must sit in the toolbar navigation group');
+        assert.ok(
+            (toggle!.when ?? '').includes('chatwizard.sessionGroupMode'),
+            'Select Folders to Filter should only appear while sessions are grouped by folder or context',
+        );
+
+        const command = (pkg.contributes?.commands ?? []).find(c => c.command === 'chatwizard.selectFolderFilter');
+        assert.ok(command, 'chatwizard.selectFolderFilter is not declared in contributes.commands');
+        assert.strictEqual(command?.icon, '$(checklist)', 'Select Folders to Filter needs an icon to render as a title-bar button');
+    });
 });
