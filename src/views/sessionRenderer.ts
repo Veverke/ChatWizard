@@ -17,6 +17,37 @@ export interface VisibleMessage {
     nextRemoved?: boolean;
 }
 
+/**
+ * The plain text a turn is copied as.
+ *
+ * `content` when the turn has prose of its own, otherwise the plain-text
+ * rendering of its chips: an aborted run carries its reasoning / tool trail only
+ * in `blocks`, and copying nothing at all was the old failure mode. This is the
+ * single source of truth for `data-raw` (copy-as-reference / quoting), the
+ * copy + paste buttons and the export fallback.
+ */
+export function messageRawText(msg: Message): string {
+    return msg.content.trim() !== '' || !hasVisibleBlocks(msg.blocks)
+        ? msg.content
+        : blocksToPlainText(msg.blocks as MessageBlock[]);
+}
+
+/**
+ * The stable `P3` / `R2` label of the visible message at `visibleIdx`.
+ *
+ * Labels count **visible** turns (removed ones are skipped), exactly like
+ * `renderMessage` and `renderChunk` do — the same vocabulary the
+ * `/referMessage` chat command expects.
+ */
+export function turnLabelAt(visibleMessages: VisibleMessage[], visibleIdx: number): string {
+    let pCount = 0, rCount = 0;
+    for (let i = 0; i <= visibleIdx && i < visibleMessages.length; i++) {
+        if (visibleMessages[i].msg.role === 'user') { pCount++; }
+        else { rCount++; }
+    }
+    return visibleMessages[visibleIdx]?.msg.role === 'user' ? `P${pCount}` : `R${rCount}`;
+}
+
 // ── Pre-compiled regex constants (module-level, compiled once) ────────────────
 // Whole-text passes
 const RE_CONTROL        = /[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/g;
@@ -397,12 +428,7 @@ export function renderMessage(
 
     // Use pre-computed turn label when provided (avoids O(n) loop per message).
     if (turnLabel === undefined) {
-        let pCount = 0, rCount = 0;
-        for (let i = 0; i <= visibleIdx; i++) {
-            if (visibleMessages[i].msg.role === 'user') { pCount++; }
-            else { rCount++; }
-        }
-        turnLabel = msg.role === 'user' ? `P${pCount}` : `R${rCount}`;
+        turnLabel = turnLabelAt(visibleMessages, visibleIdx);
     }
 
     // Skipped-line placeholder: show a notice instead of normal message content.
@@ -426,18 +452,22 @@ export function renderMessage(
     // `data-raw` feeds "copy as reference"/quoting: when the turn has no prose of
     // its own (aborted runs), fall back to the plain-text rendering of its chips so
     // the reasoning and tool trail travel with the copy.
-    const rawForCopy = msg.content.trim() !== '' || !useBlocks
-        ? msg.content
-        : blocksToPlainText(msg.blocks as MessageBlock[]);
+    const rawForCopy = messageRawText(msg);
 
     const bookmarkBtn = `<button class="cw-bookmark-btn" data-msg-orig-idx="${origIdx}" title="Bookmark this message">&#9733;</button>`;
     const annotationBtn = `<button class="cw-annotation-btn" data-msg-orig-idx="${origIdx}" title="Add note">&#128221;</button>`;
     // Feature 51 — remove this turn from the conversation (also reachable from
     // the turn's context menu). Revealed when the turn is selected / hovered.
     const removeBtn = `<button class="cw-remove-btn" data-msg-orig-idx="${origIdx}" title="Remove this turn from the conversation" aria-label="Remove this turn">&#8856;</button>`;
+    // Copy + paste — puts the whole turn (not a reference stub) on the clipboard,
+    // so a single turn can be pasted into another chat or editor.
+    const copyTurnBtn = `<button class="cw-copy-turn-btn" data-msg-orig-idx="${origIdx}" title="Copy this turn to the clipboard &mdash; copy + paste (${turnLabel})" aria-label="Copy this turn">&#128203;</button>`;
+    // Multi-turn selection: only shown while the toolbar's "Select turns" toggle
+    // is on (see `.cw-multi-select` in the reader shell CSS).
+    const multiSelBox = `<input type="checkbox" class="cw-turn-check" data-msg-orig-idx="${origIdx}" title="Select this turn (${turnLabel})" aria-label="Select turn ${turnLabel}" />`;
     let html = `<div class="message ${roleClass} cw-fade-item"${fadeStyle} data-msg-idx="${origIdx}" id="cw-msg-${turnLabel}">
   <div class="message-header">
-    <span class="role-label">${label}</span><span class="cw-turn-label">${turnLabel}</span>${timestamp}${bookmarkBtn}${annotationBtn}<button class="cw-copy-ref-btn" data-turn="${turnLabel}" title="Copy as reference (${turnLabel})">&#10697;</button>${removeBtn}
+    ${multiSelBox}<span class="role-label">${label}</span><span class="cw-turn-label">${turnLabel}</span>${timestamp}${bookmarkBtn}${annotationBtn}<button class="cw-copy-ref-btn" data-turn="${turnLabel}" title="Copy as reference (${turnLabel})">&#10697;</button>${copyTurnBtn}${removeBtn}
   </div>
   <div class="message-body" data-raw="${escapeHtml(rawForCopy)}">${renderedContent}</div>
 </div>`;

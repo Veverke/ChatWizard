@@ -14,6 +14,8 @@ import {
     renderMessage,
     escapeHtml,
     markdownToHtml,
+    messageRawText,
+    turnLabelAt,
 } from './sessionRenderer';
 import { buildEntityTypeGroups } from './sessionEntities';
 import { countTruncatedBlocks, isVisibleMessage, sessionRenderSignature } from '../utils/messageBlocks';
@@ -344,6 +346,14 @@ export class SessionWebviewPanel {
                 } else if (msg.command === 'copyTurnRef' && msg.text) {
                     void vscode.env.clipboard.writeText(msg.text);
                     void vscode.window.showInformationMessage('Reference copied to clipboard.');
+                } else if (msg.command === 'copyTurn' && typeof (msg as any).messageIndex === 'number') {
+                    // Single-turn "copy + paste": the whole turn, not a reference stub.
+                    void SessionWebviewPanel._copyTurns(session.id, [(msg as any).messageIndex as number]);
+                } else if (msg.command === 'copyTurns') {
+                    // Multi-turn "Copy + Paste" from the toolbar.
+                    void SessionWebviewPanel._copyTurns(
+                        session.id, ((msg as any).messageIndexes as number[]) ?? []
+                    );
                 } else if ((msg as any).type === 'iife-error') {
                     const errMsg = `[ChatWizard] Webview IIFE error for session ${session.id}: ${(msg as any).message}`;
                     SessionWebviewPanel._channel?.appendLine(errMsg);
@@ -368,6 +378,11 @@ export class SessionWebviewPanel {
                 } else if ((msg as any).type === 'removeTurn') {
                     const m = msg as any;
                     void SessionWebviewPanel._removeTurn(session.id, m.messageIndex as number);
+                } else if ((msg as any).type === 'removeTurns') {
+                    // Multi-turn "Remove" from the toolbar.
+                    void SessionWebviewPanel._removeTurns(
+                        session.id, ((msg as any).messageIndexes as number[]) ?? []
+                    );
                 } else if ((msg as any).type === 'openOriginalConversation') {
                     void SessionWebviewPanel._openOriginalConversation(session.id);
                 } else if ((msg as any).type === 'revealInExplorer') {
@@ -757,7 +772,9 @@ export class SessionWebviewPanel {
       background: var(--vscode-editor-background);
       padding: 8px 0 10px;
       display: flex;
+      flex-wrap: wrap;
       gap: 8px;
+      row-gap: 6px;
       align-items: center;
       z-index: 10;
       border-bottom: 1px solid var(--cw-border);
@@ -779,6 +796,22 @@ export class SessionWebviewPanel {
       color: var(--cw-accent-text);
       border-color: var(--cw-accent);
     }
+    /* Multi-turn actions stay disabled until "Select turns" is toggled on. */
+    .toolbar button:disabled,
+    .toolbar button:disabled:hover {
+      background: var(--cw-surface-subtle);
+      color: inherit;
+      border-color: var(--cw-border-strong);
+      opacity: 0.4;
+      cursor: default;
+    }
+    .toolbar button.cw-active,
+    .toolbar button.cw-active:hover {
+      background: var(--cw-accent);
+      color: var(--cw-accent-text);
+      border-color: var(--cw-accent);
+    }
+    #multi-select-btn { white-space: nowrap; }
     :focus-visible { outline: 2px solid var(--vscode-focusBorder, #007fd4); outline-offset: 2px; }
     .search-group {
       display: flex;
@@ -835,6 +868,21 @@ export class SessionWebviewPanel {
     }
     .message:hover .cw-copy-ref-btn { opacity: 0.4; }
     .cw-copy-ref-btn:hover { opacity: 1 !important; background: var(--cw-surface-subtle); }
+    /* Copy + paste — the whole turn on the clipboard (vs. the ⧉ reference stub). */
+    .cw-copy-turn-btn {
+      background: none;
+      border: none;
+      cursor: pointer;
+      opacity: 0;
+      padding: 1px 4px;
+      font-size: 0.85em;
+      color: inherit;
+      transition: opacity 0.15s;
+      border-radius: 3px;
+      line-height: 1;
+    }
+    .message:hover .cw-copy-turn-btn { opacity: 0.4; }
+    .cw-copy-turn-btn:hover { opacity: 1 !important; background: var(--cw-surface-subtle); }
     .timestamp { font-size: 0.78em; opacity: 0.5; }
     .message-body { word-wrap: break-word; }
     .message-body p { margin: 0.4em 0; }
@@ -1246,6 +1294,22 @@ export class SessionWebviewPanel {
     }
     /* Removal is only offered when the chat DB is available to persist it. */
     body.cw-no-remove .cw-remove-btn { display: none !important; }
+    /* ── Multi-turn selection (copy + paste / remove several turns at once) ────
+       The per-turn checkbox is always rendered but only revealed — together with
+       the click-to-toggle behaviour — while the toolbar's toggle is active. */
+    .cw-turn-check {
+      display: none;
+      align-self: center;
+      margin: 0 2px 0 0;
+      cursor: pointer;
+    }
+    body.cw-multi-select .cw-turn-check { display: inline-block; }
+    body.cw-multi-select .message { cursor: pointer; }
+    .message.cw-multi-selected {
+      border-color: var(--cw-accent, #5B8AF5);
+      box-shadow: 0 0 0 2px var(--cw-accent, #5B8AF5), var(--cw-shadow);
+    }
+    .message.cw-multi-selected .message-header { opacity: 0.95; }
     .cw-ctx-danger { color: var(--vscode-errorForeground, #f14c4c); }
     .session-meta .cw-meta-removed { color: var(--vscode-gitDecoration-deletedResourceForeground, #f14c4c); }
     .session-meta .cw-meta-truncated { color: var(--vscode-editorWarning-foreground, #c8a800); }
@@ -1296,6 +1360,9 @@ export class SessionWebviewPanel {
       <button id="search-next" title="Next (Enter)" aria-label="Next match">&#9660;</button>
     </div>
     <button id="load-all-btn" style="display:none;" title="Load every message in this session, so search covers the whole chat"><span class="cw-spinner" aria-hidden="true"></span><span id="load-all-btn-label">Load all messages</span></button>
+    <button id="multi-select-btn" title="Select several turns, then copy or remove them together" aria-label="Toggle multi-turn selection" aria-pressed="false">&#9744; Select turns</button>
+    <button id="multi-copy-btn" title="Copy the selected turns to the clipboard (copy + paste)" aria-label="Copy selected turns" disabled><span id="multi-copy-label">Copy + Paste</span></button>
+    <button id="multi-remove-btn" class="cw-ctx-danger" title="Remove the selected turns from the conversation" aria-label="Remove selected turns" disabled><span id="multi-remove-label">Remove</span></button>
     <button id="export-excerpt-btn" style="opacity:0.7;" title="Export an excerpt of this session as Markdown">Export Excerpt&#8230;</button>
     <label class="cw-filter-label" title="Show only your messages"><input type="checkbox" id="filter-prompts" /> You</label>
     <label class="cw-filter-label" title="Show only assistant responses"><input type="checkbox" id="filter-responses" /> <span id="filter-responses-label">Responses</span></label>
@@ -1348,6 +1415,10 @@ ${cwInteractiveJs()}
   // context menu was opened on.
   var _selectedMsgEl = null;
   var _ctxMsgEl = null;
+  // Multi-turn selection: the toolbar toggle's state, and the original indexes
+  // of the turns ticked while it is on (used by "Copy + Paste" / "Remove").
+  var _multiSelect = false;
+  var _multiSelected = {};
 
   // ── Turn selection (Feature 51) ────────────────────────────────────────────
   function isTurnEl(el) {
@@ -1372,6 +1443,69 @@ ${cwInteractiveJs()}
   function msgIndexFromTurn(el) {
     if (!el) { return -1; }
     return parseInt(el.getAttribute('data-msg-idx') || '-1', 10);
+  }
+
+  // ── Multi-turn selection (copy + paste / remove several turns at once) ─────
+  var multiSelectBtn = document.getElementById('multi-select-btn');
+  var multiCopyBtn   = document.getElementById('multi-copy-btn');
+  var multiRemoveBtn = document.getElementById('multi-remove-btn');
+  var multiCopyLabel = document.getElementById('multi-copy-label');
+  var multiRemoveLabel = document.getElementById('multi-remove-label');
+
+  function multiSelectedIndexes() {
+    return Object.keys(_multiSelected)
+      .filter(function(k) { return _multiSelected[k]; })
+      .map(function(k) { return parseInt(k, 10); })
+      .sort(function(a, b) { return a - b; });
+  }
+  function updateMultiButtons() {
+    var count = multiSelectedIndexes().length;
+    if (multiCopyBtn)   { multiCopyBtn.disabled = !_multiSelect; }
+    // Turn removal needs the chat DB to persist it — same rule as the ⊗ button.
+    if (multiRemoveBtn) {
+      multiRemoveBtn.disabled = !_multiSelect || document.body.classList.contains('cw-no-remove');
+    }
+    if (multiCopyLabel) {
+      multiCopyLabel.textContent = count > 0 ? 'Copy + Paste (' + count + ')' : 'Copy + Paste';
+    }
+    if (multiRemoveLabel) {
+      multiRemoveLabel.textContent = count > 0 ? 'Remove (' + count + ')' : 'Remove';
+    }
+  }
+  function syncMultiSelectionDom() {
+    document.querySelectorAll('.message').forEach(function(el) {
+      var on = !!_multiSelected[msgIndexFromTurn(el)];
+      el.classList.toggle('cw-multi-selected', on);
+      var cb = el.querySelector('.cw-turn-check');
+      if (cb) { cb.checked = on; }
+    });
+    updateMultiButtons();
+  }
+  function setMultiTurnSelected(idx, on) {
+    if (idx < 0) { return; }
+    if (on) { _multiSelected[idx] = true; } else { delete _multiSelected[idx]; }
+    syncMultiSelectionDom();
+  }
+  function toggleMultiTurn(el) {
+    if (!isTurnEl(el)) { return; }
+    var idx = msgIndexFromTurn(el);
+    setMultiTurnSelected(idx, !_multiSelected[idx]);
+  }
+  function setMultiSelectMode(on) {
+    _multiSelect = !!on;
+    if (_multiSelect) {
+      // The single-turn highlight would fight the multi-selection outlines.
+      clearTurnSelection();
+    } else {
+      _multiSelected = {};
+    }
+    document.body.classList.toggle('cw-multi-select', _multiSelect);
+    if (multiSelectBtn) {
+      multiSelectBtn.classList.toggle('cw-active', _multiSelect);
+      multiSelectBtn.setAttribute('aria-pressed', String(_multiSelect));
+      multiSelectBtn.textContent = (_multiSelect ? '\\u2611' : '\\u2610') + ' Select turns';
+    }
+    syncMultiSelectionDom();
   }
 
   // ── Annotation helpers ─────────────────────────────────────────────────────
@@ -1582,7 +1716,13 @@ ${cwInteractiveJs()}
     if (rect.bottom > window.innerHeight) { ctxMenu.style.top  = (e.clientY - rect.height) + 'px'; }
   });
   document.addEventListener('click', hideMenu);
-  document.addEventListener('keydown', function(e) { if (e.key === 'Escape') { hideMenu(); clearTurnSelection(); } });
+  document.addEventListener('keydown', function(e) {
+    if (e.key !== 'Escape') { return; }
+    hideMenu();
+    clearTurnSelection();
+    // Esc also empties the multi-turn selection but keeps the mode on.
+    if (_multiSelect) { _multiSelected = {}; syncMultiSelectionDom(); }
+  });
   ctxExportItem.addEventListener('click', function() {
     if (!savedSelText) { return; }
     vscode.postMessage({ command: 'exportSelection', text: savedSelText });
@@ -1618,7 +1758,34 @@ ${cwInteractiveJs()}
     if (sel && sel.toString().trim()) { return; }
     var msgEl = t.closest('.message');
     if (!msgEl) { clearTurnSelection(); return; }
+    // While multi-turn selection is on, a click ticks / unticks the turn instead
+    // of moving the single-turn highlight.
+    if (_multiSelect) { toggleMultiTurn(msgEl); return; }
     toggleTurn(msgEl);
+  });
+
+  // ── Multi-turn selection wiring (toolbar toggle / Copy + Paste / Remove) ───
+  if (multiSelectBtn) {
+    multiSelectBtn.addEventListener('click', function() { setMultiSelectMode(!_multiSelect); });
+  }
+  if (multiCopyBtn) {
+    multiCopyBtn.addEventListener('click', function() {
+      if (!_multiSelect) { return; }
+      vscode.postMessage({ command: 'copyTurns', messageIndexes: multiSelectedIndexes() });
+    });
+  }
+  if (multiRemoveBtn) {
+    multiRemoveBtn.addEventListener('click', function() {
+      if (!_multiSelect) { return; }
+      vscode.postMessage({ type: 'removeTurns', messageIndexes: multiSelectedIndexes() });
+    });
+  }
+  // The per-turn checkbox is part of the multi-selection; the turn click handler
+  // above deliberately ignores inputs, so the state is synced here.
+  document.addEventListener('change', function(e) {
+    var cb = e.target;
+    if (!cb || !cb.classList || !cb.classList.contains('cw-turn-check')) { return; }
+    setMultiTurnSelected(msgIndexFromTurn(cb.closest('.message')), cb.checked);
   });
 
   // ── "Original full conversation" (Feature 51) ──────────────────────────────
@@ -1701,6 +1868,14 @@ ${cwInteractiveJs()}
         var msgIdx = parseInt(bmBtn.getAttribute('data-msg-orig-idx') || msgEl.getAttribute('data-msg-idx') || '-1', 10);
         if (msgIdx >= 0) { vscode.postMessage({ type: 'bookmarkMessage', messageIndex: msgIdx }); }
       }
+      return;
+    }
+    // Copy + paste — the whole turn (not a reference stub) goes to the clipboard.
+    var copyTurnBtn = e.target && e.target.closest ? e.target.closest('.cw-copy-turn-btn') : null;
+    if (copyTurnBtn) {
+      e.stopPropagation();
+      var copyIdx = parseInt(copyTurnBtn.getAttribute('data-msg-orig-idx') || '-1', 10);
+      if (copyIdx >= 0) { vscode.postMessage({ command: 'copyTurn', messageIndex: copyIdx }); }
       return;
     }
     var btn = e.target && e.target.closest ? e.target.closest('.cw-copy-ref-btn') : null;
@@ -2280,8 +2455,13 @@ ${cwInteractiveJs()}
       // with the old DOM.
       _selectedMsgEl = null;
       _ctxMsgEl = null;
+      // The multi-turn selection pointed at DOM nodes that are about to be
+      // replaced, so it is emptied (the mode itself, and its buttons, stay).
+      _multiSelected = {};
       document.body.classList.toggle('cw-no-remove', !data.canRemove);
+      document.body.classList.toggle('cw-multi-select', _multiSelect);
       container.innerHTML = data.messagesHtml;
+      syncMultiSelectionDom();
       updateBookmarksUI();
       // Render annotations for bookmarked messages
       _annotations.forEach(function(a) {
@@ -2566,20 +2746,42 @@ ${cwInteractiveJs()}
     // ── Feature 51 — turn removal & original conversation ────────────────────
 
     /**
-     * Removes a single turn from the conversation, persists the decision in the
-     * chat DB and re-renders the reader.
-     *
-     * The message stays in `session.messages` (flagged `removed`) so every
-     * index-based reference — bookmarks, annotations, code blocks, action items —
-     * keeps pointing at the right turn. Its bookmark / annotation are dropped
-     * because they no longer describe anything visible.
+     * Removes a single turn from the conversation — the per-turn ⊗ button and
+     * the turn context menu. Thin wrapper around `_removeTurns`.
      */
     static async _removeTurn(sessionId: string, messageIndex: number): Promise<void> {
+        await SessionWebviewPanel._removeTurns(sessionId, [messageIndex]);
+    }
+
+    /**
+     * Removes one or more turns from the conversation, persists the decision in
+     * the chat DB and re-renders the reader **once**.
+     *
+     * The messages stay in `session.messages` (flagged `removed`) so every
+     * index-based reference — bookmarks, annotations, code blocks, action items —
+     * keeps pointing at the right turn. Their bookmarks / annotations are dropped
+     * because they no longer describe anything visible. Removing several turns at
+     * once is destructive enough to ask for confirmation first; a single turn is
+     * still removed directly, as before.
+     */
+    static async _removeTurns(sessionId: string, messageIndexes: number[]): Promise<void> {
         const st = SessionWebviewPanel._panelState.get(sessionId);
         if (!st) { return; }
 
-        const message = st.session.messages[messageIndex];
-        if (!message || message.removed) { return; }
+        if (!messageIndexes || messageIndexes.length === 0) {
+            void vscode.window.showWarningMessage('Chat Wizard: select at least one turn first.');
+            return;
+        }
+
+        // Unique, ascending, existing and still-visible indices only.
+        const targets: { index: number; message: Message }[] = [];
+        for (const index of [...new Set(messageIndexes ?? [])]
+            .filter(i => Number.isInteger(i) && i >= 0)
+            .sort((a, b) => a - b)) {
+            const message = st.session.messages[index];
+            if (message && !message.removed) { targets.push({ index, message }); }
+        }
+        if (targets.length === 0) { return; }
 
         const store = SessionWebviewPanel._cacheStore;
         if (!store) {
@@ -2590,17 +2792,30 @@ ${cwInteractiveJs()}
             return;
         }
 
-        try {
-            store.removeTurn(sessionId, messageIndex, message);
-        } catch (err) {
-            const text = `[ChatWizard] Could not remove turn ${messageIndex} of session ${sessionId}: ${err}`;
-            SessionWebviewPanel._channel?.appendLine(text);
-            console.error(text);
-            void vscode.window.showErrorMessage('Chat Wizard: the turn could not be removed (chat DB error).');
-            return;
+        if (targets.length > 1) {
+            const answer = await vscode.window.showWarningMessage(
+                `Chat Wizard: remove ${targets.length} turns from this conversation? ` +
+                'The original full conversation stays available.',
+                { modal: true }, 'Remove'
+            );
+            if (answer !== 'Remove') { return; }
         }
 
-        message.removed = true;
+        const removed: number[] = [];
+        for (const { index, message } of targets) {
+            try {
+                store.removeTurn(sessionId, index, message);
+            } catch (err) {
+                const text = `[ChatWizard] Could not remove turn ${index} of session ${sessionId}: ${err}`;
+                SessionWebviewPanel._channel?.appendLine(text);
+                console.error(text);
+                void vscode.window.showErrorMessage('Chat Wizard: the turn could not be removed (chat DB error).');
+                continue;
+            }
+            message.removed = true;
+            removed.push(index);
+        }
+        if (removed.length === 0) { return; }
 
         // Keep the panel's render signature in step *before* re-publishing: the
         // re-publish reaches the reader's `refreshSession()` hook, and the removal
@@ -2608,22 +2823,24 @@ ${cwInteractiveJs()}
         // start a second, redundant render of the same removal.
         st.renderSignature = sessionRenderSignature(st.session);
 
-        // The turn's bookmark / annotation described a turn that is gone.
+        // The removed turns' bookmarks / annotations described turns that are gone.
         const sidecar = SessionWebviewPanel._sidecarStore;
         if (sidecar) {
-            try {
-                await sidecar.removeBookmark(sessionId, messageIndex);
-                await sidecar.removeAnnotation(sessionId, messageIndex);
-                SessionWebviewPanel._onSidecarChanged?.(sessionId);
-            } catch (err) {
-                SessionWebviewPanel._channel?.appendLine(
-                    `[ChatWizard] Could not drop sidecar refs for turn ${messageIndex}: ${err}`
-                );
+            for (const index of removed) {
+                try {
+                    await sidecar.removeBookmark(sessionId, index);
+                    await sidecar.removeAnnotation(sessionId, index);
+                } catch (err) {
+                    SessionWebviewPanel._channel?.appendLine(
+                        `[ChatWizard] Could not drop sidecar refs for turn ${index}: ${err}`
+                    );
+                }
             }
+            SessionWebviewPanel._onSidecarChanged?.(sessionId);
         }
 
         // Refresh the index (invalidates its prompt/code-block caches and
-        // re-persists the session without the removed turn's indexed content).
+        // re-persists the session without the removed turns' indexed content).
         SessionWebviewPanel._onSessionMutated?.(st.session);
 
         await SessionWebviewPanel._rerender(sessionId);
@@ -2676,6 +2893,80 @@ ${cwInteractiveJs()}
             userColor,
             undefined,
             { targetMsgIdx: null, targetBlockIdx: null, highlightColor: null, shouldScroll: false }
+        );
+    }
+
+    /**
+     * Builds one copy + paste block per requested turn, in conversation order:
+     *
+     * ```
+     * [Session: <title>] P2 · You
+     * <the turn's complete text>
+     * ```
+     *
+     * `P2` / `R1` are the same stable labels the reader shows and
+     * `/referMessage` expects, and the text is the turn's full content — prose,
+     * or its chip trail when it has none — so the paste carries everything the
+     * "copy as reference" stub deliberately abbreviates.
+     *
+     * Turns that are not visible (removed, skipped, empty) are ignored, which is
+     * what lets the multi-turn toolbar button pass its whole selection.
+     */
+    static _turnCopySections(
+        session: Session,
+        messageIndexes: number[],
+        assistantLabel: string
+    ): string[] {
+        const visibleMessages = SessionWebviewPanel._visibleMessagesOf(session);
+        const wanted = new Set(messageIndexes);
+        const sections: string[] = [];
+
+        visibleMessages.forEach((vm, visibleIdx) => {
+            if (!wanted.has(vm.origIdx)) { return; }
+            const label = turnLabelAt(visibleMessages, visibleIdx);
+            const role  = vm.msg.role === 'user' ? 'You' : assistantLabel;
+            sections.push(
+                `[Session: ${session.title}] ${label} · ${role}\n${messageRawText(vm.msg).trim()}`
+            );
+        });
+
+        return sections;
+    }
+
+    /** The clipboard payload of `_turnCopySections` — blocks separated by a blank line. */
+    static _turnsCopyText(
+        session: Session,
+        messageIndexes: number[],
+        assistantLabel: string
+    ): string {
+        return SessionWebviewPanel._turnCopySections(session, messageIndexes, assistantLabel)
+            .join('\n\n');
+    }
+
+    /**
+     * Copy + paste of one or more turns: writes their full text to the clipboard
+     * and reports what landed there.
+     *
+     * Read-only — no chat DB write, no re-render.
+     */
+    static async _copyTurns(sessionId: string, messageIndexes: number[]): Promise<void> {
+        const st = SessionWebviewPanel._panelState.get(sessionId);
+        if (!st) { return; }
+
+        const assistantLabel = st.assistantLabel || friendlySourceName(st.session.source);
+        const sections = SessionWebviewPanel._turnCopySections(
+            st.session, messageIndexes ?? [], assistantLabel
+        );
+        if (sections.length === 0) {
+            void vscode.window.showWarningMessage('Chat Wizard: select at least one turn first.');
+            return;
+        }
+
+        await vscode.env.clipboard.writeText(sections.join('\n\n'));
+        void vscode.window.showInformationMessage(
+            sections.length === 1
+                ? 'Turn copied to clipboard.'
+                : `${sections.length} turns copied to clipboard.`
         );
     }
 

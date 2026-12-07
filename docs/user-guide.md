@@ -29,6 +29,7 @@ This guide documents **every user-facing feature**, panel, setting and command i
 4. [Session Reader](#session-reader)
    - [Reader Layout](#reader-layout)
    - [Turn Labels & References](#turn-labels--references)
+   - [Copy + Paste Turns](#copy--paste-turns)
    - [Searching the Transcript](#searching-the-transcript)
    - [Load All Messages](#load-all-messages)
    - [Message Bookmarks](#message-bookmarks)
@@ -530,7 +531,7 @@ Click any session to open it in the **session reader** — a syntax-highlighted,
 - **Transcript** — prompts and responses with role labels (`You` / `Copilot`, `Claude`, …), timestamps and syntax-highlighted code blocks.
 - **Action chips inside the turn** — what a response *did* is rendered in the reply itself: a `command` chip (command line, working directory, exit code, output summary), a `fileEdit` chip (its diff) and a chip per other tool call. Nothing is duplicated in a separate summary row (see [Actions in the Turn](#actions-in-the-turn)).
 - **Links are live** — Markdown links and bare `http://`, `https://` and `www.` addresses open in your default browser. Trailing sentence punctuation stays outside the link, balanced parentheses are preserved, and URLs inside inline/fenced code stay verbatim.
-- **Turn actions** — hover a turn for **★** (bookmark), **📝** (note), **⧉** (copy-as-reference) and, when the persistent cache is available, **⊗** (remove).
+- **Turn actions** — hover a turn for **★** (bookmark), **📝** (note), **⧉** (copy-as-reference), **📋** (copy + paste) and, when the persistent cache is available, **⊗** (remove).
 
 > Long conversations open with the first 50 messages for speed. The sections below explain how to reach, search and curate the rest.
 
@@ -541,6 +542,28 @@ Every turn carries a stable label — `P1`, `P2`, … for prompts and `R1`, `R2`
 - Hover a turn and click **⧉** to copy its reference (e.g. `P3`) to the clipboard.
 - In Copilot Chat, `@chatwizard /referMessage P3` streams that turn back as a blockquote; you can append your own question (`/referMessage P3 why did we do that?`).
 - Labels are stable: removing a turn does not renumber the ones around it, so old references keep pointing at the right message.
+
+### Copy + Paste Turns
+
+Taking a conversation — or just the part of it that matters — to another chat, an issue or an editor.
+
+**One turn:** hover it and click **📋**. The clipboard receives the whole turn, not the abbreviated reference **⧉** produces:
+
+```
+[Session: Add retry to the HTTP client] P3 · You
+<the prompt exactly as it was written>
+```
+
+A response arrives with its reasoning / tool-call text too, so an aborted run (no prose of its own) does not copy as an empty block.
+
+**Several turns:**
+
+1. Click **☐ Select turns** in the sticky toolbar — a checkbox appears next to every turn header and clicking a turn ticks it (the button turns into **☑ Select turns** and the mode stays on).
+2. Tick the turns you want. The toolbar buttons keep a live count: *Copy + Paste (3)*.
+3. Click **Copy + Paste**. The turns land on the clipboard in **conversation order**, separated by a blank line, each with its `[Session: …] <label> · <role>` header.
+4. Click **☑ Select turns** again to leave the mode; the checkboxes disappear and **Copy + Paste** / **Remove** go back to disabled. `Esc` empties the selection without leaving the mode.
+
+> **Copy + Paste** and **Remove** are enabled *only* while multi-turn selection is on — they are disabled by default, so nothing ever happens by accident. **Remove** additionally needs the chat DB (see below), so it stays disabled where removal could not be persisted.
 
 ### Searching the Transcript
 
@@ -609,6 +632,15 @@ without touching the original transcript on disk.
   its **⊗ remove** button appears in the header. Click it to delete the turn.
 - Or **right-click** the turn → **Remove turn from conversation**.
 - Press **Esc** (or click anywhere outside the turns) to clear the selection.
+
+**Removing several turns:**
+1. Click **☐ Select turns** in the sticky toolbar and tick the turns to drop
+   (clicking a turn toggles it).
+2. Click **Remove (N)** at the top of the reader. A single confirmation covers
+   the whole batch; every turn is persisted and the conversation is re-rendered
+   once. Nothing is removed if you dismiss the dialog.
+3. **Remove** is only enabled while the selection mode is on — and only where the
+   chat DB can persist the removal.
 
 **What happens:**
 - The turn disappears from the conversation immediately.
@@ -1591,6 +1623,9 @@ Each sort button cycles `command` → `.asc` → `.desc`:
 | See which sessions touched a file | Right-click the file → **Show File Session History** |
 | Group sessions by branch / ticket / tag / folder | Sessions toolbar → **Group Sessions…** |
 | Hide noise from a long conversation | Open it → select a turn → **⊗** (or right-click → **Remove turn**) |
+| Hide several turns at once | Open it → **☐ Select turns** → tick turns → **Remove (N)** |
+| Reuse a whole turn in another chat | Hover the turn → **📋** (copy + paste) |
+| Reuse several turns in another chat | **☐ Select turns** → tick turns → **Copy + Paste (N)** |
 | Quote a specific turn in a new chat | Hover the turn → **⧉**, then `@chatwizard /referMessage P3` |
 | Return to a specific message later | Hover it → **★**; use the **★ Bookmarks** jump list |
 | Add my own note to a turn | Hover it → **📝**; find notes with **Search Annotations** |
