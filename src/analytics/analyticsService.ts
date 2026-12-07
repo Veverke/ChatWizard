@@ -29,6 +29,13 @@
 // `analyticsEngine.ts` (shared with `computeAnalytics()`), and model usage is
 // still `computeModelUsage()` over the very same ordered summary list the
 // provider used to pass it.
+//
+// Two deliberate differences, both in favour of agreeing with the rest of the
+// UI: a session whose body can no longer be re-hydrated still counts (the old
+// code dropped `get()`'s `undefined`), and a table's `sessionTitle` is the
+// effective (sidecar `customTitle`) title - the pre-fix editor tab read the
+// parsed title off a hydrated body while Model Usage already read the summary
+// list, so a renamed chat left the two dashboards disagreeing.
 
 import { ModelUsageData, Session, SessionSource, SessionSummary } from '../types/index';
 import type { SessionIndex, SessionIndexEvent } from '../index/sessionIndex';
