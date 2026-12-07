@@ -7,6 +7,14 @@
 CPU-profile that pointed at a synchronous hot path (`provideCodeLenses → sessionMentionsFile →
 normalisePath → fs.realpathSync`). That fix landed; this document widens the lens to the whole codebase.
 
+**Fix status (updated 7 Dec 2026):** four findings are **closed** in code — **HP‑1** (the P0 this
+report opens with), **HP‑3**, **MOD‑2** (folded into HP‑1 exactly as the remediation plan
+recommended) and **HP‑2** (the memory cliff). They are marked **✅ FIXED** in every table below and in
+their own sections; see [§ Fixes applied](#fixes-applied-post-audit) for the implementation, the
+behaviour that was deliberately preserved, and the tests that now guard it. All scores are the
+**audit‑time** scores and are intentionally left unchanged so the original prioritisation stays
+comparable.
+
 ---
 
 ## How this report is scored
@@ -37,15 +45,48 @@ Mitigations already present are explicitly credited so scores are not inflated (
 
 ---
 
+## Fixes applied (post-audit)
+
+> **Status legend:** **✅ FIXED** = remediated in code and covered by regression tests. Every score
+> in this document remains the **audit-time** score, so the original prioritisation stays comparable.
+
+| ID | Applied fix | Where | Regression coverage |
+|---|---|---|---|
+| **HP‑1** | File-history matching is a precomputed inverted index (`path key → sessionIds[]`) built in the same pass as the summary cache and invalidated with it. `SessionIndex.getSummariesForFile(normalisedPath)` answers a lookup in **O(path depth + matches)** instead of O(sessions × paths). The matching tiers are delegated to `candidateFileKeys()` / `queryFileKeys()`, so the index cannot drift from the matchers. | `src/index/sessionIndex.ts` (`_buildFileHistoryIndex()`, `_fileHistory()`, `getSummariesForFile()`), `src/utils/pathNormaliser.ts` | `test/unit/sessionIndexFileHistory.test.ts` (19 tests), `test/e2e/fileHistorySurfaces.e2e.test.ts` (12 tests), plus the unchanged #110 suite `test/e2e/fileHistoryCodeLens.test.ts` |
+| **MOD‑2** | The four duplicated loops are gone — the CodeLens, the status-bar item, the File History panel and the `chatwizard_sessions_for_file` MCP tool all call the one shared query. | `src/ui/fileHistoryCodeLens.ts`, `src/ui/fileHistoryStatusBar.ts`, `src/views/fileHistoryPanel.ts`, `src/mcp/tools/sessionsForFileTool.ts` | same e2e suite; its *"every surface agrees with the shared index"* test fails the build if any one surface drifts |
+| **HP‑3** | The status bar no longer walks all summaries on every editor switch: it uses the HP‑1 index and short-circuits when the same file still resolves to the same count. | `src/ui/fileHistoryStatusBar.ts` (`refresh()`) | `test/e2e/fileHistorySurfaces.e2e.test.ts` → *"follows the active editor … never a stale count"* |
+| **HP‑2** | The index keeps a **summary per session** plus a bounded **LRU window of full bodies**, and re-hydrates a body from the SQLite cache when a surface opens it. The warm start streams the cache in chunks and hands over summaries only; single-session writes patch the summary cache in place instead of dropping every derived cache. | `src/index/sessionIndex.ts` (`SessionHead`, `setBodyLoader()`, `setResidentBodyBudget()`, `markPersisted()`, `get()`, `batchUpsert(…, { retainBodies: false })`, `_applyToSummaryCache()`), `src/cache/cacheManager.ts` (`getSession()`, chunked `loadAll()`), `src/cache/cacheIntegration.ts` (`loadIntoIndex()` wires the loader + budget, `ingestSessions()` marks persisted) | `test/e2e/sessionIndexBodyBudget.e2e.test.ts` (13 tests) — real `CacheIntegration` + real SQLite cache: zero resident bodies after the restore, exact re-hydration, bounded window, never-dropped unpersisted bodies, content listings intact, patched summary cache; plus the unchanged `test/unit/{sessionIndex,cacheManager,cacheManager.removedTurns,cacheMessageBlocks}.test.ts` and `test/e2e/{sessionIndex,codeBlockCache,analyticsCache,sessionRetention}.test.ts` suites |
+
+**Behaviour deliberately preserved.** The fix changes *how* the question is answered, not *what* the
+answer is: `importantFiles` / Chronicle `importantFiles` stay **exact-only** (`sessionTouchesFile`
+never fuzzy-matched), sidecar entity paths keep all three tiers (exact → case-sensitive path suffix →
+case-insensitive basename), results stay `updatedAt`-descending with sidecar custom titles, and the
+retention window still applies.
+
+**Recommendations not applied, and why.**
+- HP‑1's *"scope the provider to the session's workspace before scanning"* — unnecessary once the
+  lookup stopped scanning; narrowing the provider could also **lose** legitimate matches for sessions
+  that reference files outside the current workspace.
+- HP‑3's *"debounce"* — with an O(1) lookup behind a same-file/same-count guard there is no per-tick
+  cost left to smooth.
+
+**What this does *not* fix.** The *recurrence* axis of the memory finding is gone — nothing is
+resident that cannot be reloaded — but the **derived listings** that genuinely need message content
+(`getAllPrompts()`, `getAllCodeBlocks()`, `search()`) still materialise their result (prompts, code
+blocks) and pay one cache read per session while building it. That is the price of the feature, not a
+leak; the aggregates themselves are next (see HP‑4 / HP‑5 in the remediation plan).
+
+---
+
 ## Top risks at a glance (sorted by score)
 
 | # | ID | Area | Finding | Sev | Score | Effort |
 |---|----|------|---------|-----|-------|--------|
-| 1 | HP‑1 | Scalability | File‑history CodeLens/status work is **O(sessions × paths) per opened file** (residual after #110 fix) | **P0** | 20 | M |
+| 1 | HP‑1 ✅ | Scalability | File‑history CodeLens/status work is **O(sessions × paths) per opened file** (residual after #110 fix) — **✅ FIXED**, see [§ Fixes applied](#fixes-applied-post-audit) | **P0** | 20 | M |
 | 2 | MOD‑1 | Maintainability | `extension.ts` is a **4,199‑LOC god module** registering **72 commands** + all wiring | **P0** | 20 | H |
-| 3 | HP‑2 | Scalability | **Entire session history kept in memory** (`Map<id, Session>` with full messages + code blocks); caches invalidated on every write | P1 | 16 | H |
-| 4 | MOD‑2 | Maintainability | File‑history matching logic **duplicated across 4 files** (the #110 bug existed in all 4 copies) | P1 | 16 | M |
-| 5 | HP‑3 | Scalability | `FileHistoryStatusBar` rebuilds over **all summaries on every active‑editor switch** | P1 | 15 | L |
+| 3 | HP‑2 ✅ | Scalability | **Entire session history kept in memory** (`Map<id, Session>` with full messages + code blocks); caches invalidated on every write — **✅ FIXED** (summaries + bounded body window, lazy re-hydration) | P1 | 16 | H |
+| 4 | MOD‑2 ✅ | Maintainability | File‑history matching logic **duplicated across 4 files** (the #110 bug existed in all 4 copies) — **✅ FIXED** (folded into HP‑1) | P1 | 16 | M |
+| 5 | HP‑3 ✅ | Scalability | `FileHistoryStatusBar` rebuilds over **all summaries on every active‑editor switch** — **✅ FIXED** (index + same‑count guard) | P1 | 15 | L |
 | 6 | HP‑4 | Scalability | Multiple providers do a **full O(N) recompute per index change** (analytics, timeline, tree) | P1 | 12 | H |
 | 7 | HP‑5 | Scalability | Watcher **re‑parses the entire session file on append** (JSONL grows during live chat) | P1 | 12 | M |
 | 8 | SEC‑1 | Security | Webview CSP allows **remote script from `cdn.jsdelivr.net` + `'unsafe-inline'`** | P1 | 12 | M |
@@ -78,16 +119,16 @@ Mitigations already present are explicitly credited so scores are not inflated (
 
 | ID | Finding | Sev | Score | Effort |
 |----|---------|-----|-------|--------|
-| HP‑1 | CodeLens/status file‑history work is O(sessions × sidecarPaths) per opened file | **P0** | 20 | M |
-| HP‑2 | Full history retained in memory; caches invalidated on every write | P1 | 16 | H |
-| HP‑3 | Status bar rebuilds over all summaries on every editor switch | P1 | 15 | L |
+| HP‑1 ✅ | CodeLens/status file‑history work is O(sessions × sidecarPaths) per opened file — **✅ FIXED** | **P0** | 20 | M |
+| HP‑2 ✅ | Full history retained in memory; caches invalidated on every write — **✅ FIXED** | P1 | 16 | H |
+| HP‑3 ✅ | Status bar rebuilds over all summaries on every editor switch — **✅ FIXED** | P1 | 15 | L |
 | HP‑4 | Per‑provider full O(N) recompute on each index change | P1 | 12 | H |
 | HP‑5 | Watcher re‑parses whole session file on append | P1 | 12 | M |
 | HP‑6 | Semantic indexer embeds every session on CPU (first run) | P2 | 9 | L |
 | HP‑7 | `getSummariesBySource/Workspace` uncached O(N log N) | P2 | 6 | L |
 | HP‑8 | Always‑on timers (analytics tick, 20 s pulse) | P3 | 4 | L |
 
-### HP‑1 — File‑history matching is O(sessions × paths) per file  · P0 · 20
+### HP‑1 — File‑history matching is O(sessions × paths) per file  · P0 · 20 · ✅ FIXED
 **Evidence**
 - `src/ui/fileHistoryCodeLens.ts:29-49` — `provideCodeLenses()` iterates **all** summaries and, per
   session, scans every sidecar `entities.filePaths` (`sessionMentionsFile`). Registered for
@@ -115,7 +156,26 @@ Mitigations already present are explicitly credited so scores are not inflated (
 - Scope the provider to the session's workspace before scanning.
 - Collapse the 4 duplicated copies into one shared helper (see MOD‑2).
 
-### HP‑2 — Entire history is held in memory; caches churn  · P1 · 16
+**Status — ✅ FIXED (Dec 2026).** Implemented as recommended, with the first and third bullets:
+- `SessionIndex` now keeps `_fileHistoryIndex: Map<pathKey, sessionIds[]>` plus `_summaryById`, built
+  in `_buildSummaryCache()` (the pass that already pays the retention filter and the sort) and dropped
+  with the other derived caches. `refreshSidecarMeta()` invalidates **only** the index, so newly
+  extracted entity paths become visible without rebuilding the summaries.
+- New `getSummariesForFile(normalisedPath)` unions the buckets for the exact key, every raw path
+  suffix and the lowercased basename — **O(path depth + matches)**, independent of how many sessions
+  or paths are indexed.
+- Keys are produced by `candidateFileKeys()` / `queryFileKeys()` in `src/utils/pathNormaliser.ts`,
+  which encode the matchers' own tiers, so the index and `sessionTouchesFile` /
+  `sessionMentionsFile` cannot drift apart.
+- The second bullet (workspace scoping) was **not** needed — see
+  [§ Fixes applied](#fixes-applied-post-audit).
+- Guards: `test/unit/sessionIndexFileHistory.test.ts` (19) — including a white‑box check that 100
+  consecutive lookups over a 300‑session index rebuild **zero** times while a mutation rebuilds
+  exactly once, lazily; and `test/e2e/fileHistorySurfaces.e2e.test.ts` (12) — the four real surfaces
+  over a realistically seeded index, with a cross‑surface agreement test. The #110 suite
+  (`test/e2e/fileHistoryCodeLens.test.ts`) still passes unchanged.
+
+### HP‑2 — Entire history is held in memory; caches churn  · P1 · 16 · ✅ FIXED
 **Evidence**
 - `src/index/sessionIndex.ts:55` — `sessions: Map<id, Session>` keeps the **full `Session`**
   (all `messages` + all `codeBlocks`) for every session, for the whole process lifetime.
@@ -132,13 +192,49 @@ year of history" cliff. Live chats append frequently, so caches drop and rebuild
   SQLite cache (`cacheManager`) on open (messages/blocks are already persisted there).
 - Replace full cache invalidation with targeted incremental updates via the typed event payload.
 
-### HP‑3 — Status bar rebuilds over all sessions on every editor switch  · P1 · 15
+**Status — ✅ FIXED (Dec 2026).** Both bullets, with the flush-on-open behaviour unchanged:
+- `SessionIndex` now stores a `SessionHead` (the summary + the pre-computed file-history keys) per
+  session and keeps full bodies in a **bounded LRU window** only. `setBodyLoader()` wires the SQLite
+  cache in as the body source; `get()` re-hydrates a body it no longer holds, synchronously (the
+  cache is `better-sqlite3`), so **none of the ~30 `index.get()` call sites had to become `async`**.
+  Without a loader every body stays resident, exactly as before.
+- The warm start is **summaries-only and chunked**: `CacheManager.loadAll()` streams the cache 250
+  sessions at a time, scope-filters with the same predicate a fresh parse uses, and calls
+  `index.batchUpsert(chunk, { retainBodies: false })`. `CacheIntegration.loadIntoIndex()` installs
+  the loader first (a body may only be dropped when it can reloaded) and caps the window at
+  `DEFAULT_RESIDENT_BODY_BUDGET` (200). `CacheIntegration.ingestSessions()` marks freshly persisted
+  ids with `markPersisted()`, which is what makes them evictable — a session that was parsed but not
+  yet written (an archive restore) is therefore **never** dropped.
+- Listings that genuinely need content (`getAllPrompts()`, `getAllCodeBlocks()`,
+  `getCodeBlockCount()`, `search()`, the reader, analytics) **stream**: they hydrate one body at a
+  time through `get()`, so their peak is the LRU window rather than the whole history.
+- Cache churn is now **targeted**: `upsert()` / `remove()` patch the built summary cache in place
+  (`_applyToSummaryCache()`, binary-searched insertion; no re-sort, no full rebuild) while the
+  content listings and the file-history index are still invalidated — the file-history index lazily,
+  as HP‑1 requires.
+- Guards: `test/e2e/sessionIndexBodyBudget.e2e.test.ts` (13) drives the real `CacheIntegration`, the
+  real `SQLite` cache and the real index: no resident bodies after a warm start, exact re-hydration
+  of messages *and* code blocks, a bounded LRU window, unpersisted bodies never dropped, every
+  content listing intact over a fully dropped history, and a summary cache patched without a single
+  rebuild. `test/unit/{sessionIndex,cacheManager,cacheManager.removedTurns,cacheMessageBlocks}.test.ts`
+  and `test/e2e/{sessionIndex,codeBlockCache,analyticsCache,sessionRetention}.test.ts` still pass
+  unchanged (without a loader the class behaves exactly as it did).
+
+### HP‑3 — Status bar rebuilds over all sessions on every editor switch  · P1 · 15 · ✅ FIXED
 **Evidence:** `src/ui/fileHistoryStatusBar.ts:32` subscribes to `onDidChangeActiveTextEditor` →
 `refresh()` loops `getAllSummaries()` (`:72`) through the same fuzzy matcher. Every tab switch is a
 full scan.
 
 **Recommendation:** add a cheap index/work‑version guard, reuse the HP‑1 path index, debounce, and
 short‑circuit when the computed count is unchanged.
+
+**Status — ✅ FIXED (Dec 2026).** `refresh()` now calls
+`sessionIndex.getSummariesForFile(normPath).length` (the HP‑1 index) and returns early when the same
+file still resolves to the same count, so a refresh with nothing changed touches neither the index
+nor the status-bar item. Debouncing was skipped as unnecessary — see
+[§ Fixes applied](#fixes-applied-post-audit). Guarded by
+`test/e2e/fileHistorySurfaces.e2e.test.ts` → *"follows the active editor: 2 sessions → 1 session →
+hidden, never a stale count"*.
 
 ### HP‑4 — Full O(N) recompute per index change across providers  · P1 · 12
 **Evidence:** `modelUsageViewProvider.ts:32` (rebuild on every typed change, debounced 500 ms),
@@ -292,7 +388,7 @@ targets or a schema validator at trust boundaries.
 | ID | Finding | Sev | Score | Effort |
 |----|---------|-----|-------|--------|
 | MOD‑1 | `extension.ts` god module — 4,199 LOC, 72 commands, all wiring | **P0** | 20 | H |
-| MOD‑2 | File‑history matching duplicated across 4 files (#110 lived in all 4) | P1 | 16 | M |
+| MOD‑2 ✅ | File‑history matching duplicated across 4 files (#110 lived in all 4) — **✅ FIXED** | P1 | 16 | M |
 | MOD‑3 | Several 1,000–2,900 LOC modules | P1 | 12 | H |
 | MOD‑4 | `_escapeHtml` duplicated in 6 files | P2 | 9 | L |
 | MOD‑7 | No DI; modules import `vscode` directly; dual caches | P2 | 9 | H |
@@ -323,7 +419,7 @@ else performs registration; all side‑effectful VS Code API calls live here."
   each taking an explicit `deps` object. `activate()` becomes ~50 lines of composition.
 - Introduce a small composition root / lightweight service container (see MOD‑7).
 
-### MOD‑2 — File‑history matching duplicated across 4 files  · P1 · 16
+### MOD‑2 — File‑history matching duplicated across 4 files  · P1 · 16 · ✅ FIXED
 **Evidence:** the identical `for (summary of getAllSummaries()) { sessionTouchesFile(...) ||
 sessionMentionsFile(sidecarEntities, normPath) }` block appears in
 `fileHistoryCodeLens.ts:38-49`, `fileHistoryStatusBar.ts:72-84`, `fileHistoryPanel.ts:76-88`, and
@@ -333,6 +429,15 @@ duplication remains and any future change (e.g. HP‑1 indexing) must be repeate
 
 **Recommendation:** extract a single `FileHistoryService.findSessionsForFile(path)` used by all four
 surfaces (kills the DRY violation *and* is the natural home for the O(1) index in HP‑1).
+
+**Status — ✅ FIXED (Dec 2026).** All four surfaces now call one shared query,
+`SessionIndex.getSummariesForFile(normalisedPath)`; the duplicated `for … getAllSummaries()` blocks
+are deleted from `fileHistoryCodeLens.ts`, `fileHistoryStatusBar.ts`, `fileHistoryPanel.ts` and
+`sessionsForFileTool.ts`. **Deviation from the recommendation:** the shared helper lives on
+`SessionIndex` rather than in a new `FileHistoryService` — the inverted index it reads is owned by
+`SessionIndex` (built with the summary cache), so a separate service would have been a pass-through
+wrapper with no state of its own. The e2e suite's *"every surface agrees with the shared index"* test
+fails the build if any surface drifts from the shared answer.
 
 ### MOD‑3 — Oversized modules  · P1 · 12
 **Evidence (LOC):** `extension.ts` 4,199 · `sessionWebviewPanel.ts` 2,917 · `fileWatcher.ts` 2,353 ·
@@ -401,6 +506,8 @@ delete or move behind a clearly‑documented, opt‑in feature flag with tests.
 1. **HP‑1 + MOD‑2 (P0, together):** add a `Map<path → sessionIds[]>` index in `SessionIndex` and route
    all four file‑history surfaces through one `FileHistoryService`. Eliminates the recurring‑per‑file
    scan *and* the duplication in a single change.
+   **✅ DONE (Dec 2026)** — index in `SessionIndex`, one shared query `getSummariesForFile()` for all
+   four surfaces (the helper lives on `SessionIndex` instead of a separate service; see MOD‑2).
 2. **SEC‑1 + SEC‑2 + MOD‑4 (P1):** bundle Chart.js locally, switch the 3 analytics panels to nonce‑
    based CSP, and consolidate `_escapeHtml` into one shared util used everywhere. This closes the
    webview XSS chain end‑to‑end.
@@ -408,8 +515,13 @@ delete or move behind a clearly‑documented, opt‑in feature flag with tests.
    composition root. Start with the largest, most‑changing clusters (session commands, analytics
    views, MCP).
 4. **HP‑2 (P1):** move to lazy full‑session loading from the SQLite cache; keep summaries hot.
+   **✅ DONE (Dec 2026)** — summaries + a bounded LRU body window in `SessionIndex`, a chunked
+   summaries-only restore, `getSession()` as the lazy loader, and in-place summary-cache patching on
+   `upsert`/`remove`; see [§ Fixes applied](#fixes-applied-post-audit).
 5. **HP‑3/HP‑4/HP‑5 (P1):** add a shared, incrementally‑updated analytics aggregate; guard the status
    bar; parse only the JSONL tail on append.
+   **◐ PARTIAL (Dec 2026)** — the status‑bar guard landed with HP‑3 (index + same‑count short‑circuit);
+   the shared analytics aggregate (HP‑4) and the JSONL tail parse (HP‑5) remain open.
 6. **SEC‑3/SEC‑4 (P2):** confirmation modal for "Run in Terminal"; stop shelling through `cmd.exe` for
    the agent CLI.
 7. **MOD‑3/MOD‑6/MOD‑8 (P2/P3):** decompose the oversized modules, delete/flag the dormant cloud sync,
@@ -441,12 +553,24 @@ the cost model. Findings cite exact `file:line` so each is independently verifia
 | **P2 – Medium** | 8 | HP‑6, HP‑7, SEC‑3, SEC‑4, MOD‑4, MOD‑5, MOD‑6, MOD‑7 |
 | **P3 – Low** | 6 | HP‑8, SEC‑5, SEC‑6, SEC‑7, SEC‑8, MOD‑8 |
 
+**Closed since the audit:** 4 — **HP‑1** (P0), **MOD‑2** (P1), **HP‑3** (P1) and **HP‑2** (P1). The
+remaining P0 is **MOD‑1** alone. *(Distribution above is the audit-time snapshot.)*
+
 **Overall health:** the extension is **functionally rich and thoughtfully hardened in places**
 (symlink/ReDoS/MCP/encryption), but its **growth has outpaced its structure**: a 4,200‑line activation
 module, 4× duplicated hot loops, and an in‑memory data model that keeps the entire history resident.
 The two P0s (the recurring per‑file scan and the `extension.ts` god module) are the highest‑leverage
 fixes — both directly reduce the kind of end‑user freeze that #110 reported and the maintenance cost
 that will keep compounding if left.
+
+> **Post‑audit note (7 Dec 2026).** The recurring per‑file scan — the finding this report opened with,
+> and the one that would have produced the next #110 — is **closed** (HP‑1, with MOD‑2 folded in and
+> HP‑3's status‑bar guard along for the ride), and so is **HP‑2**: the in‑memory data model no longer
+> keeps the entire history resident, it keeps a summary per chat plus a bounded window of open
+> conversations and re‑reads a body from the SQLite cache when a surface asks for it. See
+> [§ Fixes applied](#fixes-applied-post-audit). Of the two P0s, only the `extension.ts` god module
+> (**MOD‑1**) is still open; the next scalability work is the shared aggregates and the JSONL tail
+> parse (**HP‑4** / **HP‑5**).
 
 *End of report.*
 

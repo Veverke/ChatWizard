@@ -2784,7 +2784,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
             const summaries = index.getAllSummaries();
             const sessions = summaries
                 .map(s => index.get(s.id))
-                .filter((s): s is NonNullable<typeof s> => s !== null);
+                .filter((s): s is Session => s !== null && s !== undefined);
             if (sessions.length === 0) {
                 void vscode.window.showInformationMessage('No sessions found to generate digest.');
                 return;
@@ -4156,7 +4156,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
                     canSelectFolders: true, canSelectFiles: false, openLabel: 'Select Obsidian vault folder',
                 });
                 if (!uri?.[0]) { return; }
-                const sessions = index.getAllSummaries().map(s => index.get(s.id)).filter((s): s is NonNullable<typeof s> => s !== null);
+                const sessions = index.getAllSummaries().map(s => index.get(s.id)).filter((s): s is Session => s !== null && s !== undefined);
                 const exporter = new ObsidianExporter();
                 const result = await exporter.export(sessions, { targetDir: uri[0].fsPath, overwrite: false }, async (id) => {
                     return await sidecarStore.get(id) ?? undefined;
@@ -4176,7 +4176,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
                 }
                 const databaseId = await vscode.window.showInputBox({ prompt: 'Enter Notion database ID' });
                 if (!databaseId) { return; }
-                const sessions = index.getAllSummaries().map(s => index.get(s.id)).filter((s): s is NonNullable<typeof s> => s !== null);
+                const sessions = index.getAllSummaries().map(s => index.get(s.id)).filter((s): s is Session => s !== null && s !== undefined);
                 const exporter = new NotionExporter();
                 void vscode.window.showInformationMessage(`Exporting ${sessions.length} sessions to Notion…`);
                 const result = await exporter.export(sessions, { databaseId, apiKey });

@@ -8,7 +8,7 @@ import {
     HeatMapCell, WorkBurst, WeekTerms, TimelineStats,
 } from './timelineFeatures';
 import { cwThemeCss, cwInteractiveJs } from '../webview/cwTheme';
-import { SessionSource } from '../types/index';
+import { Session, SessionSource } from '../types/index';
 
 export interface TimelineFilter {
     source?: SessionSource; // filter by source
@@ -128,8 +128,8 @@ export class TimelineViewProvider implements vscode.WebviewViewProvider {
 
     private _rebuildCache(): void {
         const sessions = this._index.getAllSummaries()
-            .map(s => this._index.get(s.id)!)
-            .filter(Boolean);
+            .map(s => this._index.get(s.id))
+            .filter((s): s is Session => s !== undefined);
 
         this._allEntries = buildTimeline(sessions);
 

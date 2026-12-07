@@ -2,6 +2,7 @@
 
 import * as vscode from 'vscode';
 import { SessionIndex } from '../index/sessionIndex';
+import { Session } from '../types/index';
 import { computeAnalytics, AnalyticsData } from './analyticsEngine';
 import { countTokens } from './tokenCounter';
 import { cwThemeCss, cwInteractiveJs } from '../webview/cwTheme';
@@ -69,8 +70,8 @@ export class AnalyticsPanel {
     static build(index: SessionIndex): AnalyticsData {
         const allSummaries = index.getAllSummaries();
         const allSessions = allSummaries
-            .map(s => index.get(s.id)!)
-            .filter(s => s !== null);
+            .map(s => index.get(s.id))
+            .filter((s): s is Session => s !== undefined);
         // Pass summaries so computeAnalytics can use pre-computed token counts (Item 6)
         return computeAnalytics(allSessions, countTokens, allSummaries);
     }
