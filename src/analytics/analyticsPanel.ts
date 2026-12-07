@@ -2,21 +2,23 @@
 
 import * as vscode from 'vscode';
 import { SessionIndex } from '../index/sessionIndex';
-import { Session } from '../types/index';
-import { computeAnalytics, AnalyticsData } from './analyticsEngine';
-import { countTokens } from './tokenCounter';
+import { AnalyticsData } from './analyticsEngine';
+import { AnalyticsService, analyticsServiceFor } from './analyticsService';
 import { cwThemeCss, cwInteractiveJs } from '../webview/cwTheme';
 
 export class AnalyticsPanel {
     private static _panel: vscode.WebviewPanel | undefined;
+    /** The shared aggregate this panel reads (audit HP‑4); resolved per index when omitted. */
+    private static _service: AnalyticsService | undefined;
 
-    static show(context: vscode.ExtensionContext, index: SessionIndex): void {
+    static show(context: vscode.ExtensionContext, index: SessionIndex, service?: AnalyticsService): void {
+        if (service) { AnalyticsPanel._service = service; }
         if (AnalyticsPanel._panel) {
             AnalyticsPanel._panel.reveal(vscode.ViewColumn.One);
             // Panel already has shell HTML — just push new data
             void AnalyticsPanel._panel.webview.postMessage({
                 type: 'update',
-                data: AnalyticsPanel.build(index),
+                data: AnalyticsPanel.build(index, service),
             });
             return;
         }
@@ -41,7 +43,7 @@ export class AnalyticsPanel {
                     if (AnalyticsPanel._panel) {
                         void AnalyticsPanel._panel.webview.postMessage({
                             type: 'update',
-                            data: AnalyticsPanel.build(index),
+                            data: AnalyticsPanel.build(index, AnalyticsPanel._service),
                         });
                     }
                 });
@@ -59,21 +61,24 @@ export class AnalyticsPanel {
         }, null, context.subscriptions);
     }
 
-    static refresh(index: SessionIndex): void {
+    static refresh(index: SessionIndex, service?: AnalyticsService): void {
         if (!AnalyticsPanel._panel) { return; }
         void AnalyticsPanel._panel.webview.postMessage({
             type: 'update',
-            data: AnalyticsPanel.build(index),
+            data: AnalyticsPanel.build(index, service ?? AnalyticsPanel._service),
         });
     }
 
-    static build(index: SessionIndex): AnalyticsData {
-        const allSummaries = index.getAllSummaries();
-        const allSessions = allSummaries
-            .map(s => index.get(s.id))
-            .filter((s): s is Session => s !== undefined);
-        // Pass summaries so computeAnalytics can use pre-computed token counts (Item 6)
-        return computeAnalytics(allSessions, countTokens, allSummaries);
+    /**
+     * The dashboard payload, read from the shared aggregate (audit HP‑4).
+     *
+     * This used to hydrate **every** session body and re-aggregate the lot on
+     * every index change, in every surface. The counts now come from the
+     * service's summary-derived rows (identical numbers, no bodies) and are
+     * computed at most once per change, however many surfaces ask.
+     */
+    static build(index: SessionIndex, service?: AnalyticsService): AnalyticsData {
+        return (service ?? AnalyticsPanel._service ?? analyticsServiceFor(index)).getAnalytics();
     }
 
     private static _escapeHtml(text: string): string {

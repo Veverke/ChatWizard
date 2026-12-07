@@ -69,22 +69,46 @@ const STOP_WORDS = new Set([
 ]);
 
 /**
- * Compute analytics from full sessions.
+ * One session's contribution to the shared roll-ups (audit HP‑4).
+ *
+ * Every field the count-based aggregation needs is already known without the
+ * conversation: `SessionIndex` pre-computes counts *and* token estimates per
+ * session (`toSummary()`), and the two bucket keys (`workspaceKey`, `source`)
+ * come from the same summary. That is what lets `AnalyticsService` answer the
+ * dashboard without hydrating a single message body.
+ */
+export interface SessionMetricEntry {
+    /** The per-session metrics. */
+    metric: SessionMetrics;
+    /** `workspacePath ?? workspaceId` — the key `projectActivity` groups by. */
+    workspaceKey: string;
+    /** The session's source — the key `sessionCountsBySource` counts. */
+    source: SessionSource;
+}
+
+/**
+ * `AnalyticsData` minus the one field that genuinely needs message content —
+ * the content-free part several surfaces can share (audit HP‑4).
+ */
+export type AnalyticsRollup = Omit<AnalyticsData, 'topTerms'>;
+
+/**
+ * Per-session metrics, one per session, in input order.
  * When `summaries` are provided the pre-computed token counts are used (Item 6),
  * avoiding a full re-tokenization on every refresh.
  */
-export function computeAnalytics(
+export function buildSessionMetrics(
     sessions: Session[],
     countTokens: CountTokensFn,
     summaries?: SessionSummary[]
-): AnalyticsData {
+): SessionMetrics[] {
     // Build a lookup so we can use pre-computed token counts in O(1) per session.
     const summaryMap = new Map<string, SessionSummary>();
     if (summaries) {
         for (const s of summaries) { summaryMap.set(s.id, s); }
     }
 
-    const allMetrics: SessionMetrics[] = sessions.map(session => {
+    return sessions.map(session => {
         const cached = summaryMap.get(session.id);
         let userMessageCount = 0;
         let assistantMessageCount = 0;
@@ -124,7 +148,18 @@ export function computeAnalytics(
             totalTokens: userTokens + assistantTokens,
         };
     });
+}
 
+/**
+ * The shared, content-free aggregation (audit HP‑4): totals, per-day and
+ * per-project roll-ups, per-source counts and the two "longest" tables.
+ *
+ * Entries are consumed **in input order**, because the order decides ties —
+ * `projectActivity` and the `longest*` tables keep the caller's ordering for
+ * equal values. `computeAnalytics()` feeds it the ordered session list, and
+ * `AnalyticsService` feeds it the index order, so both report the same rows.
+ */
+export function aggregateSessionMetrics(entries: SessionMetricEntry[]): AnalyticsRollup {
     let totalPrompts = 0;
     let totalResponses = 0;
     let totalUserTokens = 0;
@@ -134,21 +169,21 @@ export function computeAnalytics(
         cursor: 0, windsurf: 0, aider: 0, antigravity: 0,
     };
 
-    for (const m of allMetrics) {
+    for (const { metric: m } of entries) {
         totalPrompts += m.userMessageCount;
         totalResponses += m.assistantMessageCount;
         totalUserTokens += m.userTokens;
         totalAssistantTokens += m.assistantTokens;
     }
-    for (const s of sessions) {
-        sessionCountsBySource[s.source] = (sessionCountsBySource[s.source] || 0) + 1;
+    for (const { source } of entries) {
+        sessionCountsBySource[source] = (sessionCountsBySource[source] || 0) + 1;
     }
 
     const totalTokens = totalUserTokens + totalAssistantTokens;
 
     // daily activity
     const dailyMap = new Map<string, DailyActivity>();
-    for (const m of allMetrics) {
+    for (const { metric: m } of entries) {
         const date = m.updatedAt.slice(0, 10);
         let entry = dailyMap.get(date);
         if (!entry) {
@@ -163,10 +198,7 @@ export function computeAnalytics(
 
     // project activity
     const projectMap = new Map<string, ProjectActivity>();
-    for (let i = 0; i < sessions.length; i++) {
-        const session = sessions[i];
-        const m = allMetrics[i];
-        const key = session.workspacePath ?? session.workspaceId;
+    for (const { metric: m, workspaceKey: key } of entries) {
         let entry = projectMap.get(key);
         if (!entry) {
             entry = { workspacePath: key, sessionCount: 0, promptCount: 0, tokenCount: 0 };
@@ -178,24 +210,7 @@ export function computeAnalytics(
     }
     const projectActivity = [...projectMap.values()].sort((a, b) => b.tokenCount - a.tokenCount);
 
-    // top terms
-    const termFreq = new Map<string, number>();
-    for (const session of sessions) {
-        for (const msg of session.messages) {
-            if (msg.role !== 'user') { continue; }
-            const words = msg.content.split(/\s+/).filter(Boolean);
-            for (const raw of words) {
-                const word = raw.toLowerCase().replace(/[^a-z0-9]/g, '');
-                if (word.length < 3) { continue; }
-                if (STOP_WORDS.has(word)) { continue; }
-                termFreq.set(word, (termFreq.get(word) ?? 0) + 1);
-            }
-        }
-    }
-    const topTerms = [...termFreq.entries()]
-        .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
-        .slice(0, 20)
-        .map(([term, count]) => ({ term, count }));
+    const allMetrics = entries.map(e => e.metric);
 
     const longestByMessages = [...allMetrics]
         .sort((a, b) => b.totalMessageCount - a.totalMessageCount)
@@ -219,7 +234,7 @@ export function computeAnalytics(
     }
 
     return {
-        totalSessions: sessions.length,
+        totalSessions: entries.length,
         totalPrompts,
         totalResponses,
         totalUserTokens,
@@ -228,11 +243,59 @@ export function computeAnalytics(
         sessionCountsBySource,
         dailyActivity,
         projectActivity,
-        topTerms,
         longestByMessages,
         longestByTokens,
         oldestDate,
         newestDate,
         timeSpanDays,
     };
+}
+
+/**
+ * The "most used words in your prompts" table.
+ *
+ * This is the only analytics figure that needs message *content*, which is why
+ * it is a separate function: `AnalyticsService` computes it once per index
+ * change (and only when a surface actually asks for the dashboard), while every
+ * count above is answered from summaries alone. It takes an `Iterable` so the
+ * caller can stream bodies through the index's LRU window instead of
+ * materialising the whole history first.
+ */
+export function computeTopTerms(sessions: Iterable<Session>): TopTerm[] {
+    const termFreq = new Map<string, number>();
+    for (const session of sessions) {
+        for (const msg of session.messages) {
+            if (msg.role !== 'user') { continue; }
+            const words = msg.content.split(/\s+/).filter(Boolean);
+            for (const raw of words) {
+                const word = raw.toLowerCase().replace(/[^a-z0-9]/g, '');
+                if (word.length < 3) { continue; }
+                if (STOP_WORDS.has(word)) { continue; }
+                termFreq.set(word, (termFreq.get(word) ?? 0) + 1);
+            }
+        }
+    }
+    return [...termFreq.entries()]
+        .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+        .slice(0, 20)
+        .map(([term, count]) => ({ term, count }));
+}
+
+/**
+ * Compute analytics from full sessions.
+ * When `summaries` are provided the pre-computed token counts are used (Item 6),
+ * avoiding a full re-tokenization on every refresh.
+ */
+export function computeAnalytics(
+    sessions: Session[],
+    countTokens: CountTokensFn,
+    summaries?: SessionSummary[]
+): AnalyticsData {
+    const metrics = buildSessionMetrics(sessions, countTokens, summaries);
+    const entries: SessionMetricEntry[] = sessions.map((session, i) => ({
+        metric: metrics[i],
+        workspaceKey: session.workspacePath ?? session.workspaceId,
+        source: session.source,
+    }));
+    return { ...aggregateSessionMetrics(entries), topTerms: computeTopTerms(sessions) };
 }

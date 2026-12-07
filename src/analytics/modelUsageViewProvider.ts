@@ -2,7 +2,7 @@
 
 import * as vscode from 'vscode';
 import { SessionIndex } from '../index/sessionIndex';
-import { computeModelUsage } from './modelUsageEngine';
+import { AnalyticsService, analyticsServiceFor } from './analyticsService';
 import { cwThemeCss } from '../webview/cwTheme';
 import { SessionWebviewPanel } from '../views/sessionWebviewPanel';
 
@@ -23,11 +23,15 @@ export class ModelUsageViewProvider implements vscode.WebviewViewProvider {
     private _view?: vscode.WebviewView;
     private _dateRange: { from: Date; to: Date } = defaultDateRange();
     private _refreshTimer: ReturnType<typeof setTimeout> | null = null;
+    /** Shared aggregate (audit HP‑4) — Model Usage reads what Analytics reads. */
+    private readonly _analytics: AnalyticsService;
 
     constructor(
         private readonly _context: vscode.ExtensionContext,
-        private readonly _index: SessionIndex
+        private readonly _index: SessionIndex,
+        service?: AnalyticsService
     ) {
+        this._analytics = service ?? analyticsServiceFor(_index);
         // Subscribe to index changes and debounce refresh at 500ms
         const listener = _index.addTypedChangeListener(() => {
             this._scheduleRefresh();
@@ -83,8 +87,10 @@ export class ModelUsageViewProvider implements vscode.WebviewViewProvider {
     }
 
     private _sendUpdate(view: vscode.WebviewView): void {
-        const summaries = this._index.getAllSummaries();
-        const data = computeModelUsage(summaries, this._dateRange.from, this._dateRange.to);
+        // Reads the shared, memoized aggregate (audit HP‑4): every summary is
+        // already in the index, so this never touches a message body, and a
+        // refresh with nothing changed re-posts the same cached result.
+        const data = this._analytics.getModelUsage(this._dateRange.from, this._dateRange.to);
         void view.webview.postMessage({
             type: 'update',
             data,

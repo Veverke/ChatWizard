@@ -7,10 +7,11 @@
 CPU-profile that pointed at a synchronous hot path (`provideCodeLenses → sessionMentionsFile →
 normalisePath → fs.realpathSync`). That fix landed; this document widens the lens to the whole codebase.
 
-**Fix status (updated 7 Dec 2026):** four findings are **closed** in code — **HP‑1** (the P0 this
+**Fix status (updated 7 Dec 2026):** five findings are **closed** in code — **HP‑1** (the P0 this
 report opens with), **HP‑3**, **MOD‑2** (folded into HP‑1 exactly as the remediation plan
-recommended) and **HP‑2** (the memory cliff). They are marked **✅ FIXED** in every table below and in
-their own sections; see [§ Fixes applied](#fixes-applied-post-audit) for the implementation, the
+recommended), **HP‑2** (the memory cliff) and **HP‑4** (the per-provider aggregate rebuild). They
+are marked **✅ FIXED** in every table below and in their own sections; see
+[§ Fixes applied](#fixes-applied-post-audit) for the implementation, the
 behaviour that was deliberately preserved, and the tests that now guard it. All scores are the
 **audit‑time** scores and are intentionally left unchanged so the original prioritisation stays
 comparable.
@@ -43,6 +44,35 @@ severity: **H** = high (large / multi‑file refactor), **M** = moderate, **L** 
 Mitigations already present are explicitly credited so scores are not inflated (see
 *"What's already done well"*).
 
+**Where the user feels it** (added column in every findings table — the fixes table carries the
+mirror‑image **Workflow it unblocks** column) = the day‑to‑day workflow in which the cost actually
+lands: the surface that gets slow, the click/keypress that triggers the work, the moment the user
+notices. For **MOD** findings it names the **maintainer** workflow, because that is who pays a
+maintainability debt (same reasoning as the Impact note above — see the Q&A note on MOD‑1). Rows
+marked **✅ FIXED** keep their original workflow listed so the audit stays reproducible; what changed is
+recorded in [§ Fixes applied](#fixes-applied-post-audit).
+
+**Backward compatibility** (second added column, in every findings table) answers one question per
+finding: *would the fix touch something a user or an external consumer already depends on — and if the
+item is already **✅ FIXED**, was that consideration actually taken?* The compatibility surfaces of this
+extension are:
+- **(a) the SQLite cache already on disk** — `chatwizard-cache.db` at `CACHE_SCHEMA_VERSION` 7, the
+  per‑row `sessions.parse_version` withholding, and the file can be **shared** across windows/IDEs via
+  `chatwizard.sharedCacheDir`;
+- **(b) user‑owned artefacts** — `chatwizard-metadata.json` sidecars (titles, tags, bookmarks,
+  annotations, action items), the archive JSON, folders, removed turns, and exported
+  Markdown/Obsidian/Notion output;
+- **(c) the public extension surface** — the 72 `chatwizard.*` command ids, the 67 contributed
+  **settings keys** (including the still‑contributed but dormant `chatwizard.cloudSync.*`), view ids,
+  `activationEvents`, `engines.vscode ^1.85` and the `*.vsix` layout;
+- **(d) external contracts** — the MCP tool names/input schemas, the localhost REST API + bearer‑token
+  flow (consumers configure `mcp.json` by hand);
+- **(e) the source files themselves** — nothing Chat Wizard does may mutate another tool's session file.
+
+A cell reading **None** means the change is internal: no persisted byte, id, setting or contract moves.
+Cells for open findings name the consideration still to be handled; cells for **✅ FIXED** findings end
+with **Taken** (how it was handled) or **Not taken** (a deliberate, documented trade‑off).
+
 ---
 
 ## Fixes applied (post-audit)
@@ -50,18 +80,46 @@ Mitigations already present are explicitly credited so scores are not inflated (
 > **Status legend:** **✅ FIXED** = remediated in code and covered by regression tests. Every score
 > in this document remains the **audit-time** score, so the original prioritisation stays comparable.
 
-| ID | Applied fix | Where | Regression coverage |
-|---|---|---|---|
-| **HP‑1** | File-history matching is a precomputed inverted index (`path key → sessionIds[]`) built in the same pass as the summary cache and invalidated with it. `SessionIndex.getSummariesForFile(normalisedPath)` answers a lookup in **O(path depth + matches)** instead of O(sessions × paths). The matching tiers are delegated to `candidateFileKeys()` / `queryFileKeys()`, so the index cannot drift from the matchers. | `src/index/sessionIndex.ts` (`_buildFileHistoryIndex()`, `_fileHistory()`, `getSummariesForFile()`), `src/utils/pathNormaliser.ts` | `test/unit/sessionIndexFileHistory.test.ts` (19 tests), `test/e2e/fileHistorySurfaces.e2e.test.ts` (12 tests), plus the unchanged #110 suite `test/e2e/fileHistoryCodeLens.test.ts` |
-| **MOD‑2** | The four duplicated loops are gone — the CodeLens, the status-bar item, the File History panel and the `chatwizard_sessions_for_file` MCP tool all call the one shared query. | `src/ui/fileHistoryCodeLens.ts`, `src/ui/fileHistoryStatusBar.ts`, `src/views/fileHistoryPanel.ts`, `src/mcp/tools/sessionsForFileTool.ts` | same e2e suite; its *"every surface agrees with the shared index"* test fails the build if any one surface drifts |
-| **HP‑3** | The status bar no longer walks all summaries on every editor switch: it uses the HP‑1 index and short-circuits when the same file still resolves to the same count. | `src/ui/fileHistoryStatusBar.ts` (`refresh()`) | `test/e2e/fileHistorySurfaces.e2e.test.ts` → *"follows the active editor … never a stale count"* |
-| **HP‑2** | The index keeps a **summary per session** plus a bounded **LRU window of full bodies**, and re-hydrates a body from the SQLite cache when a surface opens it. The warm start streams the cache in chunks and hands over summaries only; single-session writes patch the summary cache in place instead of dropping every derived cache. | `src/index/sessionIndex.ts` (`SessionHead`, `setBodyLoader()`, `setResidentBodyBudget()`, `markPersisted()`, `get()`, `batchUpsert(…, { retainBodies: false })`, `_applyToSummaryCache()`), `src/cache/cacheManager.ts` (`getSession()`, chunked `loadAll()`), `src/cache/cacheIntegration.ts` (`loadIntoIndex()` wires the loader + budget, `ingestSessions()` marks persisted) | `test/e2e/sessionIndexBodyBudget.e2e.test.ts` (13 tests) — real `CacheIntegration` + real SQLite cache: zero resident bodies after the restore, exact re-hydration, bounded window, never-dropped unpersisted bodies, content listings intact, patched summary cache; plus the unchanged `test/unit/{sessionIndex,cacheManager,cacheManager.removedTurns,cacheMessageBlocks}.test.ts` and `test/e2e/{sessionIndex,codeBlockCache,analyticsCache,sessionRetention}.test.ts` suites |
+| ID | Applied fix | Workflow it unblocks | Where | Regression coverage |
+|---|---|---|---|---|
+| **HP‑1** | File-history matching is a precomputed inverted index (`path key → sessionIds[]`) built in the same pass as the summary cache and invalidated with it. `SessionIndex.getSummariesForFile(normalisedPath)` answers a lookup in **O(path depth + matches)** instead of O(sessions × paths). The matching tiers are delegated to `candidateFileKeys()` / `queryFileKeys()`, so the index cannot drift from the matchers. | **Browsing/editing code in a repo with thousands of chats**: the CodeLens and the status bar answer from an index instead of scanning the whole history per opened file and per tab switch (the #110 workflow) | `src/index/sessionIndex.ts` (`_buildFileHistoryIndex()`, `_fileHistory()`, `getSummariesForFile()`), `src/utils/pathNormaliser.ts` | `test/unit/sessionIndexFileHistory.test.ts` (19 tests), `test/e2e/fileHistorySurfaces.e2e.test.ts` (12 tests), plus the unchanged #110 suite `test/e2e/fileHistoryCodeLens.test.ts` |
+| **MOD‑2** | The four duplicated loops are gone — the CodeLens, the status-bar item, the File History panel and the `chatwizard_sessions_for_file` MCP tool all call the one shared query. | **Maintainers changing "which sessions count as touching a file"** — once, in one place, instead of four times (the duplication that let #110 survive in three of the copies) | `src/ui/fileHistoryCodeLens.ts`, `src/ui/fileHistoryStatusBar.ts`, `src/views/fileHistoryPanel.ts`, `src/mcp/tools/sessionsForFileTool.ts` | same e2e suite; its *"every surface agrees with the shared index"* test fails the build if any one surface drifts |
+| **HP‑3** | The status bar no longer walks all summaries on every editor switch: it uses the HP‑1 index and short-circuits when the same file still resolves to the same count. | **Tab/editor switching on a large history** — the status-bar count no longer re-scans every session on each switch | `src/ui/fileHistoryStatusBar.ts` (`refresh()`) | `test/e2e/fileHistorySurfaces.e2e.test.ts` → *"follows the active editor … never a stale count"* |
+| **HP‑4** | The aggregates are computed **once, lazily, in one place**: `AnalyticsService` mirrors the index's retention-filtered/custom-titled summary list as content-free rows (counts + the pre-computed token estimates), patches one row per `upsert`/`remove`, and rebuilds the shared roll-ups at most once per data version. The Analytics tab, the Analytics view and Model Usage all read that one result; model usage is memoized per (data version, date window). The aggregation itself was extracted out of `computeAnalytics()` (`aggregateSessionMetrics()`), so both paths report identical numbers. | **Opening Analytics / Model Usage right after a rescan or import** — one pass answers every surface instead of each rebuilding its own full aggregation over body-hydrated history, and a closed panel costs nothing | `src/analytics/analyticsService.ts` (new), `src/analytics/analyticsEngine.ts` (`aggregateSessionMetrics()`, `buildSessionMetrics()`, `computeTopTerms()`), `src/analytics/{analyticsPanel,analyticsViewProvider,modelUsageViewProvider}.ts`, `src/index/sessionIndex.ts` (`isWithinRetention()`, `retentionDays`), `src/extension.ts` | `test/e2e/analyticsAggregate.e2e.test.ts` (18 tests) — parity with `computeAnalytics()`/`computeModelUsage()` field for field, incremental `upsert`/`remove`/`batch`/retention/`clear` agreeing with the engine, one aggregation per burst of 30 changes, a live append patching the mirror with **zero** rebuilds, and **zero** body hydrations for the counts; plus the unchanged `analyticsEngine`, `analyticsCache`, `modelUsageEngine`, `modelUsageViewProvider`, `webviewRefresh` and `integration/analytics` suites |
+| **HP‑2** | The index keeps a **summary per session** plus a bounded **LRU window of full bodies**, and re-hydrates a body from the SQLite cache when a surface opens it. The warm start streams the cache in chunks and hands over summaries only; single-session writes patch the summary cache in place instead of dropping every derived cache. | **Reloading after a year of history** (the heap stays flat instead of holding every conversation) and **every live-chat append** (only the touched summary is patched — the tree, analytics and status bar are not rebuilt in lockstep) | `src/index/sessionIndex.ts` (`SessionHead`, `setBodyLoader()`, `setResidentBodyBudget()`, `markPersisted()`, `get()`, `batchUpsert(…, { retainBodies: false })`, `_applyToSummaryCache()`), `src/cache/cacheManager.ts` (`getSession()`, chunked `loadAll()`), `src/cache/cacheIntegration.ts` (`loadIntoIndex()` wires the loader + budget, `ingestSessions()` marks persisted) | `test/e2e/sessionIndexBodyBudget.e2e.test.ts` (13 tests) — real `CacheIntegration` + real SQLite cache: zero resident bodies after the restore, exact re-hydration, bounded window, never-dropped unpersisted bodies, content listings intact, patched summary cache; plus the unchanged `test/unit/{sessionIndex,cacheManager,cacheManager.removedTurns,cacheMessageBlocks}.test.ts` and `test/e2e/{sessionIndex,codeBlockCache,analyticsCache,sessionRetention}.test.ts` suites |
 
 **Behaviour deliberately preserved.** The fix changes *how* the question is answered, not *what* the
 answer is: `importantFiles` / Chronicle `importantFiles` stay **exact-only** (`sessionTouchesFile`
 never fuzzy-matched), sidecar entity paths keep all three tiers (exact → case-sensitive path suffix →
 case-insensitive basename), results stay `updatedAt`-descending with sidecar custom titles, and the
 retention window still applies.
+
+**Backward compatibility of the applied fixes — all taken, nothing to migrate.**
+- **HP‑1 / MOD‑2** — user-visible matching, ordering, retention and titles are byte-identical to the
+  loops they replace; no persisted artefact, setting, command id or contract changes.
+- **HP‑3** — the status-bar value is the same and still hides at 0; only the work behind it changed.
+- **HP‑4** — the numbers are **unchanged**, and not merely re-checked: the aggregation the service
+  reads is the same code the panel used to run (`aggregateSessionMetrics()`, extracted from
+  `computeAnalytics()`), fed the same `updatedAt`-ordered session set, so totals, per-day/per-project
+  roll-ups, per-source counts (including the 8 pre-seeded zeros), the "longest" tables and the
+  token estimates are identical — and Model Usage still calls `computeModelUsage()` over the same
+  ordered summary list. Nothing is persisted, no schema/setting/contract moves, and each panel still
+  refreshes on the events it already listened for. **One deliberate difference:** a session whose
+  body can no longer be re-hydrated used to be dropped from the dashboard's totals (the old code
+  filtered `get()`'s `undefined`); it is now counted, because every count comes from the summary.
+  That makes Analytics agree with the Sessions tree, and the only price is that such a session
+  contributes no `topTerms` words.
+- **HP‑2** — **no schema bump and no column added** (`CACHE_SCHEMA_VERSION` stays 7), so an existing
+  `chatwizard-cache.db` — including one shared through `chatwizard.sharedCacheDir` by another
+  window/IDE — restores exactly as before and the per-row `parse_version` withholding still decides
+  what is restored. Installations **without a usable cache** (`chatwizard.enablePersistentCache:
+  false`, Cursor/Windsurf where better-sqlite3 is skipped) keep the previous full-memory behaviour
+  because a body is only ever dropped once a loader exists *and* the row is persisted; archive-only
+  sessions are never evictable. `SessionIndex.get()` stayed **synchronous and identity-preserving**,
+  so the ~30 call sites (reader, tree, analytics, MCP tools, REST API) required no change.
+- **Known trade-off (deliberate, not a defect):** on a cold start — an empty cache, or the first run
+  after a parse-version bump — the sessions are parsed anyway, so that one pass still holds full
+  bodies; subsequent starts and every live append stay inside the window.
 
 **Recommendations not applied, and why.**
 - HP‑1's *"scope the provider to the session's workspace before scanning"* — unnecessary once the
@@ -72,40 +130,44 @@ retention window still applies.
 
 **What this does *not* fix.** The *recurrence* axis of the memory finding is gone — nothing is
 resident that cannot be reloaded — but the **derived listings** that genuinely need message content
-(`getAllPrompts()`, `getAllCodeBlocks()`, `search()`) still materialise their result (prompts, code
-blocks) and pay one cache read per session while building it. That is the price of the feature, not a
-leak; the aggregates themselves are next (see HP‑4 / HP‑5 in the remediation plan).
+(`getAllPrompts()`, `getAllCodeBlocks()`, `search()`, and now the one content figure left in the
+dashboards, `topTerms`) still materialise their result (prompts, code blocks, words) and pay one
+cache read per session while building it. That is the price of the feature, not a leak. The Timeline
+and Knowledge-Base views are the same kind of consumer: they render message text (the timeline card's
+first prompt, the KB's titles), so their rebuild still streams bodies through the HP‑2 window — what
+HP‑4 removed from them is the *duplicated* count aggregation, not the content they display. The next
+scalability work is HP‑5 (parse only the JSONL tail on append).
 
 ---
 
 ## Top risks at a glance (sorted by score)
 
-| # | ID | Area | Finding | Sev | Score | Effort |
-|---|----|------|---------|-----|-------|--------|
-| 1 | HP‑1 ✅ | Scalability | File‑history CodeLens/status work is **O(sessions × paths) per opened file** (residual after #110 fix) — **✅ FIXED**, see [§ Fixes applied](#fixes-applied-post-audit) | **P0** | 20 | M |
-| 2 | MOD‑1 | Maintainability | `extension.ts` is a **4,199‑LOC god module** registering **72 commands** + all wiring | **P0** | 20 | H |
-| 3 | HP‑2 ✅ | Scalability | **Entire session history kept in memory** (`Map<id, Session>` with full messages + code blocks); caches invalidated on every write — **✅ FIXED** (summaries + bounded body window, lazy re-hydration) | P1 | 16 | H |
-| 4 | MOD‑2 ✅ | Maintainability | File‑history matching logic **duplicated across 4 files** (the #110 bug existed in all 4 copies) — **✅ FIXED** (folded into HP‑1) | P1 | 16 | M |
-| 5 | HP‑3 ✅ | Scalability | `FileHistoryStatusBar` rebuilds over **all summaries on every active‑editor switch** — **✅ FIXED** (index + same‑count guard) | P1 | 15 | L |
-| 6 | HP‑4 | Scalability | Multiple providers do a **full O(N) recompute per index change** (analytics, timeline, tree) | P1 | 12 | H |
-| 7 | HP‑5 | Scalability | Watcher **re‑parses the entire session file on append** (JSONL grows during live chat) | P1 | 12 | M |
-| 8 | SEC‑1 | Security | Webview CSP allows **remote script from `cdn.jsdelivr.net` + `'unsafe-inline'`** | P1 | 12 | M |
-| 9 | SEC‑2 | Security | Webviews `innerHTML` **session‑derived content**; escaping helpers duplicated → XSS amplifier | P1 | 12 | H |
-| 10 | MOD‑3 | Maintainability | Several **1,000–2,900 LOC modules** (webview, watcher, tree, panels) | P1 | 12 | H |
-| 11 | HP‑6 | Scalability | Semantic indexer **embeds every session on CPU (ONNX)** on first run | P2 | 9 | L |
-| 12 | MOD‑4 | Maintainability | `_escapeHtml` re‑implemented in **6 separate files** | P2 | 9 | L |
-| 13 | MOD‑7 | Maintainability | **No DI / modules import `vscode` directly**; dual caches (in‑mem + SQLite) | P2 | 9 | H |
-| 14 | SEC‑3 | Security | "Run in Terminal" executes **untrusted captured command text** with no confirmation | P2 | 8 | L |
-| 15 | MOD‑5 | Maintainability | `getSidecarMeta()` called **3× per tree item** in hot map loops | P2 | 8 | L |
-| 16 | HP‑7 | Scalability | `getSummariesBySource/Workspace` **uncached** O(N log N) each call | P2 | 6 | L |
-| 17 | SEC‑4 | Security | External CLI launch via **`cmd.exe /c` with prompt as arg** (Windows) — injection surface | P2 | 6 | L |
-| 18 | MOD‑6 | Maintainability | **Dormant `CloudSyncManager` (~728 LOC)** — zero external references | P2 | 6 | L |
-| 19 | HP‑8 | Scalability | Several always‑on timers (analytics tick, 20 s status pulse) | P3 | 4 | L |
-| 20 | SEC‑5 | Security | Cloud‑sync egress module (encrypted) — currently **unwired** | P3 | 4 | L |
-| 21 | SEC‑6 | Security | Notion export sends session data to cloud (user‑initiated) | P3 | 4 | L |
-| 22 | SEC‑7 | Security | FTS delete uses **string‑interpolated SQL** (quote‑escaped only) | P3 | 4 | L |
-| 23 | SEC‑8 | Security | `JSON.parse` of untrusted session files without prototype‑pollution guard | P3 | 4 | L |
-| 24 | MOD‑8 | Maintainability | Mixed `console.log` (19) vs structured logger | P3 | 4 | L |
+| # | ID | Area | Finding | Where the user feels it | Backward compatibility | Sev | Score | Effort |
+|---|----|------|---------|-------------------------|------------------------|-----|-------|--------|
+| 1 | HP‑1 ✅ | Scalability | File‑history CodeLens/status work is **O(sessions × paths) per opened file** (residual after #110 fix) — **✅ FIXED**, see [§ Fixes applied](#fixes-applied-post-audit) | **Browsing/editing any file**: every CodeLens refresh per open, plus the status bar on **every** tab switch — the freeze #110 reported, worst in a repo with thousands of chats | **Yes** — matching is user‑visible: a changed tier would silently drop sessions from the CodeLens/panel of files users have open, and the answer must keep `updatedAt` order, the retention window and sidecar titles. **Taken**: keys produced by the same `candidateFileKeys`/`queryFileKeys` tiers (exact‑only `importantFiles`), no cache/settings/contract change; guarded by the 19 unit + 12 e2e tests | **P0** | 20 | M |
+| 2 | MOD‑1 | Maintainability | `extension.ts` is a **4,199‑LOC god module** registering **72 commands** + all wiring | **Maintainers, every release**: two parallel features editing registration collide in one file; review and onboarding of any feature starts in the god module | **Yes** — the split must keep every **command id, view id, settings key and `activationEvents` entry** identical (users' keybindings, tasks, `launch.json` and `mcp.json` reference `chatwizard.*`). Nothing persisted changes; no schema/data migration needed | **P0** | 20 | H |
+| 3 | HP‑2 ✅ | Scalability | **Entire session history kept in memory** (`Map<id, Session>` with full messages + code blocks); caches invalidated on every write — **✅ FIXED** (summaries + bounded body window, lazy re‑hydration) | **Reload after a year of history** (whole history resident for the session) and **every live-chat append** (all panels re-aggregated at once); also the steady climb of the extension-host heap in Task Manager | **Yes, three surfaces** — (a) **existing caches** must restore exactly as before (`CACHE_SCHEMA_VERSION` 7, per‑row `parse_version` withholding, `sharedCacheDir` shared by several windows); (b) installs **without a usable cache** (`chatwizard.enablePersistentCache: false`, Cursor/Windsurf where better‑sqlite3 is skipped, archive‑only sessions) must not lose bodies; (c) `get()` is called synchronously by ~30 sites, some relying on object identity. **Taken**: no schema/column/format change (v7 rows restore identically, the parse‑version guard still runs first), bodies are retained whenever no loader is installed and evicted only after the row is persisted, `get()` stayed synchronous and identity‑preserving — the unchanged `cacheManager`, `archiveWorkflow`, `sessionWebviewPanel` and `sessionIndex` suites cover those paths | P1 | 16 | H |
+| 4 | MOD‑2 ✅ | Maintainability | File‑history matching logic **duplicated across 4 files** (the #110 bug existed in all 4 copies) — **✅ FIXED** (folded into HP‑1) | **Maintainers fixing the next file-history bug**: the same fix had to be applied four times — which is how #110 survived in three of the four copies | **Yes** — the four surfaces must keep answering identically (order, custom titles, retention), or the CodeLens, status bar, panel and MCP tool disagree in front of the user. **Taken**: one shared query for all four, with the *"every surface agrees with the shared index"* e2e test failing the build on any drift | P1 | 16 | M |
+| 5 | HP‑3 ✅ | Scalability | `FileHistoryStatusBar` rebuilds over **all summaries on every active‑editor switch** — **✅ FIXED** (index + same‑count guard) | **Tab/editor switching** on a large history: a full scan per switch, felt as a laggy status bar while navigating code | **Yes** — the item text users read (count, and hidden at 0) must not change or go stale. **Taken**: the same value now comes from the HP‑1 index, and the same‑file/same‑count short‑circuit is guarded by *"never a stale count"* | P1 | 15 | L |
+| 6 | HP‑4 ✅ | Scalability | Multiple providers did a **full O(N) recompute per index change** (analytics, timeline, tree) — **✅ FIXED** (one incremental aggregate, shared; body-free counts) | **Right after a rescan/import or a large batch**: opening Analytics, Timeline, Knowledge Base or the Sessions tree — each rebuilt its full aggregation on the same change | **Yes (semantics, not format)** — the numbers users compare across releases (totals, per‑model/per‑day roll‑ups, token estimates) must stay identical, and each panel must still refresh on the events it already listens for. **Taken**: the aggregation is the panel's own code, extracted into `aggregateSessionMetrics()` and fed the same ordered summary set; `computeModelUsage()` is still the engine and still gets the same list; no persisted artefact. One deliberate difference: an un-reloadable session now counts (it used to be dropped), so the dashboard agrees with the tree | P1 | 12 | H |
+| 7 | HP‑5 | Scalability | Watcher **re‑parses the entire session file on append** (JSONL grows during live chat) | **Long live chats** (Copilot agent, Cline, Claude): each append re-reads the whole file, so the extension gets slower the longer the chat runs | **Yes** — touches `parse_state` (would add tail offsets, and existing rows carry none) and the append‑only assumption: files can be truncated or rewritten in place, and non‑append sources have no tail. Needs an offset/length mismatch → full re‑parse fallback, plus a `CACHE_SCHEMA_VERSION` bump if the table shape changes (users re‑parse once, nothing is lost) | P1 | 12 | M |
+| 8 | SEC‑1 | Security | Webview CSP allows **remote script from `cdn.jsdelivr.net` + `'unsafe-inline'`** | **Opening Analytics / Model Usage / Knowledge Base**: the dashboard fetches and executes third‑party script — fails outright on an offline/air‑gapped machine, and executes whatever a compromised CDN serves | **Yes** — CSP is a runtime contract for three existing webviews: a nonce‑based policy must stay within `engines.vscode ^1.85` (`webview.cspSource`), keep the panels working **offline** (no CDN), and the bundled Chart.js inflates the `.vsix`. No persisted data or public id changes | P1 | 12 | M |
+| 9 | SEC‑2 | Security | Webviews `innerHTML` **session‑derived content**; escaping helpers duplicated → XSS amplifier | **Reading a chat from an untrusted source** (shared machine, synced folder, imported history): a crafted title, prompt or code block is rendered as HTML inside a scriptable webview | **Yes** — the shared escaper must keep **exported artefacts** (`sessionHtmlExporter`, Obsidian/Notion output) rendering as they do today, and must keep text‑escaping vs attribute‑escaping distinct; a stricter escaper that over‑escapes would visibly change existing exports | P1 | 12 | H |
+| 10 | MOD‑3 | Maintainability | Several **1,000–2,900 LOC modules** (webview, watcher, tree, panels) | **Maintainers adding a webview feature or a new source**: the change lands in a 1–3k‑line file with no seam to unit-test | **None externally** — internal decomposition; the only constraint is that the modules' current exports keep resolving (they are imported directly by `extension.ts` and the e2e suites) | P1 | 12 | H |
+| 11 | HP‑6 | Scalability | Semantic indexer **embeds every session on CPU (ONNX)** on first run | **First enablement of semantic search** on a large history: minutes of CPU, fan noise/battery drain, "not ready" until the backfill finishes | **Yes** — the persisted `semantic-embeddings.bin` (magic bytes + version + dimensions) must keep loading after any backfill cap, and the model/location settings (`semanticModelPath`, `semanticModelMirror`) must stay pinned to the stored dimensions; a cap must not mark un‑embedded sessions as indexed | P2 | 9 | L |
+| 12 | MOD‑4 | Maintainability | `_escapeHtml` re‑implemented in **6 separate files** | **Maintainers closing an XSS report or adding a panel**: six escaping helpers to audit and keep in sync | **Yes** — same consideration as SEC‑2: collapsing six escapers into one changes produced HTML/Markdown, so exported files and every panel must render equivalently (and the two escapers that handle attributes must keep doing so) | P2 | 9 | L |
+| 13 | MOD‑7 | Maintainability | **No DI / modules import `vscode` directly**; dual caches (in‑mem + SQLite) | **Maintainers writing a unit test or refactor**: importing a service drags in the whole extension host, and in‑memory/SQLite drift surfaces as stale counts after a write | **None externally** — but the real hazard is **(b) artefacts vs the two cache layers**: after ports/DI, the in‑memory index and SQLite must still converge (today the HP‑2 body loader is the single re‑hydration path). No id, setting or file format moves | P2 | 9 | H |
+| 14 | SEC‑3 | Security | "Run in Terminal" executes **untrusted captured command text** with no confirmation | **Terminal Commands view → ▶ Run in Terminal** on a command captured from a chat the user did not author — one click re‑executes it | **Yes** — a confirmation modal makes a previously silent one‑click action **interactive**: anyone driving `chatwizard.execCommands.runInTerminal` from a keybinding, macro or automation would now block on a prompt. Needs an explicit opt‑out (setting) or a documented non‑modal path for trusted sources | P2 | 8 | L |
+| 15 | MOD‑5 | Maintainability | `getSidecarMeta()` called **3× per tree item** in hot map loops | **Scrolling/expanding the Sessions tree** with many chats: three map lookups per item per refresh, felt as sluggish tree paint | **None** — pure lookup caching; tree labels, order and sidecar values are unchanged | P2 | 8 | L |
+| 16 | HP‑7 | Scalability | `getSummariesBySource/Workspace` **uncached** O(N log N) each call | **Grouping the Sessions tree by source/workspace** or refreshing analytics on a large history — the grouping is recomputed on every refresh | **Yes (semantics)** — the derived summaries must match what `toSummary()` produced field for field (`userTokens`/`assistantTokens`, `interrupted`, `archived`), because tree grouping and analytics read them; no persisted artefact | P2 | 6 | L |
+| 17 | SEC‑4 | Security | External CLI launch via **`cmd.exe /c` with prompt as arg** (Windows) — injection surface | **Prompt‑analysis commands on Windows**: a session‑derived prompt is re‑parsed by `cmd.exe` as an argument list | **Yes** — dropping `cmd.exe` changes **PATH/shim resolution** for the `agent` CLI on Windows (`.cmd`/`.bat` shims need handling) and how the prompt reaches the process (stdin/temp file); users whose setup relies on shell‑expanded arguments would see different behaviour, so it needs a documented fallback | P2 | 6 | L |
+| 18 | MOD‑6 | Maintainability | **Dormant `CloudSyncManager` (~728 LOC)** — zero external references | **Maintainers/reviewers today** (dead, security‑sensitive code to read and re‑review); **every user** if it is ever wired without a dirty‑check | **Yes** — `chatwizard.cloudSync.enabled` and `chatwizard.cloudSync.type` are **already contributed settings**, so they sit in users' `settings.json` even though the manager never ran: retiring the module must keep the keys as documented no‑ops (VS Code tolerates unknown keys, but silently ignoring a setting the user set is worse). No persisted cloud data exists to migrate | P2 | 6 | L |
+| 19 | HP‑8 | Scalability | Several always‑on timers (analytics tick, 20 s status pulse) | **Idle IDE, all day**: the status bar redraws every 20 s and the analytics tick keeps the host awake even when Chat Wizard is not on screen | **None** — timers write nothing; pausing them on hide/unfocus only changes the (in)visible status‑bar text | P3 | 4 | L |
+| 20 | SEC‑5 | Security | Cloud‑sync egress module (encrypted) — currently **unwired** | **Nobody today** (unwired); if enabled as written, session metadata + an encrypted DB copy leaves the machine every 5 minutes | **Yes, if ever wired** — must be **opt‑in** (the `chatwizard.cloudSync.*` keys already exist and must not become "on because present"), must not upload a pre‑existing DB without a dirty‑check, and the restore path must still read older Gist/S3/Azure payloads. Today nothing is uploaded and no envelope format is in the wild | P3 | 4 | L |
+| 21 | SEC‑6 | Security | Notion export sends session data to cloud (user‑initiated) | **Export to Notion**: the user knowingly sends chat content to a third party — it should stay explicit and documented | **Yes** — the Notion API version and the created database schema are an **external contract**: databases created by earlier exports must keep accepting updates from later ones | P3 | 4 | L |
+| 22 | SEC‑7 | Security | FTS delete uses **string‑interpolated SQL** (quote‑escaped only) | **Removing/rescanning a chat whose id carries quotes** — theoretical (single quotes are escaped), but it is raw SQL next to prepared statements | **None user‑visible** — same SQL semantics for the same input; the change must not drop or rebuild the existing `messages_fts` rows (a rebuild would make search results vanish until the next re‑parse) | P3 | 4 | L |
+| 23 | SEC‑8 | Security | `JSON.parse` of untrusted session files without prototype‑pollution guard | **Opening a hand‑edited/imported session or metadata file** that carries `__proto__` keys — only exploitable where that input is deep‑merged | **Yes** — session files are AI transcripts, so `constructor`/`__proto__` may legitimately appear as **data**; a guard must be non‑destructive (sanitise the target object, never reject or rewrite the file) or it would hide existing chats | P3 | 4 | L |
+| 24 | MOD‑8 | Maintainability | Mixed `console.log` (19) vs structured logger | **Filing or triaging a bug report**: those 19 lines never reach the *Chat Wizard* output channel, so users cannot self‑diagnose and reports lose detail | **Yes (support workflow)** — moving 19 `console.log` lines to the output channel changes **where users look** when asked for logs and what the redaction/level filters do to those messages; the same information must stay reachable at the default level | P3 | 4 | L |
 
 > **Effort** is independent of severity: **H** = large/multi‑file refactor, **M** = moderate,
 > **L** = localized (hours). A high‑severity item can be cheap to fix (e.g. HP‑3 = L) and vice‑versa.
@@ -117,16 +179,16 @@ leak; the aggregates themselves are next (see HP‑4 / HP‑5 in the remediation
 > "Hot path" = code that runs frequently (per file, per keystroke, per index change) and whose
 > cost grows with the user's data. These are the findings that will generate the next #110.
 
-| ID | Finding | Sev | Score | Effort |
-|----|---------|-----|-------|--------|
-| HP‑1 ✅ | CodeLens/status file‑history work is O(sessions × sidecarPaths) per opened file — **✅ FIXED** | **P0** | 20 | M |
-| HP‑2 ✅ | Full history retained in memory; caches invalidated on every write — **✅ FIXED** | P1 | 16 | H |
-| HP‑3 ✅ | Status bar rebuilds over all summaries on every editor switch — **✅ FIXED** | P1 | 15 | L |
-| HP‑4 | Per‑provider full O(N) recompute on each index change | P1 | 12 | H |
-| HP‑5 | Watcher re‑parses whole session file on append | P1 | 12 | M |
-| HP‑6 | Semantic indexer embeds every session on CPU (first run) | P2 | 9 | L |
-| HP‑7 | `getSummariesBySource/Workspace` uncached O(N log N) | P2 | 6 | L |
-| HP‑8 | Always‑on timers (analytics tick, 20 s pulse) | P3 | 4 | L |
+| ID | Finding | Where the user feels it | Backward compatibility | Sev | Score | Effort |
+|----|---------|-------------------------|------------------------|-----|-------|--------|
+| HP‑1 ✅ | CodeLens/status file‑history work is O(sessions × sidecarPaths) per opened file — **✅ FIXED** | **Any opened file** (CodeLens refresh) and **every tab switch** (status bar) — the #110 freeze | **Yes** — same matching tiers, ordering, retention and sidecar titles, or sessions drop out of files users have open. **Taken**: index keys built by the matchers' own `candidateFileKeys`/`queryFileKeys`; no persisted change | **P0** | 20 | M |
+| HP‑2 ✅ | Full history retained in memory; caches invalidated on every write — **✅ FIXED** | **Reload with a long history** (whole history resident) + **every live‑chat append** (all panels re‑aggregated) | **Yes** — existing v7 caches, cache‑disabled installs (`enablePersistentCache: false`, Cursor/Windsurf), archive‑only sessions and synchronous `get()` identity. **Taken**: no schema/format change, bodies retained without a loader and evicted only once persisted, parse‑version guard unchanged | P1 | 16 | H |
+| HP‑3 ✅ | Status bar rebuilds over all summaries on every editor switch — **✅ FIXED** | **Tab/editor switching** on a large history — a laggy status bar while navigating code | **Yes** — the displayed count (and hidden‑at‑0) must not change or go stale. **Taken**: same value from the index + same‑file/same‑count guard | P1 | 15 | L |
+| HP‑4 ✅ | Per‑provider full O(N) recompute on each index change — **✅ FIXED** (one incremental aggregate, shared by analytics + model usage) | **Opening Analytics / Model Usage right after a rescan or import** — one pass answers every surface, and a closed panel costs nothing | **Yes (semantics)** — totals, roll‑ups and token estimates users compare across releases must stay identical, and panels must still refresh on the same events. **Taken**: `aggregateSessionMetrics()` is the panel's own code, extracted and fed the same ordered summaries; `computeModelUsage()` unchanged over the same list | P1 | 12 | H |
+| HP‑5 | Watcher re‑parses whole session file on append | **Long live chats** (Copilot agent, Cline, Claude) — the extension slows down as the JSONL grows | **Yes** — `parse_state` gains tail offsets that existing rows lack, and files can be truncated/rewritten; needs mismatch → full re‑parse, and a schema bump if the table changes | P1 | 12 | M |
+| HP‑6 | Semantic indexer embeds every session on CPU (first run) | **First semantic search** on a big history — minutes of CPU, fan noise/battery drain | **Yes** — `semantic-embeddings.bin` (magic/version/dims) must keep loading, and settings stay pinned to the stored dimensions; a cap must not mark un‑embedded sessions as indexed | P2 | 9 | L |
+| HP‑7 | `getSummariesBySource/Workspace` uncached O(N log N) | **Sessions tree grouped by source/workspace** and analytics refreshes on a large history | **Yes (semantics)** — derived summaries must match `toSummary()` field for field (`*Tokens`, `interrupted`, `archived`) | P2 | 6 | L |
+| HP‑8 | Always‑on timers (analytics tick, 20 s pulse) | **Idle IDE, all day** — needless status‑bar redraw and wakeups with the view hidden | **None** — nothing persisted; only the (in)visible status text changes | P3 | 4 | L |
 
 ### HP‑1 — File‑history matching is O(sessions × paths) per file  · P0 · 20 · ✅ FIXED
 **Evidence**
@@ -236,7 +298,7 @@ nor the status-bar item. Debouncing was skipped as unnecessary — see
 `test/e2e/fileHistorySurfaces.e2e.test.ts` → *"follows the active editor: 2 sessions → 1 session →
 hidden, never a stale count"*.
 
-### HP‑4 — Full O(N) recompute per index change across providers  · P1 · 12
+### HP‑4 — Full O(N) recompute per index change across providers  · P1 · 12 · ✅ FIXED
 **Evidence:** `modelUsageViewProvider.ts:32` (rebuild on every typed change, debounced 500 ms),
 `timelineViewProvider.ts:129-198` (`_rebuildCache` + `getAllSummaries`), `kbViewProvider.ts:179/226/
 458/505`, `sessionTreeProvider.ts:683-697` (debounced 100 ms but still re‑sorts/filters the whole
@@ -248,6 +310,38 @@ its full aggregation.
 
 **Recommendation:** compute shared aggregates (counts, per‑model/per‑day roll‑ups) **once** in an
 `AnalyticsService`, updated incrementally by typed events; panels read the cached result.
+
+**Status — ✅ FIXED (Dec 2026).** Implemented as recommended, for the count/token roll‑ups (the
+part the finding names — “counts, per‑model/per‑day roll‑ups”):
+- `src/analytics/analyticsService.ts` (`AnalyticsService`, memoized per index by
+  `analyticsServiceFor()`) mirrors `getAllSummaries()` as **content‑free rows** — the message counts
+  *and* the token estimates the index already pre‑computes, plus the two bucket keys — and keeps that
+  mirror in step with the **typed** event stream: one row patched per `upsert`, one dropped per
+  `remove`, and only a `batch`/`clear`/retention/sidecar reload falls back to re‑mirroring the
+  index's own (retention‑filtered, custom‑titled, `updatedAt`‑ordered) list.
+- The roll‑ups are derived **lazily, at most once per data version**: thirty changes between two
+  reads cost one `aggregateSessionMetrics()` pass, a repeat read costs none, and a closed panel costs
+  nothing at all. Model usage is memoized per (data version, date window), so a visibility toggle or
+  a second reader is free.
+- The aggregation was **extracted, not re‑implemented**: `computeAnalytics()` is now
+  `buildSessionMetrics()` → `aggregateSessionMetrics()` → `computeTopTerms()`, and the service feeds
+  the same `aggregateSessionMetrics()` from its rows — which is what makes “identical numbers” a
+  property of the code rather than a promise in a comment. Model Usage still calls
+  `computeModelUsage()` on the same ordered summary list.
+- The one content‑derived figure, `topTerms`, streams bodies through `index.get()` (the HP‑2 LRU
+  window) and is cached per data version too; every count around it needs no body at all, so a
+  session the cache can no longer rebuild still contributes to the totals instead of silently
+  disappearing (the old code dropped `get()`'s `undefined`).
+- The Timeline and KB views remain **content** consumers — they render message text — so HP‑4
+  removed their duplicated *count* aggregation, not the bodies they display; that is the same
+  documented price HP‑2 carries for `getAllPrompts()`/`getAllCodeBlocks()`.
+- Guards: `test/e2e/analyticsAggregate.e2e.test.ts` (18) — parity with the engines field for field,
+  every incremental path (`upsert`, live append, `remove`, `batch`, retention, `clear`, tied
+  `updatedAt`) agreeing with the engine over the index as it is, one aggregation per burst of 30
+  changes, a live append patching the mirror with **zero** row rebuilds, **zero** body hydrations for
+  the counts, and the real panel + Model Usage view reading the one shared instance.
+  `analyticsEngine`, `analyticsCache`, `modelUsageEngine`, `modelUsageViewProvider`,
+  `webviewRefresh` and `integration/analytics` still pass unchanged.
 
 ### HP‑5 — Watcher re‑parses the whole file on append  · P1 · 12
 **Evidence:** `src/watcher/fileWatcher.ts` registers ~12 source watchers (`:195-473`); change events
@@ -284,16 +378,16 @@ cosmetic churn. **Recommendation:** pause timers when the view is hidden / windo
 
 ## B. Security (2.2)
 
-| ID | Finding | Sev | Score | Effort |
-|----|---------|-----|-------|--------|
-| SEC‑1 | Webview CSP allows remote CDN script + `'unsafe-inline'` | P1 | 12 | M |
-| SEC‑2 | `innerHTML` of session‑derived content + duplicated escaping → XSS | P1 | 12 | H |
-| SEC‑3 | "Run in Terminal" executes untrusted captured command text | P2 | 8 | L |
-| SEC‑4 | External CLI launch via `cmd.exe /c` with prompt as arg | P2 | 6 | L |
-| SEC‑5 | Cloud‑sync egress module (encrypted) — currently unwired | P3 | 4 | L |
-| SEC‑6 | Notion export sends session data to cloud (user‑initiated) | P3 | 4 | L |
-| SEC‑7 | FTS delete uses string‑interpolated SQL | P3 | 4 | L |
-| SEC‑8 | `JSON.parse` of untrusted files without prototype‑pollution guard | P3 | 4 | L |
+| ID | Finding | Where the user feels it | Backward compatibility | Sev | Score | Effort |
+|----|---------|-------------------------|------------------------|-----|-------|--------|
+| SEC‑1 | Webview CSP allows remote CDN script + `'unsafe-inline'` | **Opening Analytics / Model Usage / Knowledge Base** — the dashboard pulls and runs third‑party script; blank dashboard offline, compromised CDN code online | **Yes** — nonce CSP must work on `engines.vscode ^1.85` (`webview.cspSource`) and keep the panels functional **offline**; bundling Chart.js grows the `.vsix`. No user data or public id changes | P1 | 12 | M |
+| SEC‑2 | `innerHTML` of session‑derived content + duplicated escaping → XSS | **Reading a chat from an untrusted source** (shared machine, synced folder, imported history) — crafted title/prompt/code rendered as HTML | **Yes** — exported artefacts (HTML/Markdown/Obsidian/Notion) must keep rendering as today; text vs attribute escaping must stay distinct | P1 | 12 | H |
+| SEC‑3 | "Run in Terminal" executes untrusted captured command text | **▶ Run in Terminal** in the Commands view, on a command captured from a chat the user did not author | **Yes** — adding a confirmation turns a silent action into an **interactive** one for anyone driving `chatwizard.execCommands.runInTerminal` from a keybinding/macro; needs an opt‑out | P2 | 8 | L |
+| SEC‑4 | External CLI launch via `cmd.exe /c` with prompt as arg | **Prompt‑analysis commands on Windows** — a session‑derived prompt is re‑parsed as a `cmd.exe` argument list | **Yes** — dropping `cmd.exe` changes PATH/`.cmd`‑shim resolution and how the prompt is passed (stdin/temp file); needs a documented fallback | P2 | 6 | L |
+| SEC‑5 | Cloud‑sync egress module (encrypted) — currently unwired | **Nobody today**; if enabled as written, metadata + an encrypted DB copy leaves the machine every 5 min | **Yes, if wired** — must stay opt‑in despite the existing `chatwizard.cloudSync.*` keys, must not upload a pre‑existing DB without a dirty‑check, and must read older envelopes. Nothing is in the wild today | P3 | 4 | L |
+| SEC‑6 | Notion export sends session data to cloud (user‑initiated) | **Export to Notion** — chat content is sent to a third party on user action (must stay explicit) | **Yes** — Notion API version + created database schema are an external contract; older exported databases must keep accepting updates | P3 | 4 | L |
+| SEC‑7 | FTS delete uses string‑interpolated SQL | **Removing/rescanning a chat whose id carries quotes** — theoretical, but raw SQL next to prepared statements | **None user‑visible** — identical SQL semantics; must not drop/rebuild existing `messages_fts` rows | P3 | 4 | L |
+| SEC‑8 | `JSON.parse` of untrusted files without prototype‑pollution guard | **Opening a hand‑edited/imported session or metadata file** with `__proto__` keys, where that input is deep‑merged | **Yes** — transcripts may legitimately carry `__proto__`/`constructor` as data, so the guard must be non‑destructive, never rejecting or rewriting a file | P3 | 4 | L |
 
 ### SEC‑1 — Webview CSP allows remote script + inline script  · P1 · 12
 **Evidence:** `analyticsPanel.ts:92`, `kbDashboardPanel.ts:291`, `modelUsageViewProvider.ts:104`:
@@ -385,16 +479,16 @@ targets or a schema validator at trust boundaries.
 
 ## C. Modularity, SOLID & Maintainability (2.3)
 
-| ID | Finding | Sev | Score | Effort |
-|----|---------|-----|-------|--------|
-| MOD‑1 | `extension.ts` god module — 4,199 LOC, 72 commands, all wiring | **P0** | 20 | H |
-| MOD‑2 ✅ | File‑history matching duplicated across 4 files (#110 lived in all 4) — **✅ FIXED** | P1 | 16 | M |
-| MOD‑3 | Several 1,000–2,900 LOC modules | P1 | 12 | H |
-| MOD‑4 | `_escapeHtml` duplicated in 6 files | P2 | 9 | L |
-| MOD‑7 | No DI; modules import `vscode` directly; dual caches | P2 | 9 | H |
-| MOD‑5 | `getSidecarMeta()` called 3× per tree item | P2 | 8 | L |
-| MOD‑6 | Dormant `CloudSyncManager` (~728 LOC, 0 refs) | P2 | 6 | L |
-| MOD‑8 | Mixed `console.log` (19) vs structured logger | P3 | 4 | L |
+| ID | Finding | Where the user feels it | Backward compatibility | Sev | Score | Effort |
+|----|---------|-------------------------|------------------------|-----|-------|--------|
+| MOD‑1 | `extension.ts` god module — 4,199 LOC, 72 commands, all wiring | **Maintainers, every release**: parallel features collide in one file; every new command/view edits the god module and its activation logic | **Yes** — the split must preserve every command id, view id, settings key and `activationEvents` entry (keybindings, tasks, `launch.json` and `mcp.json` all reference `chatwizard.*`); nothing persisted moves | **P0** | 20 | H |
+| MOD‑2 ✅ | File‑history matching duplicated across 4 files (#110 lived in all 4) — **✅ FIXED** | **Maintainers fixing the next file‑history bug** — the same change had to land four times | **Yes** — the four surfaces must stay identical in results or they disagree in front of the user. **Taken**: one shared query + the cross‑surface agreement test | P1 | 16 | M |
+| MOD‑3 | Several 1,000–2,900 LOC modules | **Maintainers adding a webview feature or a new source** — no seam to test; the change is a surgical edit in a huge file | **None externally** — internal decomposition; existing exports must keep resolving for `extension.ts` and the e2e suites | P1 | 12 | H |
+| MOD‑4 | `_escapeHtml` duplicated in 6 files | **Maintainers answering an XSS report** — six helpers to audit, fix and keep in sync | **Yes** — one shared escaper must reproduce today's output for exports and panels, keeping the attribute vs text variants distinct | P2 | 9 | L |
+| MOD‑7 | No DI; modules import `vscode` directly; dual caches | **Maintainers writing tests/refactors** — pure logic cannot be tested without the host, and the two cache layers can drift | **None externally** — but in‑memory vs SQLite convergence must survive the refactor (the HP‑2 body loader is now the single re‑hydration path) | P2 | 9 | H |
+| MOD‑5 | `getSidecarMeta()` called 3× per tree item | **Scrolling/expanding the Sessions tree** with many chats — extra lookups per item per refresh | **None** — identical tree content; lookup caching only | P2 | 8 | L |
+| MOD‑6 | Dormant `CloudSyncManager` (~728 LOC, 0 refs) | **Reviewers/maintainers today** — 728 lines of security‑sensitive code to reason about on every audit | **Yes** — `chatwizard.cloudSync.enabled`/`.type` are already contributed settings sitting in users' profiles: retire them as documented no‑ops; no cloud data exists to migrate | P2 | 6 | L |
+| MOD‑8 | Mixed `console.log` (19) vs structured logger | **Filing/triaging a bug report** — those lines never reach the *Chat Wizard* channel the user is told to check | **Yes (support workflow)** — the same messages must stay visible at the default level after moving to the output channel | P3 | 4 | L |
 
 ### MOD‑1 — `extension.ts` god module  · P0 · 20 · Effort H
 > **No direct end‑user impact.** MOD‑1 is a *maintainability* finding — users feel nothing from it at
@@ -520,8 +614,10 @@ delete or move behind a clearly‑documented, opt‑in feature flag with tests.
    `upsert`/`remove`; see [§ Fixes applied](#fixes-applied-post-audit).
 5. **HP‑3/HP‑4/HP‑5 (P1):** add a shared, incrementally‑updated analytics aggregate; guard the status
    bar; parse only the JSONL tail on append.
-   **◐ PARTIAL (Dec 2026)** — the status‑bar guard landed with HP‑3 (index + same‑count short‑circuit);
-   the shared analytics aggregate (HP‑4) and the JSONL tail parse (HP‑5) remain open.
+   **◐ PARTIAL (Dec 2026)** — the status‑bar guard landed with HP‑3 (index + same‑count short‑circuit)
+   and the shared aggregate landed with HP‑4 (`AnalyticsService`: one incremental, body‑free
+   aggregation read by the Analytics tab, the Analytics view and Model Usage); the JSONL tail parse
+   (HP‑5) remains open.
 6. **SEC‑3/SEC‑4 (P2):** confirmation modal for "Run in Terminal"; stop shelling through `cmd.exe` for
    the agent CLI.
 7. **MOD‑3/MOD‑6/MOD‑8 (P2/P3):** decompose the oversized modules, delete/flag the dormant cloud sync,
@@ -553,8 +649,8 @@ the cost model. Findings cite exact `file:line` so each is independently verifia
 | **P2 – Medium** | 8 | HP‑6, HP‑7, SEC‑3, SEC‑4, MOD‑4, MOD‑5, MOD‑6, MOD‑7 |
 | **P3 – Low** | 6 | HP‑8, SEC‑5, SEC‑6, SEC‑7, SEC‑8, MOD‑8 |
 
-**Closed since the audit:** 4 — **HP‑1** (P0), **MOD‑2** (P1), **HP‑3** (P1) and **HP‑2** (P1). The
-remaining P0 is **MOD‑1** alone. *(Distribution above is the audit-time snapshot.)*
+**Closed since the audit:** 5 — **HP‑1** (P0), **MOD‑2** (P1), **HP‑3** (P1), **HP‑2** (P1) and
+**HP‑4** (P1). The remaining P0 is **MOD‑1** alone. *(Distribution above is the audit-time snapshot.)*
 
 **Overall health:** the extension is **functionally rich and thoughtfully hardened in places**
 (symlink/ReDoS/MCP/encryption), but its **growth has outpaced its structure**: a 4,200‑line activation
@@ -567,10 +663,13 @@ that will keep compounding if left.
 > and the one that would have produced the next #110 — is **closed** (HP‑1, with MOD‑2 folded in and
 > HP‑3's status‑bar guard along for the ride), and so is **HP‑2**: the in‑memory data model no longer
 > keeps the entire history resident, it keeps a summary per chat plus a bounded window of open
-> conversations and re‑reads a body from the SQLite cache when a surface asks for it. See
+> conversations and re‑reads a body from the SQLite cache when a surface asks for it. **HP‑4** is
+> closed as well: the dashboards no longer re‑derive their counts from a body‑hydrated copy of the
+> history — one `AnalyticsService` keeps an incrementally patched, content‑free mirror of the
+> summaries and computes the shared roll‑ups at most once per change, for every surface. See
 > [§ Fixes applied](#fixes-applied-post-audit). Of the two P0s, only the `extension.ts` god module
-> (**MOD‑1**) is still open; the next scalability work is the shared aggregates and the JSONL tail
-> parse (**HP‑4** / **HP‑5**).
+> (**MOD‑1**) is still open; the remaining scalability work is the JSONL tail parse (**HP‑5**).
 
 *End of report.*
+
 

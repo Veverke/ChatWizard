@@ -3,6 +3,7 @@
 import * as vscode from 'vscode';
 import { SessionIndex } from '../index/sessionIndex';
 import { AnalyticsPanel } from './analyticsPanel';
+import { AnalyticsService, analyticsServiceFor } from './analyticsService';
 
 /**
  * Provides the Analytics Dashboard as a sidebar WebviewView tab in the Chat Wizard panel.
@@ -12,8 +13,12 @@ export class AnalyticsViewProvider implements vscode.WebviewViewProvider {
 
     private _view?: vscode.WebviewView;
     private _refreshTimer: ReturnType<typeof setTimeout> | null = null;
+    /** Shared aggregate (audit HP‑4) — the same instance the editor tab reads. */
+    private readonly _analytics: AnalyticsService;
 
-    constructor(private readonly _index: SessionIndex) {}
+    constructor(private readonly _index: SessionIndex, service?: AnalyticsService) {
+        this._analytics = service ?? analyticsServiceFor(_index);
+    }
 
     resolveWebviewView(
         webviewView: vscode.WebviewView,
@@ -56,7 +61,7 @@ export class AnalyticsViewProvider implements vscode.WebviewViewProvider {
             if (this._view?.visible) {
                 void this._view.webview.postMessage({
                     type: 'update',
-                    data: AnalyticsPanel.build(this._index),
+                    data: AnalyticsPanel.build(this._index, this._analytics),
                 });
             }
         });

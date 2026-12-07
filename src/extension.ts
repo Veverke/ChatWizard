@@ -42,6 +42,7 @@ import { PromptLibraryViewProvider } from './prompts/promptLibraryViewProvider';
 import { AnalyticsPanel } from './analytics/analyticsPanel';
 import { AnalyticsViewProvider } from './analytics/analyticsViewProvider';
 import { ModelUsageViewProvider } from './analytics/modelUsageViewProvider';
+import { analyticsServiceFor } from './analytics/analyticsService';
 import { TimelineViewProvider } from './timeline/timelineViewProvider';
 import { KbViewProvider } from './analytics/kbViewProvider';
 import { KbStore } from './analytics/kbStore';
@@ -650,12 +651,19 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
         vscode.window.registerWebviewViewProvider(PromptLibraryViewProvider.viewType, promptLibraryViewProvider)
     );
 
-    const analyticsViewProvider = new AnalyticsViewProvider(index);
+    // One shared analytics aggregate for every surface that reports counts or
+    // roll-ups (audit HP‑4). Created up front so the editor tab, the side-bar
+    // view and Model Usage read the same pass instead of re-aggregating the
+    // whole history each — the aggregate itself is computed lazily, per change.
+    const analyticsService = analyticsServiceFor(index);
+    context.subscriptions.push({ dispose: () => analyticsService.dispose() });
+
+    const analyticsViewProvider = new AnalyticsViewProvider(index, analyticsService);
     context.subscriptions.push(
         vscode.window.registerWebviewViewProvider(AnalyticsViewProvider.viewType, analyticsViewProvider)
     );
 
-    const modelUsageViewProvider = new ModelUsageViewProvider(context, index);
+    const modelUsageViewProvider = new ModelUsageViewProvider(context, index, analyticsService);
     context.subscriptions.push(
         vscode.window.registerWebviewViewProvider(ModelUsageViewProvider.viewType, modelUsageViewProvider)
     );
@@ -921,10 +929,10 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
                 webviewPanel.onDidDispose(() => { /* VS Code handles cleanup */ }, null, context.subscriptions);
                 webviewPanel.webview.onDidReceiveMessage((msg: { type: string }) => {
                     if (msg.type === 'ready') {
-                        void webviewPanel.webview.postMessage({ type: 'update', data: AnalyticsPanel.build(index) });
+                        void webviewPanel.webview.postMessage({ type: 'update', data: AnalyticsPanel.build(index, analyticsService) });
                     }
                 }, undefined, context.subscriptions);
-                void webviewPanel.webview.postMessage({ type: 'update', data: AnalyticsPanel.build(index) });
+                void webviewPanel.webview.postMessage({ type: 'update', data: AnalyticsPanel.build(index, analyticsService) });
             }
         })
     );
@@ -987,7 +995,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 
     // Refresh Analytics panel (editor tab) and sidebar view when index changes
     const analyticsListener = index.addChangeListener(() => {
-        AnalyticsPanel.refresh(index);
+        AnalyticsPanel.refresh(index, analyticsService);
         analyticsViewProvider.refresh();
     });
     context.subscriptions.push(analyticsListener);
@@ -2768,7 +2776,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 
     context.subscriptions.push(
         vscode.commands.registerCommand('chatwizard.showAnalytics', () => {
-            AnalyticsPanel.show(context, index);
+            AnalyticsPanel.show(context, index, analyticsService);
         })
     );
 

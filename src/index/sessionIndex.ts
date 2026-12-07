@@ -263,6 +263,21 @@ export class SessionIndex {
         return !isNaN(sessionTime) && sessionTime >= cutoff;
     }
 
+    /** The active retention window, in days (0 = no limit). */
+    get retentionDays(): number { return this._retentionDays; }
+
+    /**
+     * Whether a session with that `updatedAt` is visible under the current
+     * retention window — i.e. whether `getAllSummaries()` includes it.
+     *
+     * Public so consumers that maintain their own incremental mirror of the
+     * summary list (audit HP‑4: `AnalyticsService`) can decide on a single
+     * `upsert` exactly the way the summary cache does, without re-reading it.
+     */
+    isWithinRetention(updatedAt: string): boolean {
+        return this._isWithinRetention(updatedAt);
+    }
+
     /** Monotonically-increasing counter — incremented on every upsert, remove, or batchUpsert. */
     get version(): number { return this._version; }
 
