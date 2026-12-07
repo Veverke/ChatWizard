@@ -1,6 +1,7 @@
 // src/index/sessionIndex.ts
 
 import { Session, SessionSummary, Prompt, SessionSource, IndexedCodeBlock, ChronicleData, SessionMetadata } from '../types/index';
+import { candidateFileKeys, queryFileKeys } from '../utils/pathNormaliser';
 import type { SidecarMetadataStore } from './sidecarMetadataStore';
 
 export type SessionIndexEvent =
@@ -92,6 +93,21 @@ export class SessionIndex {
     private _summaryCache: SessionSummary[] | null = null;
     /** Session file paths, built on demand by `getAllFilePaths()`. */
     private _filePathCache: Set<string> | null = null;
+    /**
+     * File-history lookup (HP-1): path key → session ids.
+     *
+     * The CodeLens, the status-bar item, the file-history panel and the MCP tool
+     * all ask "which sessions touched this file?" on every file open and every
+     * tab switch. Answering that by walking every session × every path is
+     * O(sessions × paths) per ask, which grows with the user's whole history;
+     * this inverted index turns the same question into a handful of map lookups.
+     *
+     * Built from the same (retention-filtered) session set as `_summaryCache`
+     * and invalidated with the other derived caches.
+     */
+    private _fileHistoryIndex: Map<string, string[]> | null = null;
+    /** id → summary of the current cache, so file-history results cost O(matches). */
+    private _summaryById: Map<string, SessionSummary> | null = null;
     /** Preloaded sidecar metadata — set by `setSidecarCache()` after async load */
     private _sidecarCache: Map<string, SessionMetadata> | null = null;
     private _sidecarStore: SidecarMetadataStore | null = null;
@@ -182,6 +198,9 @@ export class SessionIndex {
         const meta = await this._sidecarStore.get(sessionId);
         if (meta && this._sidecarCache) {
             this._sidecarCache.set(sessionId, meta);
+            // Entity file paths feed the file-history index — drop it so the next
+            // lookup rebuilds with the fresh paths (summaries are unaffected).
+            this._fileHistoryIndex = null;
         }
     }
 
@@ -214,6 +233,8 @@ export class SessionIndex {
         this._promptCache = null;
         this._summaryCache = null;
         this._filePathCache = null;
+        this._fileHistoryIndex = null;
+        this._summaryById = null;
     }
 
     /** Add or replace a session by id. */
@@ -300,16 +321,78 @@ export class SessionIndex {
         }
     }
 
-    /** Build (or rebuild) the sorted summary cache from current sessions. */
+    /**
+     * Build (or rebuild) the sorted summary cache and the file-history index
+     * from the current (retention-filtered) session set.
+     */
     private _buildSummaryCache(): void {
-        this._summaryCache = Array.from(this.sessions.values())
-            .filter(s => this._isWithinRetention(s.updatedAt))
-            .map(s => {
-                const summary = toSummary(s);
-                const custom = this._sidecarCache?.get(s.id)?.customTitle;
-                return custom ? { ...summary, title: custom } : summary;
-            })
-            .sort(byUpdatedAtDesc);
+        const visible = Array.from(this.sessions.values())
+            .filter(s => this._isWithinRetention(s.updatedAt));
+
+        const byId = new Map<string, SessionSummary>();
+        const summaries: SessionSummary[] = [];
+        for (const session of visible) {
+            const summary = toSummary(session);
+            const custom = this._sidecarCache?.get(session.id)?.customTitle;
+            const effective = custom ? { ...summary, title: custom } : summary;
+            byId.set(effective.id, effective);
+            summaries.push(effective);
+        }
+        summaries.sort(byUpdatedAtDesc);
+
+        this._summaryCache = summaries;
+        this._summaryById = byId;
+        this._buildFileHistoryIndex(visible);
+    }
+
+    /**
+     * Builds the file-history inverted index over `sessions` (already
+     * retention-filtered) and stores it.
+     *
+     * Keys come from `candidateFileKeys()`, which encodes exactly the tiers the
+     * file-history matchers accept:
+     * - `importantFiles` / Chronicle `importantFiles` are indexed **exactly**
+     *   (all `sessionTouchesFile` ever does);
+     * - sidecar entity paths are indexed exactly *and* fuzzily (by lowercased
+     *   candidate and by basename), i.e. all three tiers of `sessionMentionsFile`.
+     */
+    private _buildFileHistoryIndex(sessions: Session[]): Map<string, string[]> {
+        const index = new Map<string, string[]>();
+        const add = (key: string, sessionId: string): void => {
+            if (!key) { return; }
+            const bucket = index.get(key);
+            if (!bucket) { index.set(key, [sessionId]); return; }
+            // Additions for one session are contiguous, so the last entry is the
+            // only duplicate worth avoiding (repeated paths within one session).
+            if (bucket[bucket.length - 1] !== sessionId) { bucket.push(sessionId); }
+        };
+
+        for (const session of sessions) {
+            const id = session.id;
+            for (const p of session.importantFiles ?? []) {
+                add(candidateFileKeys(p).exact, id);
+            }
+            for (const p of session.chronicleData?.importantFiles ?? []) {
+                add(candidateFileKeys(p).exact, id);
+            }
+            const sidecarPaths = this._sidecarCache?.get(id)?.entities?.filePaths;
+            for (const p of sidecarPaths ?? []) {
+                const keys = candidateFileKeys(p);
+                add(keys.exact, id);
+                for (const key of keys.fuzzy) { add(key, id); }
+            }
+        }
+
+        this._fileHistoryIndex = index;
+        return index;
+    }
+
+    /** Returns the file-history index, rebuilding it alone if only it was invalidated. */
+    private _fileHistory(): Map<string, string[]> {
+        if (this._fileHistoryIndex !== null) { return this._fileHistoryIndex; }
+        return this._buildFileHistoryIndex(
+            Array.from(this.sessions.values()).filter(s => this._isWithinRetention(s.updatedAt)),
+        );
     }
 
     /** Get all sessions as lightweight summaries, sorted by updatedAt descending. */
@@ -317,6 +400,47 @@ export class SessionIndex {
         if (this._summaryCache !== null) { return this._summaryCache; }
         this._buildSummaryCache();
         return this._summaryCache!;
+    }
+
+    /**
+     * Sessions that touched `normalisedFilePath` — matched against
+     * `importantFiles`, Chronicle `importantFiles` and sidecar entity file paths
+     * with exactly the tiers `sessionTouchesFile` / `sessionMentionsFile` apply.
+     *
+     * Returns lightweight summaries sorted by `updatedAt` descending (the same
+     * order as `getAllSummaries()`).
+     *
+     * Cost is O(path depth + matches), independent of the total number of
+     * sessions and indexed paths, because the scan lives in the precomputed
+     * `_fileHistoryIndex` (HP-1). The four file-history surfaces — CodeLens,
+     * status bar, history panel and the `chatwizard_sessions_for_file` MCP tool —
+     * share this one implementation (MOD-2).
+     */
+    getSummariesForFile(normalisedFilePath: string): SessionSummary[] {
+        if (!normalisedFilePath) { return []; }
+        this.getAllSummaries(); // builds the summary + file-history caches when stale
+        const byId = this._summaryById;
+        if (!byId) { return []; }
+
+        const index = this._fileHistory();
+        const keys = queryFileKeys(normalisedFilePath);
+        const ids = new Set<string>();
+        for (const key of keys.fuzzy) {
+            const bucket = index.get(key);
+            if (!bucket) { continue; }
+            for (const id of bucket) { ids.add(id); }
+        }
+        const exact = keys.exact ? index.get(keys.exact) : undefined;
+        if (exact) { for (const id of exact) { ids.add(id); } }
+
+        if (ids.size === 0) { return []; }
+
+        const summaries: SessionSummary[] = [];
+        for (const id of ids) {
+            const summary = byId.get(id);
+            if (summary) { summaries.push(summary); }
+        }
+        return summaries.sort(byUpdatedAtDesc);
     }
 
     /** Get summaries filtered to a specific source, sorted by updatedAt descending. */

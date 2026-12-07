@@ -7,7 +7,7 @@
 
 import { IMcpTool, McpToolInput, McpToolResult } from '../mcpContracts';
 import { SessionIndex } from '../../index/sessionIndex';
-import { normalisePath, sessionTouchesFile, sessionMentionsFile } from '../../utils/pathNormaliser';
+import { normalisePath } from '../../utils/pathNormaliser';
 
 const MAX_RESULTS = 20;
 
@@ -49,46 +49,17 @@ export class SessionsForFileTool implements IMcpTool {
             ? Math.max(1, Math.min(input['limit'], MAX_RESULTS))
             : MAX_RESULTS;
 
-        const matches: Array<{ id: string; title: string; updatedAt: string; source: string }> = [];
-
-        for (const summary of this.sessionIndex.getAllSummaries()) {
-            if (matches.length >= limit) { break; }
-            const session = this.sessionIndex.get(summary.id);
-            if (!session) { continue; }
-
-            // Check importantFiles on session (from Chronicle or merged entity extraction)
-            if (sessionTouchesFile(session.importantFiles, normQuery)) {
-                matches.push({
+        const matches: Array<{ id: string; title: string; updatedAt: string; source: string }> =
+            // One shared O(1) lookup (HP-1) instead of a fourth copy of the
+            // session × path scan; results arrive newest-first.
+            this.sessionIndex.getSummariesForFile(normQuery)
+                .slice(0, limit)
+                .map(summary => ({
                     id: summary.id,
                     title: summary.title,
-                    updatedAt: session.updatedAt,
-                    source: session.source,
-                });
-                continue;
-            }
-
-            // Also check chronicleData.importantFiles
-            if (sessionTouchesFile(session.chronicleData?.importantFiles, normQuery)) {
-                matches.push({
-                    id: summary.id,
-                    title: summary.title,
-                    updatedAt: session.updatedAt,
-                    source: session.source,
-                });
-                continue;
-            }
-
-            // Also check sidecar entity-extracted file paths
-            const sidecarFilePaths = this.sessionIndex.getSidecarMeta(summary.id)?.entities?.filePaths;
-            if (sessionMentionsFile(sidecarFilePaths, normQuery)) {
-                matches.push({
-                    id: summary.id,
-                    title: summary.title,
-                    updatedAt: session.updatedAt,
-                    source: session.source,
-                });
-            }
-        }
+                    updatedAt: summary.updatedAt,
+                    source: summary.source,
+                }));
 
         if (matches.length === 0) {
             return {

@@ -7,7 +7,7 @@
 import * as vscode from 'vscode';
 import { SessionIndex } from '../index/sessionIndex';
 import { Session } from '../types/index';
-import { normalisePath, sessionTouchesFile, sessionMentionsFile } from '../utils/pathNormaliser';
+import { normalisePath } from '../utils/pathNormaliser';
 import { friendlySourceName } from '../ui/sourceUi';
 
 export class FileHistoryPanel implements vscode.Disposable {
@@ -73,23 +73,18 @@ export class FileHistoryPanel implements vscode.Disposable {
         const basename = normPath.split('/').pop() ?? '';
         const sessions: Array<{ id: string; title: string; source: string; date: string; refs: number }> = [];
 
-        for (const summary of this.sessionIndex.getAllSummaries()) {
+        // Shared O(1) file-history lookup (HP-1) — the panel used to re-scan every
+        // session × every sidecar path each time it rendered.
+        for (const summary of this.sessionIndex.getSummariesForFile(normPath)) {
             const session = this.sessionIndex.get(summary.id);
             if (!session) { continue; }
-            const sidecarEntities = this.sessionIndex.getSidecarMeta(summary.id)?.entities?.filePaths;
-            if (
-                sessionTouchesFile(session.importantFiles, normPath) ||
-                sessionTouchesFile(session.chronicleData?.importantFiles, normPath) ||
-                sessionMentionsFile(sidecarEntities, normPath)
-            ) {
-                sessions.push({
-                    id: summary.id,
-                    title: summary.title,
-                    source: friendlySourceName(session.source),
-                    date: session.updatedAt.slice(0, 10),
-                    refs: this.countRefs(session, basename),
-                });
-            }
+            sessions.push({
+                id: summary.id,
+                title: summary.title,
+                source: friendlySourceName(summary.source),
+                date: summary.updatedAt.slice(0, 10),
+                refs: this.countRefs(session, basename),
+            });
         }
 
         // Primary sort: refs descending; tiebreaker: date descending
