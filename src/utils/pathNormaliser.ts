@@ -74,7 +74,9 @@ export function sessionTouchesFile(
  * relative) refers to the same file as `normalisedQueryPath`.
  *
  * Three tiers of matching (in order):
- *  1. Exact match after full normalisation (handles absolute Chronicle paths).
+ *  1. Exact match after cheap (no-I/O) normalisation — handles absolute paths
+ *     without touching the disk. (Tier 1 deliberately avoids `fs.realpathSync`
+ *     so this stays a pure string comparison inside hot loops.)
  *  2. Suffix match for multi-segment relative paths (e.g. `docs/intent.md`
  *     matches the end of `c:/_/chatwizard/docs/intent.md`).
  *  3. Basename match for bare filenames (e.g. `intent.md` matches the filename
@@ -91,8 +93,8 @@ export function sessionMentionsFile(
         if (!f) { return false; }
         // Normalise separators without calling full realpathSync on relative paths
         const candidate = f.replace(/\\/g, '/').toLowerCase();
-        // 1. Exact match
-        if (normalisePath(f) === normalisedQueryPath) { return true; }
+        // 1. Exact match (cheap — no synchronous disk I/O; see issue #110)
+        if (cheapNormalisePath(f) === normalisedQueryPath) { return true; }
         // 2. Suffix match for multi-segment paths like 'docs/intent.md'
         if (candidate.includes('/') && normalisedQueryPath.endsWith('/' + candidate)) { return true; }
         // 3. Basename match for bare filenames like 'intent.md'
