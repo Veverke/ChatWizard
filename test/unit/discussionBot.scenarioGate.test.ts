@@ -33,6 +33,7 @@ import {
     defaultTestName,
     describeResult,
     listScreenshots,
+    missingScenarioStatuses,
     renderGateConfig,
     resolveScenario,
     resolveVscodeTestCli,
@@ -176,6 +177,22 @@ suite('discussionBot/scenarioGate — scenario convention', () => {
 
         assert.strictEqual(resolved.status, 'missing');
         assert.ok(resolved.specPath.includes('no-such-scenario.test.ts'));
+    });
+
+    test('missingScenarioStatuses records only the scenarios with no spec', () => {
+        const statuses = missingScenarioStatuses(REPO_ROOT, [
+            'search-semantic-topic',
+            'no-such-scenario',
+            '',
+            'no-such-scenario',
+        ]);
+
+        assert.deepStrictEqual(statuses, { 'no-such-scenario': 'missing' });
+    });
+
+    test('missingScenarioStatuses is empty when every spec exists', () => {
+        assert.deepStrictEqual(missingScenarioStatuses(REPO_ROOT, ['search-semantic-topic']), {});
+        assert.deepStrictEqual(missingScenarioStatuses(REPO_ROOT, []), {});
     });
 });
 

@@ -33,7 +33,13 @@ import * as fs from 'fs';
 import * as path from 'path';
 import { ScreenCaptureError, spawnCommand, XVFB_SCREEN } from './screenCapture';
 import type { CommandRunner } from './screenCapture';
-import type { ScenarioMapping, ScenarioResult, ScenarioRunOptions, ScreenCaptureCommand } from './types';
+import type {
+    ScenarioMapping,
+    ScenarioResult,
+    ScenarioRunOptions,
+    ScenarioStatus,
+    ScreenCaptureCommand,
+} from './types';
 
 // ── Conventions ──────────────────────────────────────────────────────────────
 
@@ -97,6 +103,31 @@ export function scenarioMapping(
 /** Absolute path of a scenario spec for a repository root. */
 export function scenarioSpecPath(rootDir: string, scenarioId: string): string {
     return path.join(rootDir, ...scenarioMapping(scenarioId).spec.split('/'));
+}
+
+/**
+ * Which of the named scenarios have no spec on disk.
+ *
+ * Only `missing` is recorded, and the spec-location convention comes from
+ * `scenarioSpecPath` — so discovery (which ranks on it) and generation (which
+ * preselects a topic with it) cannot disagree about where a scenario lives, and
+ * neither can claim a spec is fine: an existing spec is not evidence that the
+ * feature works, so the real verdict is always the gate's.
+ */
+export function missingScenarioStatuses(
+    rootDir: string,
+    scenarioIds: readonly string[],
+): Record<string, ScenarioStatus> {
+    const statuses: Record<string, ScenarioStatus> = {};
+
+    for (const scenarioId of scenarioIds) {
+        if (scenarioId === '' || statuses[scenarioId] !== undefined) { continue; }
+        if (!fs.existsSync(scenarioSpecPath(rootDir, scenarioId))) {
+            statuses[scenarioId] = 'missing';
+        }
+    }
+
+    return statuses;
 }
 
 /**

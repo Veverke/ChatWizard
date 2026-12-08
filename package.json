@@ -2496,6 +2496,7 @@
     "discussions:inspect": "tsx scripts/discussions/inspect.ts",
     "discussions:discover": "tsx scripts/discussions/discover.ts",
     "discussions:verify": "tsx scripts/discussions/verify.ts",
+    "discussions:generate": "tsx scripts/discussions/generate.ts",
     "package:vsix:win32-x64": "npm run rebuild:native && npm run bundle && node scripts/package-vsix.mjs win32-x64",
     "package:vsix:linux-x64": "npm run rebuild:native && npm run bundle && node scripts/package-vsix.mjs linux-x64",
     "package:vsix:darwin-x64": "npm run rebuild:native && npm run bundle && node scripts/package-vsix.mjs darwin-x64",

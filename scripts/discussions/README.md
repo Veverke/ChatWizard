@@ -22,13 +22,14 @@ Design: `github-discussion-generator.md`. Build plan:
 | `npm run discussions:publish` | on merge to `main` (`.github/workflows/discussion-publish.yml`) | merged article → GitHub Discussion (Phase 6) |
 | `npm run discussions:analytics` | weekly cron (`.github/workflows/discussion-analytics.yml`) | refresh `registry.performance` (Phase 7) |
 
-**Status:** phase 3 of 8. The contracts (`types`, `config`, `markdown`,
+**Status:** phase 4 of 8. The contracts (`types`, `config`, `markdown`,
 `registry`), the Documentation Analyzer (`docAnalyzer`), the Topic Selection
 Engine (`topicSelector`), the E2E gate (`scenarioGate`), the screen capture
-adapters (`screenCapture`) and the PNG asset collector (`screenshotCollector`)
-exist, together with the `inspect`, `discover` and `verify` CLIs. Each npm script
-above is added by the phase that ships its CLI, so `generate`, `pr`, `publish` and
-`analytics` do not exist yet.
+adapters (`screenCapture`), the PNG asset collector (`screenshotCollector`), the
+article generator (`articleGenerator`), the LLM providers (`llmProviders`) and the
+article validator (`articleValidator`) exist, together with the `inspect`,
+`discover`, `verify` and `generate` CLIs. Each npm script above is added by the
+phase that ships its CLI, so `pr`, `publish` and `analytics` do not exist yet.
 
 Nothing in the pipeline ever writes to `README.md`, `docs/**` or
 `CHANGELOG.md`: sources are read-only by design. Generated articles and their
@@ -147,6 +148,77 @@ Three things are deliberate:
 3. **Sequential runs only.** Two VS Code instances fighting over one display would
    corrupt every screenshot, so `verifyAll` is a loop.
 
+
+## What generation produces (phase 4)
+
+`npm run discussions:generate` turns (`topic`, `inventory`, `screenshots`) into a
+complete article — **problem first, feature last** — and refuses to emit anything
+that does not meet a fixed structural contract:
+
+```text
+# <the question, never the feature name>
+## The situation                 ← 1. problem / use case
+## What people do today          ← 2. the alternative without the product
+## Where it breaks down          ← 3. pain points
+## How Chat Wizard changes that  ← 4. capabilities (the only product mention)
+## What it saves you             ← 5. outcome
+## Seeing it work                ← 6. frames from the executed scenario
+## Try it                        ← 7. call to action
+```
+
+```powershell
+npm run discussions:generate -- --topic recover-design-decisions --dry-run
+npm run discussions:generate -- --shots out/cw-shots     # frames captured by verify
+npm run discussions:generate -- --no-screenshots         # structural draft only
+npm run discussions:generate -- --date 2026-12-08 --no-llm --root ../other-repo
+```
+
+The `.md` and its asset folder share a stem, and images carry a literal
+`{{RAW_BASE}}` token that the publisher substitutes later — the generator never
+guesses the repository URL:
+
+```text
+content/discussions/
+  2026-12-14-recover-design-decisions.md
+  2026-12-14-recover-design-decisions/01-semantic-query.png …
+```
+
+Nothing is committed and nothing is pushed: the branch and the PR arrive in phase
+5. Exit codes: `0` success, `1` unexpected error, `2` validation errors, `3` gate
+blocked (reserved for phase 5), `4` nothing to publish.
+
+### The rules a draft must pass (`articleValidator`)
+
+| Rule | Blocks | What it catches |
+|---|---|---|
+| `E_HEADING_SET` | yes | the seven `##` headings, renamed, reordered, added or missing |
+| `E_FEATURE_FIRST` | yes | a title that is or starts with a feature name (`# Entity Search`) |
+| `E_PLACEHOLDER` | yes | `TODO`, `TBD`, `Lorem`, or an unsubstituted `{{…}}` token |
+| `E_NO_SCREENSHOT` | yes | no frame at all while `screenshots.enabled` |
+| `E_BROKEN_IMAGE` | yes | an image path that is not in the checkout |
+| `E_LENGTH` | yes | a body outside 400–1200 words |
+| `E_SOURCE_PASTE` | yes | a fenced block longer than 12 lines — this is prose |
+| `E_UNSUBSTITUTED` | yes | `{{RAW_BASE}}` still present **at publish time** |
+| `W_MARKETING` | no | `revolutionary`, `game-changer`, `10x`, `effortless` |
+| `W_READABILITY` | no | a paragraph over 120 words |
+
+A catalog field nobody filled in becomes a deterministic `TODO:` sentence rather
+than a missing section, so a half-written catalog entry fails `E_PLACEHOLDER`
+instead of shipping an article with a hole in the argument.
+
+`validate()` is also the last gate before publication: phase 6 calls it with
+`atPublish: true`, which turns the `{{RAW_BASE}}` token from expected into an
+error.
+
+### What the LLM may and may not do
+
+With none of `DISCUSSION_BOT_LLM_*` set, generation is offline and deterministic
+(`generator: template`). With all three set, the model is asked to **rephrase
+only**: `polish()` runs after the skeleton has passed validation, then compares
+the rewrite against the original. If a heading or an image changed, the rewrite is
+discarded and the template article ships — and the reason lands in
+`frontmatter.llm.unavailableReason` so a reviewer knows. A model outage is a
+warning, never a red build.
 
 ## The shape of one cycle
 

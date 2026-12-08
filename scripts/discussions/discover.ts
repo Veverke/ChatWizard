@@ -21,12 +21,11 @@
  * stays pipeable.
  */
 
-import * as fs from 'fs';
 import * as path from 'path';
 import { BotDisabledError, ConfigError, assertEnabled, loadConfig } from '../../src/discussionBot/config';
 import { analyzeSources, readSources, toPosixPath } from '../../src/discussionBot/docAnalyzer';
 import { loadRegistry, saveRegistry } from '../../src/discussionBot/registry';
-import { scenarioSpecPath } from '../../src/discussionBot/scenarioGate';
+import { missingScenarioStatuses } from '../../src/discussionBot/scenarioGate';
 import {
     buildCandidates,
     mergeRankedTopics,
@@ -35,12 +34,7 @@ import {
     selectNext,
     toCandidate,
 } from '../../src/discussionBot/topicSelector';
-import type {
-    AnalyzerWarning,
-    ScenarioStatus,
-    ScoredTopic,
-    TopicCandidate,
-} from '../../src/discussionBot/types';
+import type { AnalyzerWarning, ScoredTopic } from '../../src/discussionBot/types';
 
 interface DiscoverOptions {
     rootDir: string;
@@ -56,27 +50,16 @@ const DEFAULT_TOP = 10;
 /**
  * Which catalog scenarios have no spec on disk.
  *
- * The spec-location convention lives in `scenarioGate.ts` (`scenarioSpecPath`), so
- * discovery and the gate cannot disagree about where a scenario lives.
- *
- * Only `missing` is recorded: an existing spec is not evidence that the feature
- * works, so discovery stays silent about it and the gate decides later.
+ * The spec-location convention lives in `scenarioGate.ts` (`missingScenarioStatuses`),
+ * so discovery and the gate cannot disagree about where a scenario lives. Only
+ * `missing` is recorded: an existing spec is not evidence that the feature works,
+ * so discovery stays silent about it and the gate decides later.
  */
-function missingScenarios(
+function scenarioStatuses(
     rootDir: string,
-    candidates: readonly TopicCandidate[],
-): Record<string, ScenarioStatus> {
-    const statuses: Record<string, ScenarioStatus> = {};
-
-    for (const candidate of candidates) {
-        if (candidate.scenario === '' || statuses[candidate.scenario] !== undefined) { continue; }
-
-        if (!fs.existsSync(scenarioSpecPath(rootDir, candidate.scenario))) {
-            statuses[candidate.scenario] = 'missing';
-        }
-    }
-
-    return statuses;
+    candidates: readonly { scenario: string }[],
+): ReturnType<typeof missingScenarioStatuses> {
+    return missingScenarioStatuses(rootDir, candidates.map((candidate) => candidate.scenario));
 }
 
 const USAGE = [
@@ -197,7 +180,7 @@ function main(): number {
     const scored = scoreCandidates(candidates, registry, [], config, {
         // Discovery has no token, so no GitHub titles to dedup against; the
         // generate step (Phase 5) passes the real ones.
-        scenarioStatuses: missingScenarios(options.rootDir, candidates),
+        scenarioStatuses: scenarioStatuses(options.rootDir, candidates),
     });
 
     if (options.why !== undefined) {
