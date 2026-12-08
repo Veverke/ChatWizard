@@ -7,7 +7,7 @@
 import * as vscode from 'vscode';
 import { SessionIndex } from '../index/sessionIndex';
 import { Session } from '../types/index';
-import { normalisePath, sessionTouchesFile, sessionMentionsFile } from '../utils/pathNormaliser';
+import { normalisePath } from '../utils/pathNormaliser';
 import { friendlySourceName } from '../ui/sourceUi';
 
 export class FileHistoryPanel implements vscode.Disposable {
@@ -73,23 +73,18 @@ export class FileHistoryPanel implements vscode.Disposable {
         const basename = normPath.split('/').pop() ?? '';
         const sessions: Array<{ id: string; title: string; source: string; date: string; refs: number }> = [];
 
-        for (const summary of this.sessionIndex.getAllSummaries()) {
+        // Shared O(1) file-history lookup (HP-1) — the panel used to re-scan every
+        // session × every sidecar path each time it rendered.
+        for (const summary of this.sessionIndex.getSummariesForFile(normPath)) {
             const session = this.sessionIndex.get(summary.id);
             if (!session) { continue; }
-            const sidecarEntities = this.sessionIndex.getSidecarMeta(summary.id)?.entities?.filePaths;
-            if (
-                sessionTouchesFile(session.importantFiles, normPath) ||
-                sessionTouchesFile(session.chronicleData?.importantFiles, normPath) ||
-                sessionMentionsFile(sidecarEntities, normPath)
-            ) {
-                sessions.push({
-                    id: summary.id,
-                    title: summary.title,
-                    source: friendlySourceName(session.source),
-                    date: session.updatedAt.slice(0, 10),
-                    refs: this.countRefs(session, basename),
-                });
-            }
+            sessions.push({
+                id: summary.id,
+                title: summary.title,
+                source: friendlySourceName(summary.source),
+                date: summary.updatedAt.slice(0, 10),
+                refs: this.countRefs(session, basename),
+            });
         }
 
         // Primary sort: refs descending; tiebreaker: date descending
@@ -141,8 +136,7 @@ export class FileHistoryPanel implements vscode.Disposable {
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline';">
 <!-- script-src must stay 'unsafe-inline': VS Code re-serialises webview markup
      through DOMParser + outerHTML, which strips nonce attribute values, so a
-     nonce-based policy would block this page's script (row clicks + sorting).
-     See docs/troubleshooting/search-issue-analysis.md. -->
+     nonce-based policy would block this page's script (row clicks + sorting). -->
 <style>
   body { font-family: var(--vscode-font-family); font-size: var(--vscode-font-size); color: var(--vscode-foreground); padding: 16px; }
   h2 { font-size: 1.1em; margin-bottom: 4px; }

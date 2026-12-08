@@ -1,6 +1,6 @@
 /**
  * smoke-test-mcp-server.ts
- * Verifies Phase 2 manual testing scenarios from docs/work-plan-mcp-server.md.
+ * Verifies the MCP server's manual testing scenarios end to end.
  * Run with: tsx scripts/smoke-test-mcp-server.ts
  */
 

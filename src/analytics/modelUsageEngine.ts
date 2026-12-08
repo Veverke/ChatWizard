@@ -3,7 +3,13 @@
 import { SessionSummary, SessionSource, ModelEntry, ModelUsageData, WorkspaceUsage, AssistantUsage, SessionUsage, SourceBreakdown } from '../types/index';
 import { friendlyModelName } from './modelNames';
 
-function toDateStr(d: Date): string {
+/**
+ * The `YYYY-MM-DD` day key sessions are bucketed by (local wall clock, the same
+ * basis the date-range pickers use). Exported so callers that memoize a
+ * `computeModelUsage()` result — see `AnalyticsService` — key it exactly the way
+ * the engine filters it.
+ */
+export function toDateStr(d: Date): string {
     return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
 }
 

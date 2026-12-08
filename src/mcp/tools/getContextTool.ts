@@ -4,6 +4,7 @@ import { IMcpTool, McpToolInput, McpToolResult } from '../mcpContracts';
 import { FindSimilarTool } from './findSimilarTool';
 import { SearchTool } from './searchTool';
 import { SessionIndex } from '../../index/sessionIndex';
+import { Session } from '../../types/index';
 import { tokenizeQuery } from '../../search/fullTextEngine';
 import { IReranker, TfIdfReranker } from '../../search/reranker';
 import { stripCodeBlocks } from '../../utils/contentFilter';
@@ -274,8 +275,8 @@ export class GetContextTool implements IMcpTool {
         let finalIds = filteredIds;
         if (rerankerEnabled && this.reranker.isReady()) {
             const candidates = filteredIds
-                .map(id => ({ id, session: this.sessionIndex.get(id)! }))
-                .filter(c => c.session !== null);
+                .map(id => ({ id, session: this.sessionIndex.get(id) }))
+                .filter((c): c is { id: string; session: Session } => c.session !== undefined);
             const reranked = this.reranker.rerank(topic, candidates);
             finalIds = reranked.map(r => r.id);
         }

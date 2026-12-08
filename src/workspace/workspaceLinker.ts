@@ -32,6 +32,24 @@ export function readFollowRenamesMode(): FollowRenamesMode {
 /** Days after which a folder is fingerprinted again (`.git` may have changed). */
 const IDENTITY_REFRESH_DAYS = 7;
 
+/** True when `folderPath` is an existing directory. */
+function isDirectory(folderPath: string): boolean {
+    try { return fs.statSync(folderPath).isDirectory(); } catch { return false; }
+}
+
+/**
+ * True when `folderPath` is a directory with no entries at all.
+ *
+ * Renaming a folder in Explorer — or a move that fails half-way — leaves the old
+ * name behind as an *empty* directory. That leftover cannot hold the repository,
+ * so it must not be read as "the old location is still in use": doing so kept a
+ * renamed repository's chats invisible (the same-repository match was downgraded
+ * to a question nobody answered, and the name-similarity fallback never ran).
+ */
+function isEmptyDirectory(folderPath: string): boolean {
+    try { return fs.readdirSync(folderPath).length === 0; } catch { return false; }
+}
+
 /**
  * Refreshes fingerprints, proposes/accepts links, and answers scope questions.
  *
@@ -59,13 +77,19 @@ export class WorkspaceLinker {
             known.set(normalizePathKey(record.path), record);
         }
         const now = Date.now();
+        /** Folder keys already handled in this pass (the same folder may be reported twice, in two spellings). */
+        const processed = new Set<string>();
         for (const folderPath of folderPaths) {
             if (!folderPath) { continue; }
-            let exists = false;
-            try { exists = fs.statSync(folderPath).isDirectory(); } catch { exists = false; }
-            if (!exists) { continue; }
+            if (!isDirectory(folderPath)) { continue; }
+            // The open folder arrives lower-cased and the discovery path keeps its
+            // original spelling; storing both would fingerprint one folder twice,
+            // and duplicate rows make a later match look ambiguous.
+            const pathKey = normalizePathKey(folderPath);
+            if (processed.has(pathKey)) { continue; }
+            processed.add(pathKey);
 
-            const existing = known.get(normalizePathKey(folderPath));
+            const existing = known.get(pathKey);
             if (existing) {
                 const age = now - Date.parse(existing.lastSeen);
                 // Re-fingerprint weekly, or when the folder had no repository before.
@@ -90,22 +114,49 @@ export class WorkspaceLinker {
         }
     }
 
-    /** Candidate links between previously seen folders and the current ones. */
-    candidates(currentPaths: readonly string[]): LinkCandidate[] {
+    /**
+     * Candidate links between previously seen folders and the current ones.
+     *
+     * @param currentPaths  Folders that are open now (the "current location").
+     * @param observedPaths Folders that a chat source still reports as a
+     *   workspace even though Chat Wizard has no repository fingerprint for them
+     *   — e.g. the Copilot `workspaceStorage` hash directory of a repository that
+     *   was renamed before the extension was ever activated in it, or a folder
+     *   Chat Wizard has not seen since the rename. Their chats are on disk and
+     *   their path is known, so they can be proposed through the name-similarity
+     *   rule (never automatically: without a fingerprint they are a guess).
+     */
+    candidates(currentPaths: readonly string[], observedPaths: readonly string[] = []): LinkCandidate[] {
         let identities: WorkspaceIdentityRecord[] = [];
         try {
             identities = this._cache.getWorkspaceIdentities();
         } catch {
             return [];
         }
+
+        // Merge the observed folders in, one record per folder (the fingerprinted
+        // row wins — it carries the repo key). Without this, a rename is invisible
+        // whenever the old folder was never fingerprinted: nothing in the cache
+        // mentions it, so no candidate is ever produced.
+        const known = new Set(identities.map(record => normalizePathKey(record.path)));
+        const now = new Date().toISOString();
+        for (const observedPath of observedPaths) {
+            if (!observedPath) { continue; }
+            const key = normalizePathKey(observedPath);
+            if (!key || known.has(key)) { continue; }
+            known.add(key);
+            identities.push({ path: observedPath, lastSeen: now });
+        }
+
         if (identities.length === 0) { return []; }
         return findLinkCandidates({
             identities,
             currentPaths,
             aliases: this._cache.getWorkspaceAliases(),
-            exists: (folderPath) => {
-                try { return fs.statSync(folderPath).isDirectory(); } catch { return false; }
-            },
+            exists: isDirectory,
+            // An empty leftover directory (the footprint of a rename) is gone, not
+            // a second checkout — see `findLinkCandidates`.
+            isEmptyFolder: isEmptyDirectory,
         });
     }
 
@@ -183,6 +234,13 @@ export class WorkspaceLinker {
 
         const questions = candidates.filter(c => !automatic.includes(c));
         if (questions.length > 0) {
+            // Logged *before* asking: a toast the user scrolls past must still leave
+            // a trace, otherwise "the old chats are missing" looks like a bug with
+            // no explanation anywhere.
+            this._channel.appendLine(
+                `[identity] ${questions.length} possible previous location(s) need confirmation: ` +
+                questions.map(c => `${c.oldPath} → ${c.newPath} [${c.reason}]`).join(', ')
+            );
             void this._ask(questions, mode, onLinked);
         }
         return automatic.length;

@@ -9,7 +9,7 @@
 
 import * as vscode from 'vscode';
 import { SessionIndex } from '../index/sessionIndex';
-import { normalisePath, sessionTouchesFile, sessionMentionsFile } from '../utils/pathNormaliser';
+import { normalisePath } from '../utils/pathNormaliser';
 
 export class FileHistoryCodeLensProvider
     implements vscode.CodeLensProvider, vscode.Disposable
@@ -33,25 +33,14 @@ export class FileHistoryCodeLensProvider
         if (document.isUntitled) { return []; }
 
         const normPath = normalisePath(document.uri.fsPath);
-        const sessions: Array<{ id: string; title: string }> = [];
+        // One O(1) index lookup instead of walking every session × every path on
+        // every CodeLens refresh (HP-1); shared with the other three surfaces.
+        const matches = this.sessionIndex.getSummariesForFile(normPath);
 
-        for (const summary of this.sessionIndex.getAllSummaries()) {
-            const session = this.sessionIndex.get(summary.id);
-            if (!session) { continue; }
-            const sidecarEntities = this.sessionIndex.getSidecarMeta(summary.id)?.entities?.filePaths;
-            if (
-                sessionTouchesFile(session.importantFiles, normPath) ||
-                sessionTouchesFile(session.chronicleData?.importantFiles, normPath) ||
-                sessionMentionsFile(sidecarEntities, normPath)
-            ) {
-                sessions.push({ id: summary.id, title: summary.title });
-            }
-        }
-
-        if (sessions.length === 0) { return []; }
+        if (matches.length === 0) { return []; }
 
         const range = new vscode.Range(0, 0, 0, 0);
-        const label = `$(history) ChatWizard: ${sessions.length} session${sessions.length === 1 ? '' : 's'} touched this file`;
+        const label = `$(history) ChatWizard: ${matches.length} session${matches.length === 1 ? '' : 's'} touched this file`;
 
         return [
             new vscode.CodeLens(range, {

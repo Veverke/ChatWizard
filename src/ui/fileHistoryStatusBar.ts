@@ -6,7 +6,7 @@
 
 import * as vscode from 'vscode';
 import { SessionIndex } from '../index/sessionIndex';
-import { normalisePath, sessionTouchesFile, sessionMentionsFile } from '../utils/pathNormaliser';
+import { normalisePath } from '../utils/pathNormaliser';
 
 const ICON = '$(references)';
 
@@ -51,8 +51,15 @@ export class FileHistoryStatusBarItem implements vscode.Disposable {
 
         const normPath  = normalisePath(editor.document.uri.fsPath);
         const isNewFile = normPath !== this._lastNormPath;
+        // O(1) file-history lookup (HP-1) — every tab switch used to re-walk the
+        // whole index through the fuzzy path matcher (HP-3).
+        const count     = this.sessionIndex.getSummariesForFile(normPath).length;
+
+        // Same file, same count → nothing to redraw.
+        if (!isNewFile && count === this._count) { return; }
+
         this._lastNormPath = normPath;
-        this._count = this.countSessions(normPath);
+        this._count = count;
 
         if (this._count === 0) {
             this.item.hide();
@@ -65,23 +72,6 @@ export class FileHistoryStatusBarItem implements vscode.Disposable {
         if (isNewFile) {
             this.onFileHistory?.(this._count, normPath);
         }
-    }
-
-    private countSessions(normPath: string): number {
-        let count = 0;
-        for (const summary of this.sessionIndex.getAllSummaries()) {
-            const session = this.sessionIndex.get(summary.id);
-            if (!session) { continue; }
-            const sidecarEntities = this.sessionIndex.getSidecarMeta(summary.id)?.entities?.filePaths;
-            if (
-                sessionTouchesFile(session.importantFiles, normPath) ||
-                sessionTouchesFile(session.chronicleData?.importantFiles, normPath) ||
-                sessionMentionsFile(sidecarEntities, normPath)
-            ) {
-                count++;
-            }
-        }
-        return count;
     }
 
     dispose(): void {

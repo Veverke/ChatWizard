@@ -173,6 +173,15 @@ export interface ICacheManager {
     getRemovedTurnCount(sessionId: string): number;
     /** Reconstructs a session with every removed turn put back (original view). */
     getOriginalSession(sessionId: string): Session | undefined;
+    /**
+     * One session as stored in the cache, with its messages and code blocks.
+     *
+     * This is the lazy-load counterpart of `loadAll` (audit HP‑2): the index
+     * keeps only summaries resident and calls this to re-hydrate a body it no
+     * longer holds. Returns `undefined` for an unknown id, so a caller can never
+     * mistake a cache miss for an empty conversation.
+     */
+    getSession(sessionId: string): Session | undefined;
     getParseState(filePath: string): ParseState | undefined;
     /** Cached chat title for a session id (works without the session being indexed). */
     getSessionTitle(sessionId: string): string | undefined;
@@ -206,6 +215,15 @@ export interface ICacheManager {
 // ── Constants ────────────────────────────────────────────────────────────────
 
 const DB_FILENAME = 'chatwizard-cache.db';
+
+/**
+ * How many sessions `loadAll` reconstructs at a time (audit HP‑2).
+ *
+ * The restore streams the cache in chunks instead of materialising every
+ * message of every session at once, so a warm start with a large history has a
+ * bounded transient peak on top of the summary heads it keeps.
+ */
+const LOAD_ALL_CHUNK_SIZE = 250;
 
 // ── CacheManager Implementation ──────────────────────────────────────────────
 
@@ -242,7 +260,6 @@ export class CacheManager implements ICacheManager {
         getNotes: BetterSqlite3.Statement;
         getSessionCount: BetterSqlite3.Statement;
         getAllSessions: BetterSqlite3.Statement;
-        getAllMessages: BetterSqlite3.Statement;
         getAllCodeBlocksBySession: BetterSqlite3.Statement;
         // Feature 51 — removed turns
         insertRemovedTurn: BetterSqlite3.Statement;
@@ -493,7 +510,6 @@ export class CacheManager implements ICacheManager {
             getSessionCount: this.db.prepare('SELECT COUNT(*) AS cnt FROM sessions'),
 
             getAllSessions: this.db.prepare('SELECT * FROM sessions ORDER BY updated_at DESC'),
-            getAllMessages: this.db.prepare('SELECT * FROM messages ORDER BY session_id, message_index ASC'),
             getAllCodeBlocksBySession: this.db.prepare('SELECT * FROM code_blocks WHERE session_id = ? ORDER BY message_index, block_index_in_message ASC'),
 
             // ── Feature 51 — removed turns ────────────────────────────────────
@@ -550,6 +566,13 @@ export class CacheManager implements ICacheManager {
     /**
      * Load all sessions from the SQLite DB into the provided SessionIndex.
      * This is the startup path — avoids re-parsing source files.
+     *
+     * The index receives **summaries** (and the file-history keys), not full
+     * session bodies: with a body loader wired in (`SessionIndex.setBodyLoader`)
+     * each body is re-read from this database on demand. That keeps a warm start
+     * from holding the user's whole history in memory for the process lifetime
+     * (audit HP‑2). Without a loader the sessions are restored in full, exactly
+     * as before.
      */
     async loadAll(index: SessionIndex, workspaceIds?: string[], openFolderPaths?: string[]): Promise<void> {
         if (!this.db || !this.stmt) { this.open(); }
@@ -636,18 +659,6 @@ export class CacheManager implements ICacheManager {
         this._lastSkippedParseVersions = [...staleVersions];
         if (sessionRows.length === 0) { return; }
 
-        // Load all messages in a single query and group by session_id
-        const allMessages = this.stmt.getAllMessages.all() as DbMessageRow[];
-        const messagesBySession = new Map<string, DbMessageRow[]>();
-        for (const msg of allMessages) {
-            const list = messagesBySession.get(msg.session_id);
-            if (list) {
-                list.push(msg);
-            } else {
-                messagesBySession.set(msg.session_id, [msg]);
-            }
-        }
-
         // Feature 51 — turns the user removed. Loaded in one query so the
         // in-memory session carries the flags (and therefore renders without them).
         const removedBySession = new Map<string, Set<string>>();
@@ -660,24 +671,39 @@ export class CacheManager implements ICacheManager {
             }
         }
 
-        // Reconstruct Session objects
-        const sessions: Session[] = [];
-        for (const row of sessionRows) {
-            const msgs = messagesBySession.get(row.id) ?? [];
-            const session = this._rowToSession(row, msgs, removedBySession.get(row.id));
-            sessions.push(session);
+        // ── Memory-bounded restore (audit HP‑2) ───────────────────────────────
+        // The restore used to materialise *every* message of *every* session in
+        // one `getAllMessages` result and hand the full `Session[]` to the index,
+        // which kept it for the whole process lifetime — a warm start with a year
+        // of history peaked at, and then permanently held, hundreds of MB.
+        //
+        // Instead the rows are walked in chunks: each chunk is reconstructed,
+        // scope-filtered with the very same predicate a fresh parse uses, and
+        // handed over as summaries only (`retainBodies: false`). The index
+        // re-hydrates a body from this database through `getSession()` whenever a
+        // surface actually opens it, so nothing is lost — the resident set is a
+        // list of summaries plus a bounded window of open conversations.
+        const chunkSize = LOAD_ALL_CHUNK_SIZE;
+        for (let offset = 0; offset < sessionRows.length; offset += chunkSize) {
+            const chunkRows = sessionRows.slice(offset, offset + chunkSize);
+            const sessions: Session[] = [];
+            for (const row of chunkRows) {
+                const msgs = this.stmt.getMessages.all(row.id) as DbMessageRow[];
+                sessions.push(this._rowToSession(row, msgs, removedBySession.get(row.id)));
+            }
+
+            // Apply the same workspace-scope rule a fresh parse uses, so restoring
+            // from cache and re-parsing agree on what belongs to this workspace
+            // (Cline / Roo Code / Aider are scoped by path, not by workspace id).
+            const scoped = openFolderPaths && openFolderPaths.length > 0
+                ? filterSessionsByWorkspaceScope(sessions, workspaceIds ?? [], openFolderPaths)
+                : sessions;
+            if (scoped.length === 0) { continue; }
+
+            // Bulk-upsert into the index. The flag is ignored (bodies are then kept)
+            // when no body loader is installed, because a dropped body would be lost.
+            index.batchUpsert(scoped, { retainBodies: false });
         }
-
-        // Apply the same workspace-scope rule a fresh parse uses, so restoring
-        // from cache and re-parsing agree on what belongs to this workspace
-        // (Cline / Roo Code / Aider are scoped by path, not by workspace id).
-        const scoped = openFolderPaths && openFolderPaths.length > 0
-            ? filterSessionsByWorkspaceScope(sessions, workspaceIds ?? [], openFolderPaths)
-            : sessions;
-        if (scoped.length === 0) { return; }
-
-        // Bulk-upsert into the index
-        index.batchUpsert(scoped);
     }
 
     /**
@@ -848,6 +874,33 @@ export class CacheManager implements ICacheManager {
         session.messages = entries.map(e => e.msg);
         for (const msg of session.messages) { delete msg.removed; }
         return session;
+    }
+
+    /**
+     * One session as stored in the cache, with its messages and code blocks.
+     *
+     * The lazy-load counterpart of `loadAll` (audit HP‑2). `loadAll` restores a
+     * whole workspace into the index as summaries; when a surface actually opens
+     * a session — the reader, the analytics pass, the MCP context tool — the body
+     * comes from here instead of staying resident for the whole process.
+     */
+    getSession(sessionId: string): Session | undefined {
+        if (!this.db || !this.stmt) { this.open(); }
+        if (!this.db || !this.stmt) { return undefined; }
+
+        try {
+            const row = this.stmt.getSession.get(sessionId) as DbSessionRow | undefined;
+            if (!row) { return undefined; }
+            const msgRows = this.stmt.getMessages.all(sessionId) as DbMessageRow[];
+            const removedIds = new Set(
+                (this.stmt.getRemovedTurnIds.all(sessionId) as { message_id: string }[]).map(r => r.message_id)
+            );
+            return this._rowToSession(row, msgRows, removedIds);
+        } catch {
+            // A degraded cache must never break the reader — the caller falls back
+            // to "unknown session" instead of throwing inside a UI handler.
+            return undefined;
+        }
     }
 
     /**

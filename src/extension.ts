@@ -42,6 +42,7 @@ import { PromptLibraryViewProvider } from './prompts/promptLibraryViewProvider';
 import { AnalyticsPanel } from './analytics/analyticsPanel';
 import { AnalyticsViewProvider } from './analytics/analyticsViewProvider';
 import { ModelUsageViewProvider } from './analytics/modelUsageViewProvider';
+import { analyticsServiceFor } from './analytics/analyticsService';
 import { TimelineViewProvider } from './timeline/timelineViewProvider';
 import { KbViewProvider } from './analytics/kbViewProvider';
 import { KbStore } from './analytics/kbStore';
@@ -650,12 +651,19 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
         vscode.window.registerWebviewViewProvider(PromptLibraryViewProvider.viewType, promptLibraryViewProvider)
     );
 
-    const analyticsViewProvider = new AnalyticsViewProvider(index);
+    // One shared analytics aggregate for every surface that reports counts or
+    // roll-ups (audit HP‑4). Created up front so the editor tab, the side-bar
+    // view and Model Usage read the same pass instead of re-aggregating the
+    // whole history each — the aggregate itself is computed lazily, per change.
+    const analyticsService = analyticsServiceFor(index);
+    context.subscriptions.push({ dispose: () => analyticsService.dispose() });
+
+    const analyticsViewProvider = new AnalyticsViewProvider(index, analyticsService);
     context.subscriptions.push(
         vscode.window.registerWebviewViewProvider(AnalyticsViewProvider.viewType, analyticsViewProvider)
     );
 
-    const modelUsageViewProvider = new ModelUsageViewProvider(context, index);
+    const modelUsageViewProvider = new ModelUsageViewProvider(context, index, analyticsService);
     context.subscriptions.push(
         vscode.window.registerWebviewViewProvider(ModelUsageViewProvider.viewType, modelUsageViewProvider)
     );
@@ -921,10 +929,10 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
                 webviewPanel.onDidDispose(() => { /* VS Code handles cleanup */ }, null, context.subscriptions);
                 webviewPanel.webview.onDidReceiveMessage((msg: { type: string }) => {
                     if (msg.type === 'ready') {
-                        void webviewPanel.webview.postMessage({ type: 'update', data: AnalyticsPanel.build(index) });
+                        void webviewPanel.webview.postMessage({ type: 'update', data: AnalyticsPanel.build(index, analyticsService) });
                     }
                 }, undefined, context.subscriptions);
-                void webviewPanel.webview.postMessage({ type: 'update', data: AnalyticsPanel.build(index) });
+                void webviewPanel.webview.postMessage({ type: 'update', data: AnalyticsPanel.build(index, analyticsService) });
             }
         })
     );
@@ -987,7 +995,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 
     // Refresh Analytics panel (editor tab) and sidebar view when index changes
     const analyticsListener = index.addChangeListener(() => {
-        AnalyticsPanel.refresh(index);
+        AnalyticsPanel.refresh(index, analyticsService);
         analyticsViewProvider.refresh();
     });
     context.subscriptions.push(analyticsListener);
@@ -2768,7 +2776,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 
     context.subscriptions.push(
         vscode.commands.registerCommand('chatwizard.showAnalytics', () => {
-            AnalyticsPanel.show(context, index);
+            AnalyticsPanel.show(context, index, analyticsService);
         })
     );
 
@@ -2784,7 +2792,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
             const summaries = index.getAllSummaries();
             const sessions = summaries
                 .map(s => index.get(s.id))
-                .filter((s): s is NonNullable<typeof s> => s !== null);
+                .filter((s): s is Session => s !== null && s !== undefined);
             if (sessions.length === 0) {
                 void vscode.window.showInformationMessage('No sessions found to generate digest.');
                 return;
@@ -3730,7 +3738,15 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
             // is no "current location" to link to, so nothing is proposed.
             if (openFolders.length > 0) {
                 try {
-                    const candidates = workspaceLinker.candidates(openFolders);
+                    // Folders that any chat source still knows about, even when they
+                    // were never fingerprinted (a rename that happened before Chat
+                    // Wizard ran there leaves no identity row behind). Their chats are
+                    // on disk, so they have to take part in matching — otherwise the
+                    // old chats stay invisible with nothing in the log explaining why.
+                    const observedPaths = allAvailable
+                        .map(ws => ws.workspacePath)
+                        .filter((p): p is string => typeof p === 'string' && p.trim().length > 0);
+                    const candidates = workspaceLinker.candidates(openFolders, observedPaths);
                     const linkedNow = workspaceLinker.applyCandidates(
                         candidates,
                         readFollowRenamesMode(),
@@ -4148,7 +4164,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
                     canSelectFolders: true, canSelectFiles: false, openLabel: 'Select Obsidian vault folder',
                 });
                 if (!uri?.[0]) { return; }
-                const sessions = index.getAllSummaries().map(s => index.get(s.id)).filter((s): s is NonNullable<typeof s> => s !== null);
+                const sessions = index.getAllSummaries().map(s => index.get(s.id)).filter((s): s is Session => s !== null && s !== undefined);
                 const exporter = new ObsidianExporter();
                 const result = await exporter.export(sessions, { targetDir: uri[0].fsPath, overwrite: false }, async (id) => {
                     return await sidecarStore.get(id) ?? undefined;
@@ -4168,7 +4184,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
                 }
                 const databaseId = await vscode.window.showInputBox({ prompt: 'Enter Notion database ID' });
                 if (!databaseId) { return; }
-                const sessions = index.getAllSummaries().map(s => index.get(s.id)).filter((s): s is NonNullable<typeof s> => s !== null);
+                const sessions = index.getAllSummaries().map(s => index.get(s.id)).filter((s): s is Session => s !== null && s !== undefined);
                 const exporter = new NotionExporter();
                 void vscode.window.showInformationMessage(`Exporting ${sessions.length} sessions to Notion…`);
                 const result = await exporter.export(sessions, { databaseId, apiKey });

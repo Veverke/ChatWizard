@@ -3,7 +3,13 @@
 import * as fs from 'fs';
 import * as path from 'path';
 import { Session, Message, CodeBlock, ParseResult } from '../types/index';
-import { isUnfinishedTailLine } from './jsonlRead';
+import {
+    isUnfinishedTailLine,
+    jsonlTailStateFor,
+    lineBoundaryBytes,
+    readJsonlAppendOnlyTail,
+    JsonlTailState,
+} from './jsonlRead';
 
 // SEC-7: Default maximum size of a single JSONL line (characters) before it is skipped.
 // Configurable via chatwizard.maxLineLengthChars.
@@ -136,15 +142,57 @@ export function extractCodeBlocks(
 }
 
 /**
+ * Where a previous parse of the *same* file stopped, so this one can read only
+ * the bytes appended since (audit HP‑5).
+ *
+ * Only meaningful for a transcript that is appended to from beginning to end
+ * (Claude Code writes one JSON line per event and never rewrites the file), and
+ * only safe while `state` still describes the file on disk — `parseClaudeSession`
+ * verifies that itself and falls back to a full read, so a caller can never make
+ * it parse a prefix it does not hold.
+ */
+export interface ClaudeResumeContext {
+    /** The session the previous parse of this file produced. */
+    previous: Session;
+    /** Anchor that previous parse returned (`ClaudeParseResult.anchor`). */
+    state: JsonlTailState;
+}
+
+/** What `parseClaudeSession()` reports beyond the session itself. */
+export interface ClaudeParseResult extends ParseResult {
+    /** True when only the appended tail was read (a resume context was used). */
+    tailParsed: boolean;
+    /**
+     * Anchor for the *next* parse of the same file, or `undefined` when there is
+     * nothing to resume from (no complete line yet, or the file is unreadable).
+     */
+    anchor?: JsonlTailState;
+}
+
+/**
  * Parses a Claude Code JSONL conversation file into a Session.
  *
  * @param filePath      Absolute path to the .jsonl file
  * @param maxLineChars  Lines longer than this (chars) are replaced by a skipped-message
  *                      placeholder instead of being silently dropped.
  *                      Defaults to DEFAULT_MAX_LINE_CHARS.
+ * @param resume        When the previous parse of this same file is still in
+ *                      memory, the bytes it did not read are the only ones that
+ *                      need parsing. Everything already parsed is carried over
+ *                      from `resume.previous`, so the result is the same session
+ *                      a full parse of the file would produce — verified in
+ *                      `test/e2e/incrementalJsonlParse.e2e.test.ts`.
+ *                      A resume context that no longer fits the file (truncated,
+ *                      rewritten, moved off a line boundary) is ignored and the
+ *                      file is read whole.
  */
-export function parseClaudeSession(filePath: string, maxLineChars = DEFAULT_MAX_LINE_CHARS): ParseResult {
+export function parseClaudeSession(
+    filePath: string,
+    maxLineChars = DEFAULT_MAX_LINE_CHARS,
+    resume?: ClaudeResumeContext
+): ClaudeParseResult {
     const errors: string[] = [];
+    const epoch = new Date(0).toISOString();
 
     const filenameId = path.basename(filePath, path.extname(filePath));
     const emptySession: Session = {
@@ -155,17 +203,35 @@ export function parseClaudeSession(filePath: string, maxLineChars = DEFAULT_MAX_
         workspacePath: undefined,
         messages: [],
         filePath,
-        createdAt: new Date(0).toISOString(),
-        updatedAt: new Date(0).toISOString(),
+        createdAt: epoch,
+        updatedAt: epoch,
     };
 
+    // Read the file — or, when the caller still holds the previous parse of it,
+    // only the bytes appended since (a live chat appends every few seconds, and
+    // re-reading + re-parsing the whole transcript each time is what made long
+    // chats slow down). `resumed` is set *only* when the tail read succeeded, so
+    // a stale resume context degrades to exactly the old behaviour.
     let raw: string;
-    try {
-        raw = fs.readFileSync(filePath, 'utf-8');
-    } catch (err: unknown) {
-        const message = err instanceof Error ? err.message : String(err);
-        errors.push(`Failed to read file: ${message}`);
-        return { session: emptySession, errors };
+    let anchor: JsonlTailState | undefined;
+    let resumed: Session | undefined;
+
+    const tail = resume && resume.previous
+        ? readJsonlAppendOnlyTail(filePath, resume.state)
+        : undefined;
+    if (tail) {
+        raw = tail.raw;
+        anchor = tail.state;
+        resumed = resume?.previous;
+    } else {
+        try {
+            raw = fs.readFileSync(filePath, 'utf-8');
+        } catch (err: unknown) {
+            const message = err instanceof Error ? err.message : String(err);
+            errors.push(`Failed to read file: ${message}`);
+            return { session: emptySession, errors, tailParsed: false };
+        }
+        anchor = jsonlTailStateFor(filePath, lineBoundaryBytes(raw));
     }
 
     const lines = raw.split('\n');
@@ -252,9 +318,15 @@ export function parseClaudeSession(filePath: string, maxLineChars = DEFAULT_MAX_
         }
     }
 
-    const resolvedId = sessionId ?? filenameId;
+    // The session the previous parse of this same file produced (only set when
+    // the tail read succeeded). Everything it already resolved — id, title,
+    // workspace, model, the messages of the head and the dates — is carried over,
+    // because none of it can be recovered from the appended bytes alone.
+    const head = resumed;
 
-    const messages: Message[] = [];
+    const resolvedId = sessionId ?? head?.id ?? filenameId;
+
+    const messages: Message[] = head ? [...head.messages] : [];
 
     for (const entry of entries) {
         if (entry.type !== 'human' && entry.type !== 'user' && entry.type !== 'assistant') {
@@ -304,7 +376,12 @@ export function parseClaudeSession(filePath: string, maxLineChars = DEFAULT_MAX_
 
     let title: string;
     if (summaryText) {
+        // A compaction summary is appended as a `type: "summary"` line, so a
+        // resumed parse can still (re)title the chat — the tail wins here.
         title = summaryText;
+    } else if (head) {
+        // The title rule reads the *first* user turn, which lives in the head.
+        title = head.title;
     } else {
         const firstUserMessage = messages.find((m) => m.role === 'user');
         const raw = firstUserMessage?.content ?? '';
@@ -325,16 +402,34 @@ export function parseClaudeSession(filePath: string, maxLineChars = DEFAULT_MAX_
     // Skipped oversized lines already show up as inline placeholder messages, so
     // listing each one in the banner would only repeat them; collapse them into a
     // single summary line. Every other error is listed verbatim.
+    //
+    // On a resumed parse the head's errors (and its skipped-line placeholders) are
+    // still part of the chat, so they carry over and the collapsed summary is
+    // recounted over the whole session — otherwise a chat that skipped one
+    // oversized line would grow a second "1 message(s) were not shown" line on
+    // every append.
     const realErrors = errors.filter(e => !e.includes('skipped — length'));
     const skippedErrors = errors.filter(e => e.includes('skipped — length'));
-    const parseErrors = [...realErrors];
-    if (skippedErrors.length > 0) {
+    const parseErrors = [
+        ...(head?.parseErrors ?? []).filter(e => !e.includes('message(s) were not shown')),
+        ...realErrors,
+    ];
+    const skippedTotal = (head ? head.messages.filter(m => m.skipped).length : 0) + skippedErrors.length;
+    if (skippedTotal > 0) {
         parseErrors.push(
-            `${skippedErrors.length} message(s) were not shown because their source lines exceed ` +
+            `${skippedTotal} message(s) were not shown because their source lines exceed ` +
             `the size limit (chatwizard.maxLineLengthChars). ` +
             `Inline notices mark their position in the conversation.`
         );
     }
+
+    // Feature 45: compacted session detection — a summary carried over from the
+    // head keeps the flag even when the appended bytes contain no new summary.
+    const compactionSummary = summaryText ?? head?.compactionSummary;
+
+    // `createdAt` is a property of the head (the first line ever written), so a
+    // resumed parse keeps it instead of adopting the first *appended* timestamp.
+    const headCreatedAt = head && head.createdAt !== epoch ? head.createdAt : undefined;
 
     return {
         session: {
@@ -342,23 +437,25 @@ export function parseClaudeSession(filePath: string, maxLineChars = DEFAULT_MAX_
             title,
             source: 'claude',
             workspaceId: resolvedId,
-            workspacePath,
-            model,
+            workspacePath: workspacePath ?? head?.workspacePath,
+            model: model ?? head?.model,
             messages,
             filePath,
             fileSizeBytes,
-            createdAt: createdAt ?? fallbackTime ?? new Date(0).toISOString(),
-            updatedAt: updatedAt ?? fallbackTime ?? new Date(0).toISOString(),
+            createdAt: headCreatedAt ?? createdAt ?? fallbackTime ?? epoch,
+            updatedAt: updatedAt ?? head?.updatedAt ?? fallbackTime ?? epoch,
             // The Sessions view renders these as a ⚠ badge + banner, and the
             // cache persists them — a damaged transcript stays visible instead
             // of being reported only in the output channel.
             ...(parseErrors.length > 0 ? { parseErrors } : {}),
             // Feature 45: compacted session detection
-            ...(summaryText !== undefined ? {
+            ...(compactionSummary !== undefined ? {
                 isCompacted: true,
-                compactionSummary: summaryText,
+                compactionSummary,
             } : {}),
         },
         errors,
+        tailParsed: head !== undefined,
+        anchor,
     };
 }

@@ -11,7 +11,12 @@ import {
     getCopilotAgentHostDbPaths,
     primeCopilotAgentHostTitlesAsync,
 } from '../readers/copilotAgentHostDb';
-import { parseClaudeSession, DEFAULT_MAX_LINE_CHARS } from '../parsers/claude';
+import {
+    parseClaudeSession,
+    DEFAULT_MAX_LINE_CHARS,
+    ClaudeParseResult,
+} from '../parsers/claude';
+import type { JsonlTailState } from '../parsers/jsonlRead';
 import {
     discoverCopilotWorkspaces,
     discoverCopilotWorkspacesAsync,
@@ -84,6 +89,21 @@ export class ChatWizardWatcher implements vscode.Disposable {
     private _skipKnownFiles: Set<string> | null = null;
     /** Guards against two concurrent reconciliation passes (restart while running). */
     private _reconciling = false;
+    /**
+     * Where the last parse of each append-only transcript stopped (audit HP‑5).
+     *
+     * A live chat *appends* to its JSONL on every turn; re-reading and re-parsing
+     * the whole file each time is what made the extension slower the longer a
+     * chat ran. Holding the previous parse lets the next one read only the bytes
+     * that were added — see `parseClaudeSession(…, resume)`.
+     *
+     * Bounded on purpose (the HP‑2 rule: nothing that can be re-parsed should be
+     * retained without a cap). Only transcripts that are being appended to stay
+     * here; anything else is evicted oldest-first.
+     */
+    private readonly _jsonlAnchors = new Map<string, { result: ClaudeParseResult; state: JsonlTailState }>();
+    /** How many live append-only transcripts keep a resume anchor (LRU). */
+    private static readonly MAX_JSONL_ANCHORS = 8;
 
     constructor(index: SessionIndex, channel: vscode.OutputChannel, scopeManager: WorkspaceScopeManager) {
         this.index = index;
@@ -197,6 +217,9 @@ export class ChatWizardWatcher implements vscode.Disposable {
             claudeWatcher.onDidDelete((uri) => {
                 const sessionId = path.basename(uri.fsPath, '.jsonl');
                 this.index.remove(sessionId);
+                // Drop the resume anchor too: the file is gone, so there is nothing
+                // to append to (and the anchor would pin its body in memory).
+                this._jsonlAnchors.delete(uri.fsPath);
                 this.channel.appendLine(`[live] removed session ${sessionId}`);
             });
 
@@ -1932,6 +1955,52 @@ this.index.remove(taskId);
     }
 
     /**
+     * Parses one Claude JSONL transcript, reading only the appended bytes when the
+     * previous parse of the *same* file is still held (audit HP‑5).
+     *
+     * A live chat appends a line (or a few) every turn. Without this, each
+     * debounced change re-read and re-parsed the whole file — the longer the chat,
+     * the slower every append, which is the tail-latency half of why long agent
+     * sessions felt heavy. The resume anchor is dropped (and the file read whole)
+     * whenever the file could have been rewritten, so correctness never depends on
+     * the transcript being append-only: `parseClaudeSession` itself verifies the
+     * head fingerprint and the line boundary before it trusts the offset.
+     *
+     * @param filePath     Absolute path to the `.jsonl` transcript.
+     * @param maxLineChars Oversized-line limit (`chatwizard.maxLineLengthChars`).
+     */
+    private _parseClaudeTranscript(filePath: string, maxLineChars: number): ClaudeParseResult {
+        const anchor = this._jsonlAnchors.get(filePath);
+        const result = parseClaudeSession(
+            filePath,
+            maxLineChars,
+            anchor ? { previous: anchor.result.session, state: anchor.state } : undefined
+        );
+
+        if (result.anchor) {
+            // LRU: re-insert so the transcripts being appended to stay anchored.
+            this._jsonlAnchors.delete(filePath);
+            this._jsonlAnchors.set(filePath, { result, state: result.anchor });
+            while (this._jsonlAnchors.size > ChatWizardWatcher.MAX_JSONL_ANCHORS) {
+                const oldest = this._jsonlAnchors.keys().next();
+                if (oldest.done) { break; }
+                this._jsonlAnchors.delete(oldest.value);
+            }
+        } else {
+            this._jsonlAnchors.delete(filePath);
+        }
+
+        if (anchor && result.tailParsed) {
+            this.channel.appendLine(
+                `[live] tail-parsed claude session ${result.session.id} ` +
+                `(${result.session.messages.length} message(s), ` +
+                `${result.session.fileSizeBytes ?? 0} byte transcript)`
+            );
+        }
+        return result;
+    }
+
+    /**
      * Parse a single session file and return the Session object, or null if it
      * should be skipped (empty, epoch-dated, or parse error).
      * Does NOT modify the index — call index.upsert() or batchUpsert() separately.
@@ -1946,7 +2015,7 @@ this.index.remove(taskId);
             if (source === 'claude') {
                 const maxLineChars = vscode.workspace.getConfiguration('chatwizard')
                     .get<number>('maxLineLengthChars', DEFAULT_MAX_LINE_CHARS);
-                const result = parseClaudeSession(filePath, maxLineChars);
+                const result = this._parseClaudeTranscript(filePath, maxLineChars);
                 if (result.errors.length > 0) {
                     const key = `${filePath}:${result.errors.join(';')}`;
                     if (!this._loggedParseWarnings.has(key)) {
@@ -1958,6 +2027,9 @@ this.index.remove(taskId);
                 // plus one summary line for skipped oversized lines), so the
                 // banner, the ⚠ decoration and the cache all agree on it.
                 if (result.session.messages.length === 0 || result.session.createdAt === new Date(0).toISOString()) {
+                    // Nothing usable in the file: drop the anchor too, so a file that
+                    // later becomes a real transcript is read from the start.
+                    this._jsonlAnchors.delete(filePath);
                     return null;
                 }
                 return result.session;
