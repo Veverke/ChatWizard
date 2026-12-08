@@ -1,0 +1,143 @@
+name: discussion-publish
+
+# Runs **after** a human merges a generated draft: the merge is the approval, and
+# this is the only workflow that touches GitHub Discussions.
+#
+# Why the PAT: `GITHUB_TOKEN` has no `discussions` permission, so it cannot create
+# a Discussion no matter what `permissions:` says. `DISCUSSION_BOT_TOKEN` is a
+# personal access token with Discussions: read/write — the first step fails with an
+# explicit message when it is missing, because a raw GraphQL 401 is unreadable.
+#
+# Why this job is cheap: only `js-yaml` (a devDependency) is needed at runtime, so
+# there is no VS Code download, no native rebuild and no `npm run build` — the job
+# finishes in well under a minute.
+#
+# Exit codes: `0` published / already published / validated, `2` the merged article
+# fails the structural contract (red — a human merged something that no longer
+# holds up), `1` anything else.
+
+on:
+  push:
+    branches: [main]
+    paths:
+      # The only glob the pipeline watches. An article and its PNG folder share a
+      # stem, so the images cannot change without the `.md` changing too.
+      - 'content/discussions/**.md'
+  workflow_dispatch:
+    inputs:
+      file:
+        description: 'Article to publish (blank = the files the last commit touched)'
+        required: false
+        default: ''
+      dry_run:
+        description: 'Validate and print the body without creating a Discussion'
+        type: boolean
+        required: false
+        default: false
+
+permissions:
+  # `contents: write` is for committing the registry back, nothing else.
+  contents: write
+
+concurrency:
+  group: discussion-publish
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # `git diff HEAD^ HEAD` is how the touched articles are found, and
+          # `git rev-parse HEAD` is the `sourceSha` the registry records.
+          fetch-depth: 0
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+
+      - name: Check the Discussions token
+        # A dry run needs no secret: the CLI falls back to `--offline` and prints
+        # the rendered body. Everything else must have the PAT.
+        if: inputs.dry_run != true
+        env:
+          DISCUSSION_BOT_TOKEN: ${{ secrets.DISCUSSION_BOT_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ -z "${DISCUSSION_BOT_TOKEN:-}" ]; then
+            echo '::error::DISCUSSION_BOT_TOKEN is not set. Publishing needs a personal access token with Discussions: read/write (Contents: read/write, Pull requests: read/write). GITHUB_TOKEN cannot create Discussions, which is why this is a separate secret.'
+            exit 1
+          fi
+
+      # `--ignore-scripts` keeps husky's `prepare` out of the way; the commit below
+      # runs in a checkout nobody develops in.
+      - name: Install dependencies
+        run: npm ci --ignore-scripts
+
+      - name: Publish the merged article
+        id: publish
+        env:
+          DISCUSSION_BOT_TOKEN: ${{ secrets.DISCUSSION_BOT_TOKEN }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          # Inputs go through the environment, never through `${{ }}` inside the
+          # script body: a path is data, and interpolating data into a shell
+          # command is how an injection gets in.
+          FILE_INPUT: ${{ inputs.file }}
+          DRY_RUN_INPUT: ${{ inputs.dry_run }}
+        run: |
+          set -uo pipefail
+          args=()
+          if [ -n "${FILE_INPUT:-}" ]; then
+            args+=("--file" "$FILE_INPUT")
+          fi
+          if [ "${DRY_RUN_INPUT:-false}" = "true" ]; then
+            args+=("--dry-run")
+          fi
+
+          set +e
+          npx tsx scripts/discussions/publish.ts "${args[@]}" 2>&1 | tee /tmp/publish.txt
+          code=${PIPESTATUS[0]}
+          set -e
+
+          echo "exit_code=$code" >> "$GITHUB_OUTPUT"
+          {
+            echo '### Discussion publication'
+            echo '```'
+            cat /tmp/publish.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          case "$code" in
+            0)
+              echo 'Result: the merged article is published, or was already.' >> "$GITHUB_STEP_SUMMARY"
+              ;;
+            2)
+              echo 'Result: the merged article fails the structural contract — see the rule list above.' >> "$GITHUB_STEP_SUMMARY"
+              exit 2
+              ;;
+            *)
+              echo "Result: unexpected failure (exit $code). If it names DISCUSSION_BOT_TOKEN, the token expired or lacks Discussions: read/write." >> "$GITHUB_STEP_SUMMARY"
+              exit "$code"
+              ;;
+          esac
+
+      # The registry is the only durable memory the pipeline has, and losing it is
+      # how a topic gets published twice — so it is committed by the bot, in its own
+      # commit, with `[skip ci]` because nothing in this file is worth re-running.
+      - name: Commit the registry
+        if: success()
+        run: |
+          set -euo pipefail
+          registry=$(node -e "const y=require('js-yaml');const fs=require('fs');process.stdout.write(y.load(fs.readFileSync('.github/discussion-bot.yml','utf8')).tracking.file||'discussion-registry.json')")
+          if [ -z "$(git status --porcelain -- "$registry")" ]; then
+            echo "Registry unchanged — nothing to commit." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add "$registry"
+          git commit -m 'chore(discussions): record the published discussion [skip ci]'
+          git push

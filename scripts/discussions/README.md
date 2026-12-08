@@ -22,15 +22,17 @@ Design: `github-discussion-generator.md`. Build plan:
 | `npm run discussions:publish` | on merge to `main` (`.github/workflows/discussion-publish.yml`) | merged article → GitHub Discussion (Phase 6) |
 | `npm run discussions:analytics` | weekly cron (`.github/workflows/discussion-analytics.yml`) | refresh `registry.performance` (Phase 7) |
 
-**Status:** phase 5 of 8. The contracts (`types`, `config`, `markdown`,
+**Status:** phase 6 of 8. The contracts (`types`, `config`, `markdown`,
 `registry`), the Documentation Analyzer (`docAnalyzer`), the Topic Selection
 Engine (`topicSelector`), the E2E gate (`scenarioGate`), the screen capture
 adapters (`screenCapture`), the PNG asset collector (`screenshotCollector`), the
 article generator (`articleGenerator`), the LLM providers (`llmProviders`), the
-article validator (`articleValidator`) and the PR publisher (`prPublisher`) exist,
-together with the `inspect`, `discover`, `verify`, `generate` and `pr` CLIs and
-the `discussion-generate` workflow. Each npm script above is added by the phase
-that ships its CLI, so `publish` and `analytics` do not exist yet.
+article validator (`articleValidator`), the PR publisher (`prPublisher`), the
+GraphQL client (`githubClient`) and the Discussion publisher (`publisher`) exist,
+together with the `inspect`, `discover`, `verify`, `generate`, `pr` and `publish`
+CLIs and the `discussion-generate` and `discussion-publish` workflows. Each npm
+script above is added by the phase that ships its CLI, so `analytics` does not
+exist yet.
 
 Nothing in the pipeline ever writes to `README.md`, `docs/**` or
 `CHANGELOG.md`: sources are read-only by design. Generated articles and their
@@ -272,6 +274,50 @@ discarded and the template article ships — and the reason lands in
 `frontmatter.llm.unavailableReason` so a reviewer knows. A model outage is a
 warning, never a red build.
 
+## What publication does (phase 6)
+
+Merging the PR is the approval, and it is the only trigger: `discussion-publish`
+runs on `push` to `main` filtered to `content/discussions/**.md`, so the workflow
+that creates Discussions cannot be reached any other way.
+
+```text
+content/discussions/<stem>.md (merged)
+  → parse the frontmatter
+  → substitute every {{RAW_BASE}} with
+      https://raw.githubusercontent.com/<owner>/<repo>/<defaultBranch>   (the images)
+  → validate(atPublish: true)              → exit 2 if the file no longer holds up
+  → dedup 1: registry.published            → exit 0 "already published"
+  → dedup 2: normalised title on GitHub    ┐
+  → dedup 3: frontmatter.discussionNumber  ┴→ exit 0 "recorded" (no new Discussion)
+  → getRepoAndCategory(publishing.category) → names the real categories on a typo
+  → createDiscussion                       → one Discussion
+  → registry.published += entry, registry.topics -= topic
+  → the workflow commits the registry back
+```
+
+The three dedup checks are independent on purpose, and any one of them is enough:
+
+| Check | Catches | Cost |
+|---|---|---|
+| `registry.published` | every rerun that ever completed | one file read, **no request** |
+| `normalizeTitle` match on GitHub | the run that created the Discussion and died before committing the registry, and a hand-written duplicate | one paginated query |
+| `frontmatter.discussionNumber` | a Discussion whose title was later reworded | nothing |
+
+A hit on either of the last two is **recoverable**: the run records the existing
+Discussion instead of creating a second one, which is what makes a partial failure
+self-healing rather than merely idempotent. A dry run and an offline run
+(`--offline`, no network at all) print the rendered body so the substituted image
+URLs can be checked before anything is created.
+
+| Exit | Meaning | In CI |
+|---|---|---|
+| `0` | published, already published, or validated | green |
+| `1` | unexpected error (missing token, transport, bad category, no checkout) | red |
+| `2` | the merged article fails the structural contract | red |
+
+`--dry-run` without a token drops to offline instead of failing, so the article can
+be checked on a laptop without a PAT.
+
 ## The shape of one cycle
 
 ```text
@@ -337,7 +383,8 @@ npx tsx scripts/discussions/publish.ts --file content/discussions/<date>-<topic>
 Exit codes for `generate` / `pr`: `0` success, `1` unexpected error,
 `2` validation errors, `3` E2E gate blocked, `4` nothing to publish. Codes `3`
 and `4` are **neutral** in CI — an unready feature is a normal outcome, not a
-failure, so the weekly schedule never spams red builds.
+failure, so the weekly schedule never spams red builds. `publish` uses `0`
+(published / already published / validated), `1` (error) and `2` (invalid).
 
 ### Screenshots
 
