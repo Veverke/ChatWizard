@@ -21,15 +21,43 @@ Design: `github-discussion-generator.md`. Build plan:
 | `npm run discussions:publish` | on merge to `main` (`.github/workflows/discussion-publish.yml`) | merged article → GitHub Discussion (Phase 6) |
 | `npm run discussions:analytics` | weekly cron (`.github/workflows/discussion-analytics.yml`) | refresh `registry.performance` (Phase 7) |
 
-**Phase 0 status:** only the contracts exist so far — `src/discussionBot/`
-(`types`, `config`, `markdown`, `registry`) plus `.github/discussion-bot.yml`.
-Each npm script above is added by the phase that ships its CLI, so none of the
-CLIs exist yet; only the engine modules, the config file and the unit suites do.
+**Status:** phase 1 of 8. The contracts (`types`, `config`, `markdown`,
+`registry`), the Documentation Analyzer (`docAnalyzer`) and the `inspect` CLI
+exist. Each npm script above is added by the phase that ships its CLI, so
+`discover`, `generate`, `pr`, `publish` and `analytics` do not exist yet.
 
 Nothing in the pipeline ever writes to `README.md`, `docs/**` or
 `CHANGELOG.md`: sources are read-only by design. Generated articles and their
 PNGs live under `content/discussions/` (not git-ignored — they are meant to be
 committed).
+
+## What the analyzer extracts (phase 1)
+
+`npm run discussions:inspect` prints the `FeatureInventory` — the factual
+substrate every article is generated from. It reads only the `sources` listed in
+`.github/discussion-bot.yml` and is a pure function of their contents, so two
+runs over the same files produce a byte-identical inventory.
+
+| Source | Signal | Rule |
+|---|---|---|
+| `docs/user-guide.md` | the `##` sections | one `Feature` per `##`; `id` = slug of the heading |
+| `docs/architecture.md`, `docs/intent.md` | `##` / `###` headings | `sectionRefs` on an existing feature; never a new feature |
+| `README.md` | `- **Label** — sentence` bullets under *What you get* / *Feature tour* | merges by label, otherwise creates a feature |
+| `CHANGELOG.md` | `### <area> — <what changed>` blocks | `sectionRefs`, matched on the block's area only |
+| all | fenced code blocks | counted, never copied (phase 4's `E_SOURCE_PASTE` uses the count) |
+
+```powershell
+npm run discussions:inspect               # JSON inventory on stdout
+npm run discussions:inspect -- --summary  # one line per feature
+npm run discussions:inspect -- --root ../other-repo
+```
+
+Warnings (a configured source that does not exist, say) go to **stderr** so the
+JSON stays pipeable, and they never fail the run. Denied headings —
+`Known Limitations`, `Feedback`, `Table of Contents`, `Troubleshooting` — are
+dropped by the analyzer itself, so they cannot reach an article through any code
+path. A `##` line inside a fenced code block is not a heading.
+
 
 ## The shape of one cycle
 

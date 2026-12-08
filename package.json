@@ -2493,6 +2493,7 @@
     "test:flaky": "node scripts/detect-flaky.mjs",
     "smoke": "tsx scripts/smoke-test-mcp-server.ts && tsx scripts/smoke-test-phase4.ts",
     "e2e:mcp": "tsx scripts/e2e-mcp-scenarios.ts",
+    "discussions:inspect": "tsx scripts/discussions/inspect.ts",
     "package:vsix:win32-x64": "npm run rebuild:native && npm run bundle && node scripts/package-vsix.mjs win32-x64",
     "package:vsix:linux-x64": "npm run rebuild:native && npm run bundle && node scripts/package-vsix.mjs linux-x64",
     "package:vsix:darwin-x64": "npm run rebuild:native && npm run bundle && node scripts/package-vsix.mjs darwin-x64",
