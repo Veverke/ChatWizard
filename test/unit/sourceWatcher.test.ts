@@ -1,9 +1,14 @@
 // test/unit/sourceWatcher.test.ts
 // Unit tests for the ISourceWatcher interface contract.
 // Tests use a simple in-memory stub to verify:
-//   - buildIndex() runs in parallel (max time ≈ max(t_source))
+//   - buildIndex() calls run concurrently (all sources in flight at once)
 //   - startWatching() is called after buildIndex()
 //   - dispose() cleans up all watchers
+//
+// Concurrency is asserted structurally (how many buildIndex() calls overlap)
+// rather than with wall-clock comparisons: on a loaded CI runner a single
+// event-loop stall can make a genuinely parallel run slower than sum(delays),
+// which made the previous `parallelMs < sumMs` assertion flaky on macOS.
 
 import * as assert from 'assert';
 import { ISourceWatcher } from '../../src/watcher/ISourceWatcher';
@@ -28,30 +33,62 @@ function makeSession(id: string): Session {
 }
 
 /**
+ * Records how many `buildIndex()` calls are in flight at the same time.
+ *
+ * Used instead of timer arithmetic: `maxActive === watchers.length` proves the
+ * orchestration indexes every source concurrently, while a serial
+ * `for … of await` loop peaks at 1. This is deterministic regardless of how
+ * slowly the runner schedules timers.
+ */
+class ConcurrencyProbe {
+    public maxActive = 0;
+    private _active = 0;
+
+    public enter(): void {
+        this._active++;
+        if (this._active > this.maxActive) {
+            this.maxActive = this._active;
+        }
+    }
+
+    public exit(): void {
+        this._active--;
+    }
+}
+
+/**
  * Stub watcher that records calls and returns a fixed session.
  * `buildDelay` controls simulated async work duration.
+ * An optional `probe` observes buildIndex() overlap.
  */
 class StubSourceWatcher implements ISourceWatcher {
     public readonly sourceId: string;
     private readonly _session: Session;
     private readonly _buildDelay: number;
+    private readonly _probe?: ConcurrencyProbe;
 
     public buildIndexCallCount = 0;
     public startWatchingCallCount = 0;
     public disposeCallCount = 0;
 
-    constructor(id: string, buildDelay = 0) {
+    constructor(id: string, buildDelay = 0, probe?: ConcurrencyProbe) {
         this.sourceId = id;
         this._session = makeSession(id);
         this._buildDelay = buildDelay;
+        this._probe = probe;
     }
 
     async buildIndex(): Promise<Session[]> {
         this.buildIndexCallCount++;
-        if (this._buildDelay > 0) {
-            await new Promise<void>(r => setTimeout(r, this._buildDelay));
+        this._probe?.enter();
+        try {
+            if (this._buildDelay > 0) {
+                await new Promise<void>(r => setTimeout(r, this._buildDelay));
+            }
+            return [this._session];
+        } finally {
+            this._probe?.exit();
         }
-        return [this._session];
     }
 
     startWatching(): void {
@@ -87,27 +124,44 @@ suite('ISourceWatcher contract', () => {
         assert.strictEqual(watcher.disposeCallCount, 1);
     });
 
-    test('parallel buildIndex is faster than serial (max vs sum)', async () => {
-        const DELAY = 50; // ms per source
+    test('parallel buildIndex keeps every source in flight at once (max vs sum)', async () => {
+        const DELAY = 50; // ms per source — just needs to exceed timer jitter
+        const probe = new ConcurrencyProbe();
         const watchers: ISourceWatcher[] = [
-            new StubSourceWatcher('s1', DELAY),
-            new StubSourceWatcher('s2', DELAY),
-            new StubSourceWatcher('s3', DELAY),
+            new StubSourceWatcher('s1', DELAY, probe),
+            new StubSourceWatcher('s2', DELAY, probe),
+            new StubSourceWatcher('s3', DELAY, probe),
         ];
 
         // Parallel (as ChatWizardWatcher does via Promise.all)
-        const t0 = Date.now();
         const allSessions = (await Promise.all(watchers.map(w => w.buildIndex()))).flat();
-        const parallelMs = Date.now() - t0;
 
         assert.strictEqual(allSessions.length, 3, 'all sessions returned');
 
-        // Parallel time should be well under sum(delays) = 3 * DELAY
-        const sumMs = DELAY * watchers.length;
-        assert.ok(
-            parallelMs < sumMs,
-            `Parallel build (${parallelMs}ms) should be < serial sum (${sumMs}ms)`
+        // Parallel means max(duration), not sum(durations): every source must be
+        // building at the same instant. Asserted structurally so a busy runner
+        // cannot fail the test the way `parallelMs < delay * n` did.
+        assert.strictEqual(
+            probe.maxActive,
+            watchers.length,
+            `expected all ${watchers.length} sources in flight together, saw at most ${probe.maxActive}`
         );
+    });
+
+    test('serial buildIndex orchestration is detected as non-parallel (guard)', async () => {
+        const DELAY = 10;
+        const probe = new ConcurrencyProbe();
+        const watchers: ISourceWatcher[] = [
+            new StubSourceWatcher('s1', DELAY, probe),
+            new StubSourceWatcher('s2', DELAY, probe),
+        ];
+
+        // Serial orchestration: awaited one at a time — max concurrency is 1.
+        for (const watcher of watchers) {
+            await watcher.buildIndex();
+        }
+
+        assert.strictEqual(probe.maxActive, 1, 'a serial loop never overlaps two sources');
     });
 
     test('sourceId is read-only identifier', () => {
