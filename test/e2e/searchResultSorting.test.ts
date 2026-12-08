@@ -30,7 +30,7 @@ function makeSession(id: string, content: string, updatedAt?: string): Session {
 
 suite('S10 â€” Search Result Sorting', () => {
 
-    test('sorting 10,000 results completes in < 50 ms', function() {
+    test('sorting 10,000 results completes in < 200 ms', function() {
         this.timeout(60_000); // generous limit for index build
 
         const engine = new FullTextSearchEngine();
@@ -48,7 +48,7 @@ suite('S10 â€” Search Result Sorting', () => {
 
         assert.ok(
             elapsed < 200,
-            `sort of ${response.totalCount} results took ${elapsed.toFixed(2)} ms â€” expected < 50 ms`
+            `sort of ${response.totalCount} results took ${elapsed.toFixed(2)} ms — expected < 200 ms`
         );
         assert.ok(response.results.length > 0, 'expected results');
     });
