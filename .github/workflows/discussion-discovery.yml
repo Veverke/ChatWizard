@@ -1,0 +1,69 @@
+name: Discussion Discovery
+
+# Weekly cron that ranks the curated topic catalog and refreshes
+# `registry.topics` (`discussion-registry.json`).
+#
+# This is the only scheduled workflow in the pipeline: generation stays manual
+# until the catalog and the E2E scenarios are trusted. Discovery needs no
+# Discussions API access — it reads documentation, scores the catalog and commits
+# the ranking — so it runs on the repository's own `GITHUB_TOKEN`.
+
+on:
+  schedule:
+    # Mirrors `schedule.cron` in .github/discussion-bot.yml (Mondays, 10:00 UTC).
+    # GitHub Actions cannot read the YAML config, so the two are kept in sync by
+    # hand: change both, or neither.
+    - cron: '0 10 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: discussion-discovery
+  cancel-in-progress: false
+
+jobs:
+  discover:
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+
+      - name: Install dependencies (skip native builds — not needed here)
+        run: npm ci --ignore-scripts
+
+      - name: TypeScript strict typecheck
+        run: npx tsc --noEmit
+
+      - name: Rank the topic catalog
+        run: |
+          set -euo pipefail
+          npx tsx scripts/discussions/discover.ts | tee /tmp/discover.txt
+          {
+            echo '### Topic ranking'
+            echo '```'
+            cat /tmp/discover.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      # `tracking.file` in .github/discussion-bot.yml is `discussion-registry.json`
+      # for this repository; a fork that renames it has to change this path too.
+      - name: Commit the ranking when it changed
+        run: |
+          set -euo pipefail
+          registry=discussion-registry.json
+          if [ -z "$(git status --porcelain -- "$registry")" ]; then
+            echo 'Topic ranking unchanged — nothing to commit.' >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add "$registry"
+          git commit -m 'chore(discussions): refresh topic ranking [skip ci]'
+          git push

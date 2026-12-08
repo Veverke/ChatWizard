@@ -48,6 +48,12 @@ node_modules/**
 # scripts dir: not needed in the extension package
 scripts/**
 
+# GitHub Discussions automation artefacts: repository-only, never shipped.
+# Generated articles, their screenshots and the topic registry are content, not
+# extension code (see scripts/discussions/README.md).
+content/discussions/**
+discussion-registry.json
+
 # Temp / debug artifacts — never ship these
 temp_commands.txt
 chatwizard_tmp.zip

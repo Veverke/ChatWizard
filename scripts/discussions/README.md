@@ -21,10 +21,11 @@ Design: `github-discussion-generator.md`. Build plan:
 | `npm run discussions:publish` | on merge to `main` (`.github/workflows/discussion-publish.yml`) | merged article → GitHub Discussion (Phase 6) |
 | `npm run discussions:analytics` | weekly cron (`.github/workflows/discussion-analytics.yml`) | refresh `registry.performance` (Phase 7) |
 
-**Status:** phase 1 of 8. The contracts (`types`, `config`, `markdown`,
-`registry`), the Documentation Analyzer (`docAnalyzer`) and the `inspect` CLI
-exist. Each npm script above is added by the phase that ships its CLI, so
-`discover`, `generate`, `pr`, `publish` and `analytics` do not exist yet.
+**Status:** phase 2 of 8. The contracts (`types`, `config`, `markdown`,
+`registry`), the Documentation Analyzer (`docAnalyzer`), the Topic Selection
+Engine (`topicSelector`) and the `inspect` + `discover` CLIs exist. Each npm
+script above is added by the phase that ships its CLI, so `generate`, `pr`,
+`publish` and `analytics` do not exist yet.
 
 Nothing in the pipeline ever writes to `README.md`, `docs/**` or
 `CHANGELOG.md`: sources are read-only by design. Generated articles and their
@@ -57,6 +58,53 @@ JSON stays pipeable, and they never fail the run. Denied headings —
 `Known Limitations`, `Feedback`, `Table of Contents`, `Troubleshooting` — are
 dropped by the analyzer itself, so they cannot reach an article through any code
 path. A `##` line inside a fenced code block is not a heading.
+
+## What discovery ranks (phase 2)
+
+`npm run discussions:discover` scores every catalog entry, prints the ranking and
+merges it into `registry.topics`. Nothing is random:
+
+```text
+score = 0.35*seo + 0.30*userValue + 0.20*marketing + 0.15*novelty
+        - 1000  already in registry.published     (hard block: never selected)
+        -  500  title already on GitHub            (soft: deprioritised)
+        -  250  scenario missing, requireE2ETest   (hard block: not demonstrable)
+```
+
+The weights are `topics.weights` in the config, so a policy change is a
+reviewable diff. Ties break on `topicId`, which is what makes two runs over
+unchanged inputs produce a byte-identical registry — and therefore an empty
+`git status` (the weekly workflow commits only when the ranking actually moved).
+
+```powershell
+npm run discussions:discover                        # rank + write the registry
+npm run discussions:discover -- --dry-run           # rank only
+npm run discussions:discover -- --why recover-design-decisions   # every score term
+npm run discussions:discover -- --top 5             # shorter table
+npm run discussions:discover -- --root ../other-repo
+```
+
+`--why` prints each term with its source — `config`, `registry`, `github`,
+`gate`, `analytics` — so a ranking can always be explained after the fact. The
+chosen topic's `breakdown` is copied into the article frontmatter in phase 4, so
+the reasoning survives in the published artefact.
+
+Two things this CLI deliberately does **not** do:
+
+1. **Select an analyzer proposal.** Use-case bullets from the user guide are
+   written into `registry.topics` as `source: analyzer` stubs (with a warning
+   listing what a human still has to fill in). They are visible in the diff and
+   can never be published: `selectNext` refuses them, and so does the catalog
+   rule that only curated entries score.
+2. **Trust a scenario it has not run.** Discovery only checks whether
+   `test/e2e/discussion/<scenario>.test.ts` exists; a spec that is absent is
+   `missing` and blocks selection. The real verdict (`passed` / `failed`) comes
+   from the gate when an article is generated.
+
+Discovery needs no `DISCUSSION_BOT_TOKEN`: it reads documentation, scores the
+catalog and writes one JSON file. Until the phase-3 gate lands, every catalog
+entry is `missing` a scenario and the ranking prints `next: none — …` — which is
+the honest answer, not a failure.
 
 
 ## The shape of one cycle
