@@ -9,7 +9,8 @@
 // the registry store; Phase 1 adds the documentation analyzer; Phase 2 adds the
 // topic selection engine; Phase 3 adds the E2E gate, its screenshot capture and
 // the PNG asset collector; Phase 4 adds the deterministic article generator, the
-// LLM providers and the article validator. Later phases append `prPublisher`,
+// LLM providers and the article validator; Phase 5 adds the PR publisher that
+// turns a draft into a branch and a reviewable pull request. Later phases append
 // `githubClient`, `publisher` and `analytics`.
 //
 // Nothing here imports `vscode`, so the extension bundle never reaches this
@@ -27,4 +28,5 @@ export * from './screenshotCollector';
 export * from './articleGenerator';
 export * from './articleValidator';
 export * from './llmProviders';
+export * from './prPublisher';
 

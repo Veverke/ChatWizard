@@ -16,20 +16,21 @@ Design: `github-discussion-generator.md`. Build plan:
 |---|---|---|
 | `npm run discussions:inspect` | local | print the feature inventory the analyzer extracted (Phase 1) |
 | `npm run discussions:discover` | weekly cron (`.github/workflows/discussion-discovery.yml`) | rank catalog topics, merge into `registry.topics` (Phase 2) |
-| `npm run discussions:generate` | local / manual workflow (Phase 4) | draft article + screenshots, `--dry-run` until Phase 5 |
+| `npm run discussions:generate` | local (Phase 4) | draft article + screenshots only — never touches git |
 | `npm run discussions:verify` | local | run the E2E gate for one or more scenarios and print the three verdicts (Phase 3) |
 | `npm run discussions:pr` | manual or scheduled workflow (`.github/workflows/discussion-generate.yml`) | full cycle → branch + PR (Phase 5) |
 | `npm run discussions:publish` | on merge to `main` (`.github/workflows/discussion-publish.yml`) | merged article → GitHub Discussion (Phase 6) |
 | `npm run discussions:analytics` | weekly cron (`.github/workflows/discussion-analytics.yml`) | refresh `registry.performance` (Phase 7) |
 
-**Status:** phase 4 of 8. The contracts (`types`, `config`, `markdown`,
+**Status:** phase 5 of 8. The contracts (`types`, `config`, `markdown`,
 `registry`), the Documentation Analyzer (`docAnalyzer`), the Topic Selection
 Engine (`topicSelector`), the E2E gate (`scenarioGate`), the screen capture
 adapters (`screenCapture`), the PNG asset collector (`screenshotCollector`), the
-article generator (`articleGenerator`), the LLM providers (`llmProviders`) and the
-article validator (`articleValidator`) exist, together with the `inspect`,
-`discover`, `verify` and `generate` CLIs. Each npm script above is added by the
-phase that ships its CLI, so `pr`, `publish` and `analytics` do not exist yet.
+article generator (`articleGenerator`), the LLM providers (`llmProviders`), the
+article validator (`articleValidator`) and the PR publisher (`prPublisher`) exist,
+together with the `inspect`, `discover`, `verify`, `generate` and `pr` CLIs and
+the `discussion-generate` workflow. Each npm script above is added by the phase
+that ships its CLI, so `publish` and `analytics` do not exist yet.
 
 Nothing in the pipeline ever writes to `README.md`, `docs/**` or
 `CHANGELOG.md`: sources are read-only by design. Generated articles and their
@@ -183,9 +184,60 @@ content/discussions/
   2026-12-14-recover-design-decisions/01-semantic-query.png …
 ```
 
-Nothing is committed and nothing is pushed: the branch and the PR arrive in phase
-5. Exit codes: `0` success, `1` unexpected error, `2` validation errors, `3` gate
-blocked (reserved for phase 5), `4` nothing to publish.
+Nothing is committed and nothing is pushed: that is what `discussions:pr` adds.
+Exit codes: `0` success, `1` unexpected error, `2` validation errors, `3` gate
+blocked, `4` nothing to publish.
+
+## What one cycle does end to end (phase 5)
+
+`npm run discussions:pr` is the whole pipeline in one command — selection, gate,
+article, branch, pull request — and it is the only place the engine is allowed to
+touch git:
+
+```text
+loadConfig → analyzeSources → loadRegistry → scoreCandidates → selectNext
+           → verifyAll (E2E gate, screenshots)          → exit 3 if blocked
+           → generateArticle → polish → validate        → exit 2 if invalid
+           → write content/discussions/<stem>.md + <stem>/*.png
+           → (--dry-run stops here, printing the PR body)
+           → credentials check                          → exit 1 if missing
+           → commitAndPush   (one branch, one commit)
+           → findOpenPr → createOrUpdatePr              → one PR, created or updated
+```
+
+```powershell
+npm run discussions:pr -- --topic recover-design-decisions --dry-run   # print the PR body
+npm run discussions:pr -- --topic recover-design-decisions             # branch + PR
+npm run discussions:pr -- --date 2026-12-14 --no-llm                   # deterministic rerun
+npm run discussions:pr -- --no-screenshots                             # structural draft only
+```
+
+| Exit | Meaning | In CI |
+|---|---|---|
+| `0` | the branch and the PR are up to date | green |
+| `1` | unexpected error (git, network, missing secret) | red |
+| `2` | the draft failed the structural contract | red |
+| `3` | the E2E gate blocked publication | **neutral** |
+| `4` | nothing to publish | **neutral** |
+
+Three rules make the PR trustworthy rather than merely generated:
+
+1. **Nothing is pushed before the gates pass.** A blocked gate, an invalid draft
+   or a missing `DISCUSSION_BOT_TOKEN` all stop the run *before* the first git
+   command, so a half-made branch can never confuse a reviewer.
+2. **The bot never stages a human's work.** `git status --porcelain
+   --untracked-files=all` is the first thing it runs; anything outside the files
+   this run produced (plus the tolerated `tracking.file`) aborts it with the list
+   of paths it refused to touch.
+3. **A rerun updates, never duplicates.** `findOpenPr` looks for an open PR on
+   the same branch, the commit is skipped when the branch already carries the
+   draft, and `push --force-with-lease` refuses to clobber somebody else's commit.
+
+The PR body is deterministic — same inputs, same bytes — and contains exactly
+what a reviewer needs to decide: the topic and its score breakdown, the E2E
+verdict with the gate's own reason, the validator's rule list, the frames, the
+registry state (so a duplicate is visible), and a five-line checklist. Merging it
+is the approval; nothing else is.
 
 ### The rules a draft must pass (`articleValidator`)
 

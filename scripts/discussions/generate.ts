@@ -22,9 +22,9 @@
  * **neutral** in CI: an unready feature is a normal outcome, not a failure.
  */
 
-import * as fs from 'fs';
 import * as path from 'path';
-import { ARTICLE_CONTENT_DIR, articleStem, formatArticleDate, generateArticle, renderArticle } from '../../src/discussionBot/articleGenerator';
+import { articleStem, formatArticleDate, generateArticle } from '../../src/discussionBot/articleGenerator';
+import { articleDirFor, writeArticle } from './articleFiles';
 import {
     formatIssues,
     hasErrors,
@@ -41,7 +41,6 @@ import {
     scoreCandidates,
     selectNext,
 } from '../../src/discussionBot/topicSelector';
-import type { GeneratedArticle } from '../../src/discussionBot/types';
 
 /** Exit codes shared by `generate` and `pr` (work plan, Phase 5). */
 const EXIT = {
@@ -132,31 +131,6 @@ function parseArgs(argv: readonly string[]): GenerateOptions {
     return options;
 }
 
-/** Absolute directory the article's assets are written into. */
-function assetDirFor(rootDir: string, stem: string): string {
-    return path.join(rootDir, ...ARTICLE_CONTENT_DIR.split('/'), stem);
-}
-
-/** Absolute path of the article file: `content/discussions/<stem>.md`. */
-function articleFileFor(rootDir: string, stem: string): string {
-    return path.join(rootDir, ...ARTICLE_CONTENT_DIR.split('/'), `${stem}.md`);
-}
-
-/**
- * Writes the article file, creating `content/discussions/` on the first run.
- *
- * The `.md` sits next to — not inside — its asset folder, so
- * `content/discussions/*.md` stays the only glob the publish workflow watches and
- * the two share a stem that makes the pairing obvious.
- */
-function writeArticle(rootDir: string, stem: string, article: GeneratedArticle): string {
-    const file = articleFileFor(rootDir, stem);
-    // `renderArticle` is the single place the frontmatter key order is fixed.
-    fs.mkdirSync(path.dirname(file), { recursive: true });
-    fs.writeFileSync(file, renderArticle(article), 'utf8');
-    return toPosixPath(path.relative(rootDir, file));
-}
-
 /** One line per issue, so a terminal shows the same list the PR body will. */
 function reportIssues(issues: ReturnType<typeof validate>): void {
     for (const issue of issues) {
@@ -200,7 +174,7 @@ async function main(): Promise<number> {
 
     // ── Screenshots ──────────────────────────────────────────────────────────
     const stem = articleStem(topic, options.date);
-    const assetDir = assetDirFor(options.rootDir, stem);
+    const assetDir = articleDirFor(options.rootDir, stem);
     const shotsDir = path.resolve(options.rootDir, options.shotsDir);
 
     const assets = options.noScreenshots
