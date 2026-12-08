@@ -7,11 +7,11 @@
 CPU-profile that pointed at a synchronous hot path (`provideCodeLenses → sessionMentionsFile →
 normalisePath → fs.realpathSync`). That fix landed; this document widens the lens to the whole codebase.
 
-**Fix status (updated 7 Dec 2026):** five findings are **closed** in code — **HP‑1** (the P0 this
+**Fix status (updated 8 Dec 2026):** six findings are **closed** in code — **HP‑1** (the P0 this
 report opens with), **HP‑3**, **MOD‑2** (folded into HP‑1 exactly as the remediation plan
-recommended), **HP‑2** (the memory cliff) and **HP‑4** (the per-provider aggregate rebuild). They
-are marked **✅ FIXED** in every table below and in their own sections; see
-[§ Fixes applied](#fixes-applied-post-audit) for the implementation, the
+recommended), **HP‑2** (the memory cliff), **HP‑4** (the per-provider aggregate rebuild) and
+**HP‑5** (the append re-parse). They are marked **✅ FIXED** in every table below and in their own
+sections; see [§ Fixes applied](#fixes-applied-post-audit) for the implementation, the
 behaviour that was deliberately preserved, and the tests that now guard it. All scores are the
 **audit‑time** scores and are intentionally left unchanged so the original prioritisation stays
 comparable.
@@ -87,12 +87,16 @@ with **Taken** (how it was handled) or **Not taken** (a deliberate, documented t
 | **HP‑3** | The status bar no longer walks all summaries on every editor switch: it uses the HP‑1 index and short-circuits when the same file still resolves to the same count. | **Tab/editor switching on a large history** — the status-bar count no longer re-scans every session on each switch | `src/ui/fileHistoryStatusBar.ts` (`refresh()`) | `test/e2e/fileHistorySurfaces.e2e.test.ts` → *"follows the active editor … never a stale count"* |
 | **HP‑4** | The aggregates are computed **once, lazily, in one place**: `AnalyticsService` mirrors the index's retention-filtered/custom-titled summary list as content-free rows (counts + the pre-computed token estimates), patches one row per `upsert`/`remove`, and rebuilds the shared roll-ups at most once per data version. The Analytics tab, the Analytics view and Model Usage all read that one result; model usage is memoized per (data version, date window). The aggregation itself was extracted out of `computeAnalytics()` (`aggregateSessionMetrics()`), so both paths report identical numbers. | **Opening Analytics / Model Usage right after a rescan or import** — one pass answers every surface instead of each rebuilding its own full aggregation over body-hydrated history, and a closed panel costs nothing | `src/analytics/analyticsService.ts` (new), `src/analytics/analyticsEngine.ts` (`aggregateSessionMetrics()`, `buildSessionMetrics()`, `computeTopTerms()`), `src/analytics/{analyticsPanel,analyticsViewProvider,modelUsageViewProvider}.ts`, `src/index/sessionIndex.ts` (`isWithinRetention()`, `retentionDays`), `src/extension.ts` | `test/e2e/analyticsAggregate.e2e.test.ts` (22 tests) — parity with `computeAnalytics()`/`computeModelUsage()` field for field, incremental `upsert`/`remove`/`batch`/retention/`clear` agreeing with the engine (including an `upsert` the retention window withholds, a bulk change re-mirroring exactly once and a sidecar custom title), one aggregation per burst of 30 changes, a live append patching the mirror with **zero** rebuilds, **zero** body hydrations for the counts, and all three real surfaces (panel, side-bar view, Model Usage) reading the one shared instance; plus the unchanged `analyticsEngine`, `analyticsCache`, `modelUsageEngine`, `modelUsageViewProvider`, `webviewRefresh` and `integration/analytics` suites |
 | **HP‑2** | The index keeps a **summary per session** plus a bounded **LRU window of full bodies**, and re-hydrates a body from the SQLite cache when a surface opens it. The warm start streams the cache in chunks and hands over summaries only; single-session writes patch the summary cache in place instead of dropping every derived cache. | **Reloading after a year of history** (the heap stays flat instead of holding every conversation) and **every live-chat append** (only the touched summary is patched — the tree, analytics and status bar are not rebuilt in lockstep) | `src/index/sessionIndex.ts` (`SessionHead`, `setBodyLoader()`, `setResidentBodyBudget()`, `markPersisted()`, `get()`, `batchUpsert(…, { retainBodies: false })`, `_applyToSummaryCache()`), `src/cache/cacheManager.ts` (`getSession()`, chunked `loadAll()`), `src/cache/cacheIntegration.ts` (`loadIntoIndex()` wires the loader + budget, `ingestSessions()` marks persisted) | `test/e2e/sessionIndexBodyBudget.e2e.test.ts` (13 tests) — real `CacheIntegration` + real SQLite cache: zero resident bodies after the restore, exact re-hydration, bounded window, never-dropped unpersisted bodies, content listings intact, patched summary cache; plus the unchanged `test/unit/{sessionIndex,cacheManager,cacheManager.removedTurns,cacheMessageBlocks}.test.ts` and `test/e2e/{sessionIndex,codeBlockCache,analyticsCache,sessionRetention}.test.ts` suites |
+| **HP‑5** | An append now parses **only the bytes that were appended**. `parseClaudeSession(filePath, maxLineChars, resume)` continues from the previous parse of the same file (`resume.previous` + `resume.state`) and hands back the anchor for the next one; the read itself is `readJsonlAppendOnlyTail()`. The anchor is dropped — and the file read whole — whenever the head fingerprint, the size or the line boundary no longer match, so a truncated/re-written transcript can never be resumed from a prefix nobody read. The watcher keeps the anchors in a **bounded LRU** (8 live transcripts). | **Long live chats** (Copilot agent, Claude, Cline): an append costs O(new bytes) instead of O(whole transcript), so the extension no longer gets slower the longer a chat runs — and duplicate watcher events cost a 4 KB read instead of a full re-parse | `src/parsers/jsonlRead.ts` (`JsonlTailState`, `lineBoundaryBytes()`, `jsonlTailStateFor()`, `readJsonlAppendOnlyTail()`), `src/parsers/claude.ts` (`ClaudeResumeContext`, `ClaudeParseResult`, `parseClaudeSession(…, resume)`), `src/watcher/fileWatcher.ts` (`_parseClaudeTranscript()`, `_jsonlAnchors`, `MAX_JSONL_ANCHORS`) | `test/unit/jsonlTailParse.test.ts` (16 tests) — the byte-accurate anchor, the chain of tails, the half-written line, and every refusal (truncation, in-place rewrite, off-boundary anchor, missing file, no complete line, the 4 KB window growing); `test/e2e/incrementalJsonlParse.e2e.test.ts` (12 tests) — **incremental ≡ full parse** field for field over six consecutive appends of a real transcript, a no-op re-parse, code-block `messageIndex` continuity, a late compaction summary, the half-written line, all four fallbacks, oversized-line placeholders, the SQLite round-trip, and 11 live transcripts over the anchor cap; plus the unchanged `test/e2e/{claudeParser,fileWatcher,compactedSession}.test.ts` suites |
 
 **Behaviour deliberately preserved.** The fix changes *how* the question is answered, not *what* the
 answer is: `importantFiles` / Chronicle `importantFiles` stay **exact-only** (`sessionTouchesFile`
 never fuzzy-matched), sidecar entity paths keep all three tiers (exact → case-sensitive path suffix →
 case-insensitive basename), results stay `updatedAt`-descending with sidecar custom titles, and the
-retention window still applies.
+retention window still applies. HP‑5 is the same kind of change: an appended transcript still yields
+the same conversation a full parse yields — the head keeps the id, the title, the workspace, the model
+and `createdAt`; the tail only ever *adds* messages (with their absolute `messageIndex`), a new
+`updatedAt` and, if the agent compacted the chat, the new summary title.
 
 **Backward compatibility of the applied fixes — all taken, nothing to migrate.**
 - **HP‑1 / MOD‑2** — user-visible matching, ordering, retention and titles are byte-identical to the
@@ -123,6 +127,19 @@ retention window still applies.
 - **Known trade-off (deliberate, not a defect):** on a cold start — an empty cache, or the first run
   after a parse-version bump — the sessions are parsed anyway, so that one pass still holds full
   bodies; subsequent starts and every live append stay inside the window.
+- **HP‑5** — **no schema bump, no table changed and nothing persisted** (`CACHE_SCHEMA_VERSION` stays
+  7, `parse_state` keeps its meaning), so an existing cache — including one shared by another
+  window/IDE — is untouched. The anchor lives **in the watcher, in memory, bounded** (8 live
+  transcripts, LRU): an append that this process did not itself parse (first change after a reload,
+  an anchor that was evicted) simply takes the old full-parse path, so the optimisation can only ever
+  cost a parse, never lose a message. The parse result is **exactly** what a from-scratch parse
+  produces — id, title, workspace, model, `createdAt` (a property of the head), `updatedAt` (the last
+  appended timestamp), message order and identity, code-block `messageIndex`, skipped-line
+  placeholders and the single collapsed "message(s) were not shown" line — which is asserted field for
+  field against a real full parse in `test/e2e/incrementalJsonlParse.e2e.test.ts`. A transcript that
+  was truncated, rewritten in place or moved off a line boundary is detected by the head fingerprint
+  and the boundary byte and re-read from the start, so the append-only assumption is never trusted —
+  only verified.
 
 **Recommendations not applied, and why.**
 - HP‑1's *"scope the provider to the session's workspace before scanning"* — unnecessary once the
@@ -130,6 +147,24 @@ retention window still applies.
   that reference files outside the current workspace.
 - HP‑3's *"debounce"* — with an O(1) lookup behind a same-file/same-count guard there is no per-tick
   cost left to smooth.
+- HP‑5's *"persist the byte offset / line count in `parse_state`"* — the offset alone is not enough to
+  resume safely: proving the file is still the *same* file needs the head fingerprint, which is not a
+  column today, so persisting it would mean a `CACHE_SCHEMA_VERSION` bump plus a `_migrateColumns()`
+  entry — i.e. **every user re-parses every chat once** — to buy a tail parse for the single first
+  append after a reload. The in-memory anchor buys the recurring cost (every append of a live chat,
+  which is the workflow the finding names) for nothing, and the `parse_state` record keeps its current
+  meaning, so the trade-off was made in favour of a migration every install does not have to pay. The
+  existing `parse_state` skip (`_isFileUnchanged()`) is likewise still not consulted by the live path
+  — with the tail parse in place there is nothing left for it to skip.
+- HP‑5 for the **non-Claude** live sources — Cline/Roo Code (a JSON snapshot rewritten per turn),
+  Cursor/Windsurf (a `state.vscdb`), Copilot `chatSessions/*.jsonl` (a snapshot, not a log) and the
+  Copilot **agent-host** `events.jsonl` carry state *across* lines (`blocksByCallId` /
+  `currentAssistant` — a `tool.execution_complete` in the tail mutates a block created by a
+  `tool.execution_start` in the head), so a tail read there would have to replay parser state, not
+  just bytes; and `events.jsonl` additionally has the 50 MB `readJsonlHead()` truncation and the
+  50 000-event cap, which make offsets conditional. The tail reader is source-agnostic and ready for
+  them, but only Claude's parser is proven line-independent today, so only Claude was switched over —
+  the other sources keep the whole-file parse they had.
 
 **What this does *not* fix.** The *recurrence* axis of the memory finding is gone — nothing is
 resident that cannot be reloaded — but the **derived listings** that genuinely need message content
@@ -139,7 +174,7 @@ cache read per session while building it. That is the price of the feature, not 
 and Knowledge-Base views are the same kind of consumer: they render message text (the timeline card's
 first prompt, the KB's titles), so their rebuild still streams bodies through the HP‑2 window — what
 HP‑4 removed from them is the *duplicated* count aggregation, not the content they display. The next
-scalability work is HP‑5 (parse only the JSONL tail on append).
+scalability candidates are SEC‑1 (the webview CSP) and HP‑6 (the ONNX backfill), both still open.
 
 ---
 
@@ -153,7 +188,7 @@ scalability work is HP‑5 (parse only the JSONL tail on append).
 | 4 | MOD‑2 ✅ | Maintainability | File‑history matching logic **duplicated across 4 files** (the #110 bug existed in all 4 copies) — **✅ FIXED** (folded into HP‑1) | **Maintainers fixing the next file-history bug**: the same fix had to be applied four times — which is how #110 survived in three of the four copies | **Yes** — the four surfaces must keep answering identically (order, custom titles, retention), or the CodeLens, status bar, panel and MCP tool disagree in front of the user. **Taken**: one shared query for all four, with the *"every surface agrees with the shared index"* e2e test failing the build on any drift | P1 | 16 | M |
 | 5 | HP‑3 ✅ | Scalability | `FileHistoryStatusBar` rebuilds over **all summaries on every active‑editor switch** — **✅ FIXED** (index + same‑count guard) | **Tab/editor switching** on a large history: a full scan per switch, felt as a laggy status bar while navigating code | **Yes** — the item text users read (count, and hidden at 0) must not change or go stale. **Taken**: the same value now comes from the HP‑1 index, and the same‑file/same‑count short‑circuit is guarded by *"never a stale count"* | P1 | 15 | L |
 | 6 | HP‑4 ✅ | Scalability | Multiple providers did a **full O(N) recompute per index change** (analytics, timeline, tree) — **✅ FIXED** (one incremental aggregate, shared; body-free counts) | **Right after a rescan/import or a large batch**: opening Analytics, Timeline, Knowledge Base or the Sessions tree — each rebuilt its full aggregation on the same change | **Yes (semantics, not format)** — the numbers users compare across releases (totals, per‑model/per‑day roll‑ups, token estimates) must stay identical, and each panel must still refresh on the events it already listens for. **Taken**: the aggregation is the panel's own code, extracted into `aggregateSessionMetrics()` and fed the same ordered summary set; `computeModelUsage()` is still the engine and still gets the same list; no persisted artefact. Two deliberate differences: an un-reloadable session now counts (it used to be dropped), so the dashboard agrees with the tree, and a renamed chat shows its `customTitle` in every table (the old editor tab showed the parsed title while Model Usage already showed the custom one) | P1 | 12 | H |
-| 7 | HP‑5 | Scalability | Watcher **re‑parses the entire session file on append** (JSONL grows during live chat) | **Long live chats** (Copilot agent, Cline, Claude): each append re-reads the whole file, so the extension gets slower the longer the chat runs | **Yes** — touches `parse_state` (would add tail offsets, and existing rows carry none) and the append‑only assumption: files can be truncated or rewritten in place, and non‑append sources have no tail. Needs an offset/length mismatch → full re‑parse fallback, plus a `CACHE_SCHEMA_VERSION` bump if the table shape changes (users re‑parse once, nothing is lost) | P1 | 12 | M |
+| 7 | HP‑5 ✅ | Scalability | Watcher **re‑parses the entire session file on append** (JSONL grows during live chat) — **✅ FIXED** (tail-only parse from a verified anchor) | **Long live chats** (Copilot agent, Cline, Claude): each append re-reads the whole file, so the extension gets slower the longer the chat runs | **Yes** — touches `parse_state` (would add tail offsets, and existing rows carry none) and the append‑only assumption: files can be truncated or rewritten in place, and non‑append sources have no tail. Needs an offset/length mismatch → full re‑parse fallback, plus a `CACHE_SCHEMA_VERSION` bump if the table shape changes (users re‑parse once, nothing is lost). **Taken**: no schema change at all — the anchor is in‑process and bounded, and a **head fingerprint + line-boundary byte** mismatch falls back to a full parse, so nothing is ever parsed from a prefix the reader does not hold. Guarded by the *"incremental ≡ full parse"* e2e suite | P1 | 12 | M |
 | 8 | SEC‑1 | Security | Webview CSP allows **remote script from `cdn.jsdelivr.net` + `'unsafe-inline'`** | **Opening Analytics / Model Usage / Knowledge Base**: the dashboard fetches and executes third‑party script — fails outright on an offline/air‑gapped machine, and executes whatever a compromised CDN serves | **Yes** — CSP is a runtime contract for three existing webviews: a nonce‑based policy must stay within `engines.vscode ^1.85` (`webview.cspSource`), keep the panels working **offline** (no CDN), and the bundled Chart.js inflates the `.vsix`. No persisted data or public id changes | P1 | 12 | M |
 | 9 | SEC‑2 | Security | Webviews `innerHTML` **session‑derived content**; escaping helpers duplicated → XSS amplifier | **Reading a chat from an untrusted source** (shared machine, synced folder, imported history): a crafted title, prompt or code block is rendered as HTML inside a scriptable webview | **Yes** — the shared escaper must keep **exported artefacts** (`sessionHtmlExporter`, Obsidian/Notion output) rendering as they do today, and must keep text‑escaping vs attribute‑escaping distinct; a stricter escaper that over‑escapes would visibly change existing exports | P1 | 12 | H |
 | 10 | MOD‑3 | Maintainability | Several **1,000–2,900 LOC modules** (webview, watcher, tree, panels) | **Maintainers adding a webview feature or a new source**: the change lands in a 1–3k‑line file with no seam to unit-test | **None externally** — internal decomposition; the only constraint is that the modules' current exports keep resolving (they are imported directly by `extension.ts` and the e2e suites) | P1 | 12 | H |
@@ -188,7 +223,7 @@ scalability work is HP‑5 (parse only the JSONL tail on append).
 | HP‑2 ✅ | Full history retained in memory; caches invalidated on every write — **✅ FIXED** | **Reload with a long history** (whole history resident) + **every live‑chat append** (all panels re‑aggregated) | **Yes** — existing v7 caches, cache‑disabled installs (`enablePersistentCache: false`, Cursor/Windsurf), archive‑only sessions and synchronous `get()` identity. **Taken**: no schema/format change, bodies retained without a loader and evicted only once persisted, parse‑version guard unchanged | P1 | 16 | H |
 | HP‑3 ✅ | Status bar rebuilds over all summaries on every editor switch — **✅ FIXED** | **Tab/editor switching** on a large history — a laggy status bar while navigating code | **Yes** — the displayed count (and hidden‑at‑0) must not change or go stale. **Taken**: same value from the index + same‑file/same‑count guard | P1 | 15 | L |
 | HP‑4 ✅ | Per‑provider full O(N) recompute on each index change — **✅ FIXED** (one incremental aggregate, shared by analytics + model usage) | **Opening Analytics / Model Usage right after a rescan or import** — one pass answers every surface, and a closed panel costs nothing | **Yes (semantics)** — totals, roll‑ups and token estimates users compare across releases must stay identical, and panels must still refresh on the same events. **Taken**: `aggregateSessionMetrics()` is the panel's own code, extracted and fed the same ordered summaries; `computeModelUsage()` unchanged over the same list | P1 | 12 | H |
-| HP‑5 | Watcher re‑parses whole session file on append | **Long live chats** (Copilot agent, Cline, Claude) — the extension slows down as the JSONL grows | **Yes** — `parse_state` gains tail offsets that existing rows lack, and files can be truncated/rewritten; needs mismatch → full re‑parse, and a schema bump if the table changes | P1 | 12 | M |
+| HP‑5 ✅ | Watcher re‑parses whole session file on append — **✅ FIXED** (tail-only parse from a verified anchor) | **Long live chats** (Copilot agent, Cline, Claude) — an append now costs O(new bytes), not O(transcript) | **Yes** — `parse_state` gains no column (no schema bump) and existing rows are untouched; a truncated/rewritten file falls back to a full parse. **Taken**: in‑process bounded anchor, head fingerprint + line-boundary proof, *incremental ≡ full* asserted against a real full parse | P1 | 12 | M |
 | HP‑6 | Semantic indexer embeds every session on CPU (first run) | **First semantic search** on a big history — minutes of CPU, fan noise/battery drain | **Yes** — `semantic-embeddings.bin` (magic/version/dims) must keep loading, and settings stay pinned to the stored dimensions; a cap must not mark un‑embedded sessions as indexed | P2 | 9 | L |
 | HP‑7 | `getSummariesBySource/Workspace` uncached O(N log N) | **Sessions tree grouped by source/workspace** and analytics refreshes on a large history | **Yes (semantics)** — derived summaries must match `toSummary()` field for field (`*Tokens`, `interrupted`, `archived`) | P2 | 6 | L |
 | HP‑8 | Always‑on timers (analytics tick, 20 s pulse) | **Idle IDE, all day** — needless status‑bar redraw and wakeups with the view hidden | **None** — nothing persisted; only the (in)visible status text changes | P3 | 4 | L |
@@ -348,7 +383,7 @@ part the finding names — “counts, per‑model/per‑day roll‑ups”):
   `analyticsEngine`, `analyticsCache`, `modelUsageEngine`, `modelUsageViewProvider`,
   `webviewRefresh` and `integration/analytics` still pass unchanged.
 
-### HP‑5 — Watcher re‑parses the whole file on append  · P1 · 12
+### HP‑5 — Watcher re‑parses the whole file on append  · P1 · 12 · ✅ FIXED
 **Evidence:** `src/watcher/fileWatcher.ts` registers ~12 source watchers (`:195-473`); change events
 route to per‑source handlers → parse → `batchUpsert`. There **is** a `parse_state` mtime+size skip
 (`:1995-2007`) and a warm‑start skip (`:147-152`) — good — but a *live* chat **appends** to a JSONL,
@@ -357,6 +392,46 @@ file size (line cap configured at up to 1 MB).
 
 **Recommendation:** for append‑only JSONL sources, persist byte offset / line count in `parse_state`
 and parse only the new tail (formats are append‑only operation logs — see `docs/intent.md`).
+
+**Status — ✅ FIXED (Dec 2026).** Implemented as "parse only the new tail", with a verification
+instead of a persisted offset — and therefore **no schema bump**:
+- `src/parsers/jsonlRead.ts` gained the append‑only primitives next to the rules it already owned:
+  `lineBoundaryBytes()` (the consumed prefix, measured in **bytes** so a transcript full of emoji does
+  not drift the offset mid‑line), `jsonlTailStateFor()` (the anchor a whole‑file parse hands over: the
+  offset plus an FNV‑1a hash of the first 4 KB) and `readJsonlAppendOnlyTail()` — which refuses to
+  return a tail unless the **head fingerprint still matches**, the file is **not shorter** than the
+  anchor and the byte **before** the offset is still `\n`. Those two checks are what make the
+  append‑only assumption safe rather than assumed: a truncated file, an in‑place rewrite, a
+  hand‑edited transcript and a `/compact` rewrite all fail one of them and fall back to the full read
+  that existed before.
+- `parseClaudeSession(filePath, maxLineChars, resume?)` accepts the previous parse of the same file
+  and reads only what was appended, appending the new messages to the head's. It carries over
+  everything that only the head can know (`id`, `title`, `workspacePath`, `model`, `createdAt`, the
+  skipped‑line placeholders) and refreshes what the tail can change (`updatedAt`, a compaction
+  summary's title, `isCompacted`, the skipped‑line notice recounted rather than duplicated). It
+  reports `tailParsed` and the `anchor` for the next parse.
+- `FileWatcher` keeps those anchors in `_jsonlAnchors` — **bounded to 8 live transcripts**, LRU, and
+  dropped when the file is deleted or parses to nothing. `_parseClaudeTranscript()` is the single live
+  entry point, so the batch path (`collectClaudeSessionsAsync`), the reconciliation pass and the live
+  watcher all behave identically; an evicted or absent anchor simply means a full parse.
+- The half‑written last line stays where it was: it is handed to the parser (which already tolerates
+  it via `isUnfinishedTailLine`) but the anchor stays *before* it, so the completed line is read on the
+  next change and a partial write can never swallow a turn.
+- Guards: `test/unit/jsonlTailParse.test.ts` (16) covers the byte‑accurate boundaries, the anchor
+  chain across three appends, the empty tail, the half‑written line and every refusal (truncated,
+  rewritten, off‑boundary, missing file, no complete line, the head window growing past 4 KB).
+  `test/e2e/incrementalJsonlParse.e2e.test.ts` (12) drives the **real** watcher and the **real**
+  parser: six consecutive appends of a real transcript each compared **field for field with a
+  from‑scratch parse** (`deepStrictEqual` of the whole `Session`), a no‑op re‑parse, code‑block
+  `messageIndex` continuity, a late compaction summary, the half‑written line completing, all four
+  fallbacks, the oversized‑line notice staying singular, the SQLite round‑trip, and 11 live
+  transcripts over the anchor cap. `test/e2e/{claudeParser,fileWatcher,compactedSession}.test.ts`
+  pass unchanged.
+- Not covered, on purpose: the non‑append sources (Cline/Roo Code JSON snapshots, Cursor/Windsurf
+  `state.vscdb`, legacy Copilot `chatSessions/*.jsonl`) and the Copilot **agent‑host**
+  `events.jsonl`, whose parser carries state across lines (a `tool.execution_complete` mutates a block
+  whose `tool.execution_start` is in the head) and whose read is capped at 50 MB / 50 000 events.
+  See [§ Recommendations not applied](#fixes-applied-post-audit).
 
 ### HP‑6 — Semantic indexer embeds all sessions on CPU  · P2 · 9
 **Evidence:** `src/search/semanticIndexer.ts` — batched ONNX embeddings (30 texts/batch, 1.5 s queue
