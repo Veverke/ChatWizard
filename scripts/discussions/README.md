@@ -22,16 +22,25 @@ Design: `github-discussion-generator.md`. Build plan:
 | `npm run discussions:publish` | on merge to `main` (`.github/workflows/discussion-publish.yml`) | merged article → GitHub Discussion (Phase 6) |
 | `npm run discussions:analytics` | weekly cron (`.github/workflows/discussion-analytics.yml`) | refresh `registry.performance` (Phase 7) |
 
-**Status:** phase 7 of 8. The contracts (`types`, `config`, `markdown`,
-`registry`), the Documentation Analyzer (`docAnalyzer`), the Topic Selection
-Engine (`topicSelector`), the E2E gate (`scenarioGate`), the screen capture
-adapters (`screenCapture`), the PNG asset collector (`screenshotCollector`), the
-article generator (`articleGenerator`), the LLM providers (`llmProviders`), the
-article validator (`articleValidator`), the PR publisher (`prPublisher`), the
-GraphQL client (`githubClient`), the Discussion publisher (`publisher`) and the
-analytics collector (`analytics`) exist, together with the `inspect`, `discover`,
-`verify`, `generate`, `pr`, `publish` and `analytics` CLIs and the
-`discussion-generate`, `discussion-publish` and `discussion-analytics` workflows.
+**Status:** phase 8 of 8 — the pipeline is complete and hardened. The contracts
+(`types`, `config`, `markdown`, `registry`), the Documentation Analyzer
+(`docAnalyzer`), the Topic Selection Engine (`topicSelector`), the E2E gate
+(`scenarioGate`), the screen capture adapters (`screenCapture`), the PNG asset
+collector (`screenshotCollector`), the article generator (`articleGenerator`), the
+LLM providers (`llmProviders`), the article validator (`articleValidator`), the PR
+publisher (`prPublisher`), the GraphQL client (`githubClient`), the Discussion
+publisher (`publisher`) and the analytics collector (`analytics`) exist, together
+with the `inspect`, `discover`, `verify`, `generate`, `pr`, `publish` and
+`analytics` CLIs and all four workflows.
+
+Phase 8 added the adoption half: the catalog grew to **15 problem-driven topics**
+(one per publishable feature family) and every entry now names an E2E scenario that
+exists in `test/e2e/discussion/**`; `test/unit/discussionBot.catalog.test.ts`
+enforces that pairing in both directions. It also added the cost guard
+(`meterFetch` + `costGuardReport`), the credential step and the failure-budget
+documentation in the workflows, and the two unit suites that prove the extraction
+seam (`discussionBot.extractionSeam.test.ts`) and the zero-cost default
+(`discussionBot.costGuard.test.ts`).
 Each npm script above is added by the phase that ships its CLI.
 
 Nothing in the pipeline ever writes to `README.md`, `docs/**` or
@@ -59,6 +68,13 @@ runs over the same files produce a byte-identical inventory.
 | `README.md` | `- **Label** — sentence` bullets under *What you get* / *Feature tour* | merges by label, otherwise creates a feature |
 | `CHANGELOG.md` | `### <area> — <what changed>` blocks | `sectionRefs`, matched on the block's area only |
 | all | fenced code blocks | counted, never copied (phase 4's `E_SOURCE_PASTE` uses the count) |
+
+The first column is matched on the **basename**, not the path: renaming
+`docs/user-guide.md` to `manual/user-guide.md` keeps working, but a repository whose
+primary document is called `DOCS.md` has no `primary` source at all — every other file
+can then only annotate features that do not exist, and the inventory is empty. That
+used to happen in complete silence; Phase 8 made it a warning that names
+`user-guide.md` (see the friction log at the end of this file).
 
 ```powershell
 npm run discussions:inspect               # JSON inventory on stdout
@@ -533,6 +549,57 @@ to start while one is running (`Running extension tests from the command line is
 currently only supported if no other instance of Code is running`). The CI job
 runs on Linux, where that constraint does not exist.
 
+## Hardening: cost guard, failure budget, cadence (phase 8)
+
+### Zero cost by default is measured
+
+The rule is that the default path produces a publishable draft with **no LLM, no API
+key and no outbound call beyond GitHub**. Generation itself is pure; the LLM is the
+only network path, so the transport handed to `resolveProvider` is instrumented:
+
+```ts
+const meter = meteredRuntimeFetch();                    // scripts/discussions/host.ts
+const resolution = resolveProvider({ disabled: options.noLlm, fetchImpl: meter.fetch });
+…
+const guard = costGuardReport({ usedLlm: resolution.usedLlm, calls: meter.calls() });
+if (!guard.ok) { return EXIT.error; }                   // exit 1, nothing pushed
+```
+
+`generate` and `pr` both do this, and both print the number
+(`cost guard: zero-cost path: 0 outbound request(s)`). `test/unit/discussionBot.costGuard.test.ts`
+also replaces `globalThis.fetch` with a throwing stub and proves that generating and
+validating a real article never reaches it — and configures an LLM to prove the
+counter reads exactly `1`, so it cannot be vacuously zero.
+
+### Who fails, and who stays green
+
+| Workflow | Needs `DISCUSSION_BOT_TOKEN` | Red on | Neutral on |
+|---|---|---|---|
+| `discussion-discovery` | **no** | anything (a broken config or analyzer is a real defect) | — |
+| `discussion-generate (non-failing)` | yes, for the push and the PR | `exit 1`, `exit 2`, anything unexpected | **`exit 3`** (the gate blocked) and **`exit 4`** (nothing to publish) |
+| `discussion-publish` | yes, always | `exit 2` (an invalid merged article), `exit 1` | — |
+| `discussion-analytics` | yes | anything (a stale registry is worth a red run) | — |
+
+The workflow name of the generator says it: an unready feature is a normal outcome, so
+the weekly run does not spam red builds. Discovery is the opposite — it needs no secret
+and makes no GraphQL call, so anything red there is code.
+
+### Secret rotation
+
+`DISCUSSION_BOT_TOKEN` is a personal access token and it expires. Each job that needs
+it starts with a **Check the Discussions token** step that fails with the secret's name
+and its three scopes, and writes the same sentence to `$GITHUB_STEP_SUMMARY` — so an
+expiry is diagnosable from the run page alone, without reading a log or guessing which
+token is meant.
+
+### Cadence
+
+Only discovery is scheduled (`0 10 * * 1`, mirroring `schedule.cron` in the config —
+GitHub Actions cannot read the YAML, so the two are kept in sync by hand). Generation
+stays `workflow_dispatch` until ~6 articles have been published and reviewed. That
+review is about trust in the automation; the roadmap's extraction gate (20–30
+discussions) is a separate and much later decision.
+
 ## The config is the only per-repository file
 
 `.github/discussion-bot.yml` (schema version 1) holds the sources, the schedule,
@@ -545,6 +612,52 @@ topic catalog. Everything else is engine. Two rules keep that true:
 2. A schema change is a migration, reviewed as such. `version: 1` is stamped and
    validated; an unknown version is an error, not a silent reinterpretation.
 
+### The portability map, re-scored by what the build actually taught us
+
+The work plan drew this map as *expected* verdicts. Phase 8 was supposed to re-score it
+after ~6 published articles; **zero articles have been published**, so that re-score is
+still owed. What can be recorded now is what the code itself turned out to need — the
+"observed (as built)" column — plus the honest note that only real use can settle the
+ambiguous rows.
+
+| Module | Expected | Observed (as built) | Evidence |
+|---|---|---|---|
+| `config`, `markdown`, `registry` | ✅ generic | ✅ generic | Every path is injected; `tracking.file` moved a second repository's registry to `meta/` with no code change. |
+| `articleGenerator`, `articleValidator` | ✅ generic | ✅ generic | The product name comes from config; an article was generated for a fictional product in the second-repository run. |
+| `llmProviders` | ✅ generic | ✅ generic | OpenAI-compatible HTTP behind an injected transport — which is also what makes the cost guard possible. |
+| `githubClient`, `publisher`, `analytics` | ✅ generic | ✅ generic | GraphQL only; no repository knowledge. |
+| `topicSelector` | ⚠️ mostly | ⚠️ mostly | Weights are config, but the novelty heuristics are taste. It ranked a one-entry catalog correctly. |
+| `docAnalyzer` | ⚠️ mostly | ❌ **more host-shaped than expected** | Source **roles are keyed by basename** (`user-guide.md` / `README.md` / `CHANGELOG.md`). A second repository whose main document is `DOCS.md` produced an *empty* inventory, silently. See finding 1. |
+| `prPublisher` | ⚠️ mostly | ⚠️ mostly | The git transport is injected; the label and commit conventions are still ChatWizard's. |
+| `scenarioGate` | ❌ host-specific | ❌ host-specific, confirmed | A second repository has no `out/` build and no `@vscode/test-electron`; `pr` stopped at `exit 3` with *"the scenario spec is not compiled"*. The adapter boundary, working as designed. |
+| `screenCapture` | ❌ host-specific | ❌ host-specific | Three per-OS commands; unchanged. |
+| catalog + scenarios | ❌ per-repo input | ❌ per-repo input | 15 entries and 15 specs here; a second repository needs its own one of each. |
+
+### The seam holds, and there is a test that says so
+
+`test/unit/discussionBot.extractionSeam.test.ts` substitutes a **25-line
+`FakeScenarioRunner`** for the gate and runs the real generate → validate → PR-body →
+commit path green — no display, no `spawn`, no `@vscode/test-electron`, no VS Code. The
+same suite then runs the path with no frames and asserts the engine's own
+`E_NO_SCREENSHOT` refuses it, so replacing the adapter cannot weaken *"no proof, no
+publication"*. If the engine ever reaches past the seam, that suite is the alarm.
+
+### The recipe, when the gate is finally met
+
+1. `git mv src/discussionBot packages/discussion-engine/src` (or
+   `tools/github-discussion-engine/src`) and re-point the `scripts/discussions/**`
+   imports at the package.
+2. `.github/discussion-bot.yml` stays the repository's only configuration file; it is
+   *not* published with the package.
+3. Re-export `ScenarioRunner` and `ScreenCapture` from the package and implement them
+   per host: a Playwright runner for a web repository, a `go test` runner for a Go one,
+   `scenarioGate`/`screenCapture` for an extension. Nothing else needs replacing.
+4. Leave `content/discussions/` and `discussion-registry.json` behind. They are
+   per-repository by definition, so no published asset ever moves.
+5. Move the analyzer's file roles into config while you are there: finding 1 below is
+   the only reason `docAnalyzer` is not already a clean ✅.
+
+
 ## Extraction later, not now
 
 This folder and `src/discussionBot/` stay inside ChatWizard until the roadmap's
@@ -555,9 +668,43 @@ use, **and** at least one other repository wanting it. The extraction is then
 `discussion-registry.json` behind — those are per-repository by definition.
 
 Recording friction from a run against a second repository is the first piece of
-evidence that gate asks for; add it to the "Friction log" below.
+evidence that gate asks for, and Phase 8's run is in the log below.
 
 ## Friction log
 
-_Populated in Phase 8 with observations from the first real cycle and the
-second-repository run._
+_Populated in Phase 8 from the second-repository run: a scratch repository in
+`%TEMP%\cw-second-repo` with its own `sources`, its own `tracking.file`
+(`meta/discussion-registry.json`), one catalog entry for a fictional feature
+(`widget-sync`) and one scenario spec (`widget-sync-offline`). No ChatWizard path
+appears in any of its files._
+
+1. **The analyzer's source roles are keyed by basename, and an unrecognised one fails
+   silently.** With `sources: [DOCS.md, NEWS.md]` the inventory came back **empty** and
+   nothing was reported: only `docs/user-guide.md` defines features, every other file
+   merely annotates the ones that already exist, so there was nothing to annotate and
+   nothing to say. Discovery then ranked a catalog against an empty inventory.
+   **Half-fixed in this phase:** `analyzeSources` now warns, naming `user-guide.md` and
+   what to do about it. Making the role configurable is a schema change (a migration),
+   so it is left for Stage 2 — recorded here rather than guessed at.
+   _Workaround today: name the primary document `user-guide.md` (any directory), or list
+   it under that name._
+2. **A catalog entry has to be rich enough to fill 400 words.** The fictional entry — 3
+   pain points, 3 capabilities, 2 outcomes — produced a **384-word** article and was
+   refused by `E_LENGTH`, which is the validator doing its job. Adding one capability
+   and one outcome took it to ~430 words and the run exited `0`. The floor is a *content*
+   rule, not a bug: a thin catalog entry makes a thin article.
+3. **The gate is the adapter, and the adapter is genuinely per host.** `pr.ts` against
+   the second repository stopped at `exit 3` with *"the scenario spec is not compiled
+   (`…/out/test/e2e/discussion/widget-sync-offline.test.js` is missing); run `npm run
+   build`"*. That is the neutral outcome by design, and it is also the concrete shape of
+   Stage 2's work: a repository without `@vscode/test-electron` needs its own
+   `ScenarioRunner`, and nothing else.
+4. **Everything else moved with `--root`.** The registry landed in `meta/`, the article
+   in `content/discussions/`, and the branch name, the score and the cost-guard line were
+   all derived from that repository's own config. No ChatWizard path, product name or
+   label leaked into the output.
+5. **`--root` is a test hook, not a supported flag.** It exists because every CLI takes
+   its root as an argument instead of reading a global. A real second *installation*
+   would run the scripts from its own checkout and use `process.cwd()`. Worth knowing
+   before someone builds a workflow around the flag.
+

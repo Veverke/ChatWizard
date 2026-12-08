@@ -790,6 +790,26 @@ suite('discussionBot docAnalyzer — analyzeSources', () => {
         );
         assert.strictEqual(custom.features.every((feature) => feature.useCases.length === 0), true);
     });
+
+    test('a source list with no primary document warns instead of failing silently', () => {
+        // Phase 8, found by running the pipeline against a second repository: a
+        // repository whose main document is called `DOCS.md` has no `primary` source,
+        // so every other file can only annotate features that do not exist — and the
+        // inventory came back empty with no warning at all. Silence there is a trap,
+        // because discovery then ranks a catalog against nothing.
+        const result = analyzeSources([
+            { path: 'DOCS.md', content: '# Docs\n\n## Widget Sync\n\nKeeps widgets aligned.\n' },
+            { path: 'NEWS.md', content: '# News\n\n### Widget sync — first release\n' },
+        ]);
+
+        assert.deepStrictEqual(result.features, [], 'a non-primary document defines no features');
+        assert.strictEqual(result.warnings.length, 1);
+        assert.strictEqual(result.warnings[0].source, 'user-guide.md');
+        assert.ok(
+            result.warnings[0].message.includes('no source is named "user-guide.md"'),
+            result.warnings[0].message,
+        );
+    });
 });
 
 // ---------------------------------------------------------------------------

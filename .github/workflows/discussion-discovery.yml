@@ -7,6 +7,18 @@ name: Discussion Discovery
 # until the catalog and the E2E scenarios are trusted. Discovery needs no
 # Discussions API access — it reads documentation, scores the catalog and commits
 # the ranking — so it runs on the repository's own `GITHUB_TOKEN`.
+#
+# Failure budget (Phase 8): this job is the one that **must** be green. It makes no
+# GraphQL call and needs no secret, so a red run here is a real defect (a broken
+# analyzer, an unparsable config) and never a permissions problem — which is exactly
+# why it fails instead of warning. `discussion-generate` is the opposite: `exit 3`
+# (the gate blocked publication) and `exit 4` (nothing to publish) are neutral
+# there, and its workflow name says so.
+#
+# Cadence review: the weekly cron is a deliberate departure from the design
+# document's fully-automatic flow. Review it after ~6 published articles — that
+# review is about trust in the automation; the roadmap's extraction gate (20–30
+# discussions) is a separate and much later decision.
 
 on:
   schedule:
