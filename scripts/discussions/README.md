@@ -1,0 +1,466 @@
+# `scripts/discussions` — GitHub Discussions automation
+
+The engine turns this repository's documentation and its extension-host E2E suite
+into a periodic, human-approved content pipeline: pick a high-value
+**problem-driven** topic that has never been published, prove it by executing a
+real E2E scenario, capture screenshots from that scenario, open a PR with the
+draft and — only after a human merges it — publish the Discussion and record it
+in `discussion-registry.json`.
+
+Design: `github-discussion-generator.md`. Build plan:
+`work-plan-github-discussions-generator.md`.
+
+## What runs where
+
+| Command | Runs | Purpose |
+|---|---|---|
+| `npm run discussions:inspect` | local | print the feature inventory the analyzer extracted (Phase 1) |
+| `npm run discussions:discover` | weekly cron (`.github/workflows/discussion-discovery.yml`) | rank catalog topics, merge into `registry.topics` (Phase 2) |
+| `npm run discussions:generate` | local (Phase 4) | draft article + screenshots only — never touches git |
+| `npm run discussions:verify` | local | run the E2E gate for one or more scenarios and print the three verdicts (Phase 3) |
+| `npm run discussions:pr` | manual or scheduled workflow (`.github/workflows/discussion-generate.yml`) | full cycle → branch + PR (Phase 5) |
+| `npm run discussions:publish` | on merge to `main` (`.github/workflows/discussion-publish.yml`) | merged article → GitHub Discussion (Phase 6) |
+| `npm run discussions:analytics` | weekly cron (`.github/workflows/discussion-analytics.yml`) | refresh `registry.performance` (Phase 7) |
+
+**Status:** phase 6 of 8. The contracts (`types`, `config`, `markdown`,
+`registry`), the Documentation Analyzer (`docAnalyzer`), the Topic Selection
+Engine (`topicSelector`), the E2E gate (`scenarioGate`), the screen capture
+adapters (`screenCapture`), the PNG asset collector (`screenshotCollector`), the
+article generator (`articleGenerator`), the LLM providers (`llmProviders`), the
+article validator (`articleValidator`), the PR publisher (`prPublisher`), the
+GraphQL client (`githubClient`) and the Discussion publisher (`publisher`) exist,
+together with the `inspect`, `discover`, `verify`, `generate`, `pr` and `publish`
+CLIs and the `discussion-generate` and `discussion-publish` workflows. Each npm
+script above is added by the phase that ships its CLI, so `analytics` does not
+exist yet.
+
+Nothing in the pipeline ever writes to `README.md`, `docs/**` or
+`CHANGELOG.md`: sources are read-only by design. Generated articles and their
+PNGs live under `content/discussions/` (not git-ignored — they are meant to be
+committed).
+
+## What the analyzer extracts (phase 1)
+
+`npm run discussions:inspect` prints the `FeatureInventory` — the factual
+substrate every article is generated from. It reads only the `sources` listed in
+`.github/discussion-bot.yml` and is a pure function of their contents, so two
+runs over the same files produce a byte-identical inventory.
+
+| Source | Signal | Rule |
+|---|---|---|
+| `docs/user-guide.md` | the `##` sections | one `Feature` per `##`; `id` = slug of the heading |
+| `docs/architecture.md`, `docs/intent.md` | `##` / `###` headings | `sectionRefs` on an existing feature; never a new feature |
+| `README.md` | `- **Label** — sentence` bullets under *What you get* / *Feature tour* | merges by label, otherwise creates a feature |
+| `CHANGELOG.md` | `### <area> — <what changed>` blocks | `sectionRefs`, matched on the block's area only |
+| all | fenced code blocks | counted, never copied (phase 4's `E_SOURCE_PASTE` uses the count) |
+
+```powershell
+npm run discussions:inspect               # JSON inventory on stdout
+npm run discussions:inspect -- --summary  # one line per feature
+npm run discussions:inspect -- --root ../other-repo
+```
+
+Warnings (a configured source that does not exist, say) go to **stderr** so the
+JSON stays pipeable, and they never fail the run. Denied headings —
+`Known Limitations`, `Feedback`, `Table of Contents`, `Troubleshooting` — are
+dropped by the analyzer itself, so they cannot reach an article through any code
+path. A `##` line inside a fenced code block is not a heading.
+
+## What discovery ranks (phase 2)
+
+`npm run discussions:discover` scores every catalog entry, prints the ranking and
+merges it into `registry.topics`. Nothing is random:
+
+```text
+score = 0.35*seo + 0.30*userValue + 0.20*marketing + 0.15*novelty
+        - 1000  already in registry.published     (hard block: never selected)
+        -  500  title already on GitHub            (soft: deprioritised)
+        -  250  scenario missing, requireE2ETest   (hard block: not demonstrable)
+```
+
+The weights are `topics.weights` in the config, so a policy change is a
+reviewable diff. Ties break on `topicId`, which is what makes two runs over
+unchanged inputs produce a byte-identical registry — and therefore an empty
+`git status` (the weekly workflow commits only when the ranking actually moved).
+
+```powershell
+npm run discussions:discover                        # rank + write the registry
+npm run discussions:discover -- --dry-run           # rank only
+npm run discussions:discover -- --why recover-design-decisions   # every score term
+npm run discussions:discover -- --top 5             # shorter table
+npm run discussions:discover -- --root ../other-repo
+```
+
+`--why` prints each term with its source — `config`, `registry`, `github`,
+`gate`, `analytics` — so a ranking can always be explained after the fact. The
+chosen topic's `breakdown` is copied into the article frontmatter in phase 4, so
+the reasoning survives in the published artefact.
+
+Two things this CLI deliberately does **not** do:
+
+1. **Select an analyzer proposal.** Use-case bullets from the user guide are
+   written into `registry.topics` as `source: analyzer` stubs (with a warning
+   listing what a human still has to fill in). They are visible in the diff and
+   can never be published: `selectNext` refuses them, and so does the catalog
+   rule that only curated entries score.
+2. **Trust a scenario it has not run.** Discovery only checks whether
+   `test/e2e/discussion/<scenario>.test.ts` exists; a spec that is absent is
+   `missing` and blocks selection. The real verdict (`passed` / `failed`) comes
+   from the gate when an article is generated.
+
+Discovery needs no `DISCUSSION_BOT_TOKEN`: it reads documentation, scores the
+catalog and writes one JSON file. Every catalog entry whose scenario spec does not
+exist yet is `missing` and cannot be selected — the ranking prints
+`next: none — …`, which is the honest answer, not a failure. Only
+`search-semantic-topic` has a spec today (phase 3), and it ranks first because it
+is the only topic that can actually be demonstrated.
+
+## What the gate proves (phase 3)
+
+`npm run discussions:verify` runs a scenario in a real VS Code window and returns
+one of three verdicts. `missing` and `failed` both **block publication**; this is
+the mechanism behind the design document's hardest rule:
+
+```text
+spec not on disk                              → missing   (blocks)
+generated vscode-test config + spawn          → failed    (blocks)
+exit 0 + ≥ 1 PNG (or every expected PNG)      → passed
+```
+
+```powershell
+npm run discussions:verify                                  # every catalog scenario
+npm run discussions:verify -- --scenario search-semantic-topic
+npm run discussions:verify -- --scenario a --scenario b --verbose
+npm run discussions:verify -- --shots out/cw-shots          # where the PNGs go
+```
+
+Exit codes: `0` everything passed (or the bot is disabled), `1` unexpected error,
+`3` the gate blocked at least one scenario. In CI `3` is **neutral** — an unready
+feature is a normal outcome, not a failure.
+
+Three things are deliberate:
+
+1. **A generated config, not a `.vscode-test.mjs` entry.** Scenarios need a
+   display, take tens of seconds and are not hermetic, so `npm test` never runs
+   one. The gate writes `out/test/e2e/discussion/.cw-gate.mjs` (with the explicit
+   `extensionDevelopmentPath`, one `files` entry and `mocha.grep` for the suite),
+   runs it, and deletes it in a `finally` block.
+2. **`node <bin.mjs>`, not `npx vscode-test`.** Node refuses to spawn a `.cmd`
+   shim without a shell (`spawn EINVAL`) and a shell would re-parse paths that
+   contain spaces, so the CLI's JS entry is run with the current Node instead.
+3. **Sequential runs only.** Two VS Code instances fighting over one display would
+   corrupt every screenshot, so `verifyAll` is a loop.
+
+
+## What generation produces (phase 4)
+
+`npm run discussions:generate` turns (`topic`, `inventory`, `screenshots`) into a
+complete article — **problem first, feature last** — and refuses to emit anything
+that does not meet a fixed structural contract:
+
+```text
+# <the question, never the feature name>
+## The situation                 ← 1. problem / use case
+## What people do today          ← 2. the alternative without the product
+## Where it breaks down          ← 3. pain points
+## How Chat Wizard changes that  ← 4. capabilities (the only product mention)
+## What it saves you             ← 5. outcome
+## Seeing it work                ← 6. frames from the executed scenario
+## Try it                        ← 7. call to action
+```
+
+```powershell
+npm run discussions:generate -- --topic recover-design-decisions --dry-run
+npm run discussions:generate -- --shots out/cw-shots     # frames captured by verify
+npm run discussions:generate -- --no-screenshots         # structural draft only
+npm run discussions:generate -- --date 2026-12-08 --no-llm --root ../other-repo
+```
+
+The `.md` and its asset folder share a stem, and images carry a literal
+`{{RAW_BASE}}` token that the publisher substitutes later — the generator never
+guesses the repository URL:
+
+```text
+content/discussions/
+  2026-12-14-recover-design-decisions.md
+  2026-12-14-recover-design-decisions/01-semantic-query.png …
+```
+
+Nothing is committed and nothing is pushed: that is what `discussions:pr` adds.
+Exit codes: `0` success, `1` unexpected error, `2` validation errors, `3` gate
+blocked, `4` nothing to publish.
+
+## What one cycle does end to end (phase 5)
+
+`npm run discussions:pr` is the whole pipeline in one command — selection, gate,
+article, branch, pull request — and it is the only place the engine is allowed to
+touch git:
+
+```text
+loadConfig → analyzeSources → loadRegistry → scoreCandidates → selectNext
+           → verifyAll (E2E gate, screenshots)          → exit 3 if blocked
+           → generateArticle → polish → validate        → exit 2 if invalid
+           → write content/discussions/<stem>.md + <stem>/*.png
+           → (--dry-run stops here, printing the PR body)
+           → credentials check                          → exit 1 if missing
+           → commitAndPush   (one branch, one commit)
+           → findOpenPr → createOrUpdatePr              → one PR, created or updated
+```
+
+```powershell
+npm run discussions:pr -- --topic recover-design-decisions --dry-run   # print the PR body
+npm run discussions:pr -- --topic recover-design-decisions             # branch + PR
+npm run discussions:pr -- --date 2026-12-14 --no-llm                   # deterministic rerun
+npm run discussions:pr -- --no-screenshots                             # structural draft only
+```
+
+| Exit | Meaning | In CI |
+|---|---|---|
+| `0` | the branch and the PR are up to date | green |
+| `1` | unexpected error (git, network, missing secret) | red |
+| `2` | the draft failed the structural contract | red |
+| `3` | the E2E gate blocked publication | **neutral** |
+| `4` | nothing to publish | **neutral** |
+
+Three rules make the PR trustworthy rather than merely generated:
+
+1. **Nothing is pushed before the gates pass.** A blocked gate, an invalid draft
+   or a missing `DISCUSSION_BOT_TOKEN` all stop the run *before* the first git
+   command, so a half-made branch can never confuse a reviewer.
+2. **The bot never stages a human's work.** `git status --porcelain
+   --untracked-files=all` is the first thing it runs; anything outside the files
+   this run produced (plus the tolerated `tracking.file`) aborts it with the list
+   of paths it refused to touch.
+3. **A rerun updates, never duplicates.** `findOpenPr` looks for an open PR on
+   the same branch, the commit is skipped when the branch already carries the
+   draft, and `push --force-with-lease` refuses to clobber somebody else's commit.
+
+The PR body is deterministic — same inputs, same bytes — and contains exactly
+what a reviewer needs to decide: the topic and its score breakdown, the E2E
+verdict with the gate's own reason, the validator's rule list, the frames, the
+registry state (so a duplicate is visible), and a five-line checklist. Merging it
+is the approval; nothing else is.
+
+### The rules a draft must pass (`articleValidator`)
+
+| Rule | Blocks | What it catches |
+|---|---|---|
+| `E_HEADING_SET` | yes | the seven `##` headings, renamed, reordered, added or missing |
+| `E_FEATURE_FIRST` | yes | a title that is or starts with a feature name (`# Entity Search`) |
+| `E_PLACEHOLDER` | yes | `TODO`, `TBD`, `Lorem`, or an unsubstituted `{{…}}` token |
+| `E_NO_SCREENSHOT` | yes | no frame at all while `screenshots.enabled` |
+| `E_BROKEN_IMAGE` | yes | an image path that is not in the checkout |
+| `E_LENGTH` | yes | a body outside 400–1200 words |
+| `E_SOURCE_PASTE` | yes | a fenced block longer than 12 lines — this is prose |
+| `E_UNSUBSTITUTED` | yes | `{{RAW_BASE}}` still present **at publish time** |
+| `W_MARKETING` | no | `revolutionary`, `game-changer`, `10x`, `effortless` |
+| `W_READABILITY` | no | a paragraph over 120 words |
+
+A catalog field nobody filled in becomes a deterministic `TODO:` sentence rather
+than a missing section, so a half-written catalog entry fails `E_PLACEHOLDER`
+instead of shipping an article with a hole in the argument.
+
+`validate()` is also the last gate before publication: phase 6 calls it with
+`atPublish: true`, which turns the `{{RAW_BASE}}` token from expected into an
+error.
+
+### What the LLM may and may not do
+
+With none of `DISCUSSION_BOT_LLM_*` set, generation is offline and deterministic
+(`generator: template`). With all three set, the model is asked to **rephrase
+only**: `polish()` runs after the skeleton has passed validation, then compares
+the rewrite against the original. If a heading or an image changed, the rewrite is
+discarded and the template article ships — and the reason lands in
+`frontmatter.llm.unavailableReason` so a reviewer knows. A model outage is a
+warning, never a red build.
+
+## What publication does (phase 6)
+
+Merging the PR is the approval, and it is the only trigger: `discussion-publish`
+runs on `push` to `main` filtered to `content/discussions/**.md`, so the workflow
+that creates Discussions cannot be reached any other way.
+
+```text
+content/discussions/<stem>.md (merged)
+  → parse the frontmatter
+  → substitute every {{RAW_BASE}} with
+      https://raw.githubusercontent.com/<owner>/<repo>/<defaultBranch>   (the images)
+  → validate(atPublish: true)              → exit 2 if the file no longer holds up
+  → dedup 1: registry.published            → exit 0 "already published"
+  → dedup 2: normalised title on GitHub    ┐
+  → dedup 3: frontmatter.discussionNumber  ┴→ exit 0 "recorded" (no new Discussion)
+  → getRepoAndCategory(publishing.category) → names the real categories on a typo
+  → createDiscussion                       → one Discussion
+  → registry.published += entry, registry.topics -= topic
+  → the workflow commits the registry back
+```
+
+The three dedup checks are independent on purpose, and any one of them is enough:
+
+| Check | Catches | Cost |
+|---|---|---|
+| `registry.published` | every rerun that ever completed | one file read, **no request** |
+| `normalizeTitle` match on GitHub | the run that created the Discussion and died before committing the registry, and a hand-written duplicate | one paginated query |
+| `frontmatter.discussionNumber` | a Discussion whose title was later reworded | nothing |
+
+A hit on either of the last two is **recoverable**: the run records the existing
+Discussion instead of creating a second one, which is what makes a partial failure
+self-healing rather than merely idempotent. A dry run and an offline run
+(`--offline`, no network at all) print the rendered body so the substituted image
+URLs can be checked before anything is created.
+
+| Exit | Meaning | In CI |
+|---|---|---|
+| `0` | published, already published, or validated | green |
+| `1` | unexpected error (missing token, transport, bad category, no checkout) | red |
+| `2` | the merged article fails the structural contract | red |
+
+`--dry-run` without a token drops to offline instead of failing, so the article can
+be checked on a laptop without a PAT.
+
+## The shape of one cycle
+
+```text
+discover (weekly cron)  →  candidate + score        → registry.topics
+generate (manual / after discover, Linux runner)
+                        →  E2E gate → screenshots   → article.md + *.png
+                        →  branch + PR              → human review
+merge to main           →  publish workflow         → Discussion + registry.published
+weekly cron             →  analytics workflow       → registry.performance
+```
+
+## Secrets and permissions
+
+| Secret | Used by | Scopes |
+|---|---|---|
+| `DISCUSSION_BOT_TOKEN` | generate, publish, analytics | fine-grained PAT with **Discussions: read/write**, **Contents: read/write**, **Pull requests: read/write** |
+
+`GITHUB_TOKEN` **cannot create Discussions** — it has no `discussions`
+permission. Using it instead of the PAT is the single most likely reason a first
+implementation fails with a 403, which is why the publish job guards for it
+before it calls GraphQL. The token expires: when a publish job suddenly fails,
+check the secret's expiry date first.
+
+Optional, and never required:
+
+| Variable | Effect |
+|---|---|
+| `DISCUSSION_BOT_LLM_BASE_URL` | OpenAI-compatible endpoint used to *polish* the draft |
+| `DISCUSSION_BOT_LLM_API_KEY` | its API key |
+| `DISCUSSION_BOT_LLM_MODEL` | its model name |
+
+With none of the three set, generation is fully deterministic, offline and free
+(`generator: template` in the frontmatter). With all three set, the LLM may only
+rephrase — it may not change headings, images or structure.
+
+## Running a full cycle locally
+
+```powershell
+# 1. prerequisites: Node 20, npm ci, and a compiled test tree
+npm ci --ignore-scripts
+npm run build
+
+# 2. does this repository opt in? (enabled: false => every command is a no-op)
+Get-Content .github/discussion-bot.yml
+
+# 3. rank the catalog without touching the registry            (Phase 2)
+npx tsx scripts/discussions/discover.ts --dry-run
+
+# 4. prove one topic with a real scenario + screenshots         (Phase 3)
+npx tsx scripts/discussions/verify.ts --scenario search-semantic-topic --verbose
+
+# 5. draft an article plus its screenshots, no git, no PR       (Phase 4)
+npx tsx scripts/discussions/generate.ts --topic recover-design-decisions --dry-run
+
+# 6. the whole cycle against a scratch fork, PR included        (Phase 5)
+$env:DISCUSSION_BOT_TOKEN = '<pat>'
+npx tsx scripts/discussions/pr.ts --topic recover-design-decisions
+
+# 7. what a merged article becomes                              (Phase 6)
+npx tsx scripts/discussions/publish.ts --file content/discussions/<date>-<topic>.md --dry-run
+```
+
+Exit codes for `generate` / `pr`: `0` success, `1` unexpected error,
+`2` validation errors, `3` E2E gate blocked, `4` nothing to publish. Codes `3`
+and `4` are **neutral** in CI — an unready feature is a normal outcome, not a
+failure, so the weekly schedule never spams red builds. `publish` uses `0`
+(published / already published / validated), `1` (error) and `2` (invalid).
+
+### Screenshots
+
+There is no Playwright and no web UI in this repository: "E2E" means
+`@vscode/test-electron` driving a real VS Code window. Screenshots are therefore
+OS-level grabs of that window while the scenario holds the UI in the wanted
+state:
+
+* `linux` → `import -window root` (ImageMagick), inside the Xvfb display the gate
+  already created (`xvfb-run -a -s "-screen 0 1600x1000x24"`); the workflow
+  installs `imagemagick`
+* `darwin` → `screencapture -x -o`
+* `win32` → PowerShell `System.Windows.Forms` + `System.Drawing`
+
+A scenario calls `capture('01-semantic-query')` from
+`test/e2e/discussion/support/screenshot.ts`, which settles the UI (800 ms plus a
+focus reset, so no caret or tooltip lands in the frame) and then grabs the
+screen. Without `CW_SCREENSHOT_DIR` it captures nothing and the spec stays
+runnable by hand:
+
+```powershell
+npm run build
+npx vscode-test --grep "discussion:search-semantic-topic"   # no captures, no gate
+```
+
+Scenarios live in `test/e2e/discussion/` and are deliberately **not** part of
+`.vscode-test.mjs`: they need a display, take tens of seconds and are not
+hermetic. They run only through the gate, using a generated config file.
+
+What the collector then enforces (`src/discussionBot/screenshotCollector.ts`):
+
+| Rule | Why |
+|---|---|
+| must be a real PNG (signature + `IHDR`, 24 bytes parsed by hand) | a mislabelled or truncated file must not become "proof" |
+| ≥ 800 px wide | `xvfb-run`'s 640×480 default produces unusable frames |
+| ≤ 2 MB per image | a clone must not grow by tens of megabytes |
+| `01-…`, `02-…` naming | article order is filename order |
+
+Two known limits, recorded rather than hidden:
+
+1. A cold CI runner has no chat history, so a semantic-search frame can show the
+   empty state. The gate cannot tell "no results" from "no data" — which is one
+   more reason a human merges the PR.
+2. VS Code exposes no API for typing into a QuickPick, so the query in
+   `search-semantic-topic` is typed with the best-effort `type` command.
+
+Running the gate locally needs **no other VS Code instance**: `vscode-test` refuses
+to start while one is running (`Running extension tests from the command line is
+currently only supported if no other instance of Code is running`). The CI job
+runs on Linux, where that constraint does not exist.
+
+## The config is the only per-repository file
+
+`.github/discussion-bot.yml` (schema version 1) holds the sources, the schedule,
+the scoring weights, the approval mode, the publishing target and the curated
+topic catalog. Everything else is engine. Two rules keep that true:
+
+1. Only `scenarioGate.ts` and `screenCapture.ts` may reference
+   `process.platform`, `spawn` or a repository-specific path — the boundary the
+   future extraction to `packages/discussion-engine/` rests on.
+2. A schema change is a migration, reviewed as such. `version: 1` is stamped and
+   validated; an unknown version is an error, not a silent reinterpretation.
+
+## Extraction later, not now
+
+This folder and `src/discussionBot/` stay inside ChatWizard until the roadmap's
+Stage 2 criteria are met: **20–30 published discussions**, a few months of real
+use, **and** at least one other repository wanting it. The extraction is then
+`git mv src/discussionBot packages/discussion-engine/src`, keeping
+`.github/discussion-bot.yml`, `content/discussions/` and
+`discussion-registry.json` behind — those are per-repository by definition.
+
+Recording friction from a run against a second repository is the first piece of
+evidence that gate asks for; add it to the "Friction log" below.
+
+## Friction log
+
+_Populated in Phase 8 with observations from the first real cycle and the
+second-repository run._

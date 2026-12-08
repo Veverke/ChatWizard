@@ -1,0 +1,152 @@
+name: discussion-generate (non-failing)
+
+# One cycle: pick a topic, prove it with the E2E gate, draft the article, push a
+# branch and open (or update) one pull request. The PR is the human approval
+# gate — nothing is published from here.
+#
+# Deliberately **manual only** (`workflow_dispatch`). The discovery workflow is
+# the only scheduled job until the catalog and the scenarios are trusted; see the
+# work plan's Phase 8 "Scheduled cadence" task, which reviews this after ~6
+# published articles. To schedule it earlier, add:
+#
+#     schedule:
+#       - cron: '0 10 * * 1'   # mirror `schedule.cron` in .github/discussion-bot.yml
+#
+# `exit 3` (the gate blocked publication) and `exit 4` (nothing to publish) are
+# **neutral**: an unready feature is a normal outcome, not a failure, so the run
+# reports them in the job summary and stays green.
+
+on:
+  workflow_dispatch:
+    inputs:
+      topic:
+        description: 'Catalog topicId to draft (blank = the top-ranked topic)'
+        required: false
+        default: ''
+      dry_run:
+        description: 'Write the draft and print the PR body without pushing anything'
+        type: boolean
+        required: false
+        default: false
+
+permissions:
+  # `contents: write` to push the draft branch, `pull-requests: write` to open and
+  # label the PR. Discussions are **not** touched here: that is Phase 6, and it
+  # needs the PAT, because `GITHUB_TOKEN` has no `discussions` permission.
+  contents: write
+  pull-requests: write
+
+concurrency:
+  group: discussion-bot
+  cancel-in-progress: false
+
+jobs:
+  generate:
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # `git status` is what stops the bot from sweeping up unrelated work, so
+          # the history has to be present.
+          fetch-depth: 0
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+
+      # The gate runs a scenario, the scenario screenshots the X screen it runs on.
+      - name: Install a display and ImageMagick
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y imagemagick xvfb
+
+      - name: Install dependencies (skip native builds — rebuilt for Electron below)
+        # `--ignore-scripts` also skips `husky`'s `prepare`, which is deliberate:
+        # the bot's own commit and push must not run a developer's pre-push hook
+        # (`npm run test:coverage`, several minutes).
+        run: npm ci --ignore-scripts
+
+      # VS Code must be downloaded before `build`: `rebuild-native.js` reads the
+      # exact Electron version out of `.vscode-test/` to compile better-sqlite3
+      # for the runtime that executes the scenario.
+      - name: Download VS Code
+        run: node -e "require('@vscode/test-electron').downloadAndUnzipVSCode('stable')"
+
+      - name: Compile, copy fixtures and rebuild native modules
+        run: npm run build
+
+      # Not wrapped in `xvfb-run`: the gate creates the display for
+      # `vscode-test` itself, and a second Xvfb would capture a blank frame.
+      - name: Run one cycle (gate → article → branch → PR)
+        id: cycle
+        env:
+          DISCUSSION_BOT_TOKEN: ${{ secrets.DISCUSSION_BOT_TOKEN }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          # Inputs go through the environment, never through `${{ }}` inside the
+          # script body: a topic id is data, and interpolating data into a shell
+          # command is how an injection gets in.
+          TOPIC_INPUT: ${{ inputs.topic }}
+          DRY_RUN_INPUT: ${{ inputs.dry_run }}
+          # `git push` needs an identity; the token is already in the remote URL
+          # that actions/checkout configured.
+          GIT_AUTHOR_NAME: github-actions[bot]
+          GIT_AUTHOR_EMAIL: 41898282+github-actions[bot]@users.noreply.github.com
+          GIT_COMMITTER_NAME: github-actions[bot]
+          GIT_COMMITTER_EMAIL: 41898282+github-actions[bot]@users.noreply.github.com
+        run: |
+          set -uo pipefail
+          args=()
+          if [ -n "${TOPIC_INPUT:-}" ]; then
+            args+=("--topic" "$TOPIC_INPUT")
+          fi
+          if [ "${DRY_RUN_INPUT:-false}" = "true" ]; then
+            args+=("--dry-run")
+          fi
+
+          set +e
+          npx tsx scripts/discussions/pr.ts "${args[@]}" 2>&1 | tee /tmp/cycle.txt
+          code=${PIPESTATUS[0]}
+          set -e
+
+          echo "exit_code=$code" >> "$GITHUB_OUTPUT"
+          {
+            echo '### Discussion cycle'
+            echo '```'
+            cat /tmp/cycle.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          case "$code" in
+            0)
+              echo 'Result: a draft branch and pull request are up to date.' >> "$GITHUB_STEP_SUMMARY"
+              ;;
+            2)
+              echo 'Result: the draft failed the structural contract — see the rule list above.' >> "$GITHUB_STEP_SUMMARY"
+              exit 2
+              ;;
+            3)
+              # Neutral on purpose: a topic without a green scenario is a normal
+              # outcome. The summary names the scenario and the reason.
+              echo 'Result: the E2E gate blocked publication (neutral, not a failure).' >> "$GITHUB_STEP_SUMMARY"
+              ;;
+            4)
+              echo 'Result: nothing to publish — the catalog has no eligible topic (neutral).' >> "$GITHUB_STEP_SUMMARY"
+              ;;
+            *)
+              echo "Result: unexpected failure (exit $code)." >> "$GITHUB_STEP_SUMMARY"
+              exit "$code"
+              ;;
+          esac
+
+      # A failed or dry run still leaves the draft downloadable, which is what a
+      # reviewer needs in order to decide whether the topic is worth fixing.
+      - name: Upload the draft
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: discussion-draft
+          path: content/discussions/
+          if-no-files-found: ignore
+          retention-days: 14
