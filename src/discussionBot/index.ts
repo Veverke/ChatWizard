@@ -7,9 +7,10 @@
 //
 // Phase 0 exports the contracts, the config loader, the frontmatter codec and
 // the registry store; Phase 1 adds the documentation analyzer; Phase 2 adds the
-// topic selection engine. Later phases append `scenarioGate`,
-// `screenshotCollector`, `articleGenerator`, `articleValidator`, `llmProviders`,
-// `prPublisher`, `githubClient`, `publisher` and `analytics`.
+// topic selection engine; Phase 3 adds the E2E gate, its screenshot capture and
+// the PNG asset collector. Later phases append `articleGenerator`,
+// `articleValidator`, `llmProviders`, `prPublisher`, `githubClient`, `publisher`
+// and `analytics`.
 //
 // Nothing here imports `vscode`, so the extension bundle never reaches this
 // folder (`npm run bundle` size is an invariant, see the work plan).
@@ -20,4 +21,7 @@ export * from './markdown';
 export * from './registry';
 export * from './docAnalyzer';
 export * from './topicSelector';
+export * from './screenCapture';
+export * from './scenarioGate';
+export * from './screenshotCollector';
 

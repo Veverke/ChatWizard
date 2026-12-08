@@ -1,0 +1,535 @@
+// src/discussionBot/scenarioGate.ts
+//
+// Phase 3 — host adapter #1: the E2E validation gate.
+//
+// ⚠️ HOST-SPECIFIC. Together with `screenCapture.ts` this is the only file in
+// `src/discussionBot/**` allowed to reference `process.platform`, to spawn a
+// process or to know a repository path. Everything else is a pure function of
+// its arguments — the boundary the roadmap's Stage 2 extraction rests on.
+//
+// Why there is no Playwright here: `.vscode-test.mjs` defines two suites
+// executed by `@vscode/test-electron` inside a *real* VS Code window. There is
+// no browser, no DOM harness and no page-screenshot API, so "drive the UI" means
+// `vscode.commands.executeCommand(...)` from inside a test, and "capture pixels"
+// means an OS grab of that window (see `screenCapture.ts`).
+//
+// The gate turns the design document's most important rule into code:
+//
+//     a feature cannot be published unless it can be demonstrated
+//
+//     spec missing on disk                     → 'missing'  (blocks publishing)
+//     generated vscode-test config + spawn     → 'failed'   (blocks publishing)
+//     exit 0 + expected PNGs present           → 'passed'
+//
+// Two things are deliberate:
+//
+// 1. **A generated config, not a new `.vscode-test.mjs` entry.** Keeps `npm
+//    test` fast and hermetic (the scenarios need a display, take tens of seconds
+//    and are not hermetic) while giving the gate per-scenario `--grep` control.
+// 2. **Sequential runs only** (`verifyAll`). Two VS Code instances fighting over
+//    one screen would corrupt every screenshot.
+
+import * as fs from 'fs';
+import * as path from 'path';
+import { ScreenCaptureError, spawnCommand, XVFB_SCREEN } from './screenCapture';
+import type { CommandRunner } from './screenCapture';
+import type { ScenarioMapping, ScenarioResult, ScenarioRunOptions, ScreenCaptureCommand } from './types';
+
+// ── Conventions ──────────────────────────────────────────────────────────────
+
+/**
+ * Where scenario specs live, relative to the repository root.
+ *
+ * Scenario specs are deliberately outside `.vscode-test.mjs`'s globs
+ * (`out/test/e2e/*.test.js`, `out/test/e2e/mcp/**`) so `npm test` never runs one.
+ */
+export const SCENARIO_SPEC_DIR = 'test/e2e/discussion';
+
+/** Directory (relative to the repository root) holding the generated config. */
+export const GATE_CONFIG_DIR = 'out/test/e2e/discussion';
+
+/** File name of the generated config; deleted after every run. */
+export const GATE_CONFIG_FILE = '.cw-gate.mjs';
+
+/** Environment variable a scenario reads to know where to write PNGs. */
+export const CW_SCREENSHOT_ENV = 'CW_SCREENSHOT_DIR';
+
+/** Compile prefix: `tsconfig.json` uses the repository root as `rootDir`. */
+const COMPILE_OUT_DIR = 'out';
+
+/** One scenario may take ten minutes; VS Code may have to start from cold. */
+export const DEFAULT_SCENARIO_TIMEOUT_MS = 10 * 60 * 1000;
+
+/** Per-test mocha timeout inside the generated config. */
+export const DEFAULT_MOCHA_TIMEOUT_MS = 120_000;
+
+/** Characters of captured stderr copied into a failure `reason`. */
+export const MAX_REASON_TAIL_CHARS = 1200;
+
+/** Default suite name inside a spec, and the gate's `--grep` target. */
+export function defaultTestName(scenarioId: string): string {
+    return `discussion:${scenarioId}`;
+}
+
+/** POSIX separators, so a spec path reads the same on every platform. */
+function toPosix(filePath: string): string {
+    return filePath.replace(/\\/g, '/');
+}
+
+/**
+ * The mapping for a catalog `scenario` id.
+ *
+ * The convention is the whole reason discovery and the gate cannot disagree: one
+ * function decides where a scenario lives and what its suite is called, and both
+ * `discover.ts` (which only asks whether the spec exists) and this gate use it.
+ */
+export function scenarioMapping(
+    scenarioId: string,
+    specDir: string = SCENARIO_SPEC_DIR,
+): ScenarioMapping {
+    return {
+        id: scenarioId,
+        spec: `${toPosix(specDir)}/${scenarioId}.test.ts`,
+        testName: defaultTestName(scenarioId),
+    };
+}
+
+/** Absolute path of a scenario spec for a repository root. */
+export function scenarioSpecPath(rootDir: string, scenarioId: string): string {
+    return path.join(rootDir, ...scenarioMapping(scenarioId).spec.split('/'));
+}
+
+/**
+ * Where a `.ts` spec lands after `npm run build`.
+ *
+ * `tsc -p ./` compiles `src/**` and `test/**` into `out/**`, so
+ * `test/e2e/discussion/x.test.ts` becomes `out/test/e2e/discussion/x.test.js`.
+ */
+export function compiledScenarioPath(rootDir: string, spec: string): string {
+    const compiled = toPosix(spec).replace(/\.tsx?$/, '.js');
+    return path.join(rootDir, COMPILE_OUT_DIR, ...compiled.split('/'));
+}
+
+/** The three-way resolution: does the spec exist, and where is its build? */
+export interface ResolvedScenario {
+    status: 'ready' | 'missing';
+    mapping: ScenarioMapping;
+    /** Absolute path of the TypeScript spec. */
+    specPath: string;
+    /** Absolute path of the compiled spec the runner needs. */
+    compiledPath: string;
+}
+
+/**
+ * Resolves a mapping against a checkout.
+ *
+ * Only the *source* spec decides `missing`: a spec that exists but has not been
+ * compiled yet is a build problem, not an absent demo, and `runScenario` reports
+ * it as `failed` with a "run npm run build" reason instead.
+ */
+export function resolveScenario(mapping: ScenarioMapping, rootDir: string): ResolvedScenario {
+    const specPath = path.join(rootDir, ...toPosix(mapping.spec).split('/'));
+    return {
+        status: fs.existsSync(specPath) ? 'ready' : 'missing',
+        mapping,
+        specPath,
+        compiledPath: compiledScenarioPath(rootDir, mapping.spec),
+    };
+}
+
+// ── The generated vscode-test config ─────────────────────────────────────────
+
+/** Inputs for {@link renderGateConfig}. */
+export interface GateConfigOptions {
+    /** Repository root: loaded as the extension under test, and the base of `files`. */
+    rootDir: string;
+    /** Compiled spec files the run should load (absolute, or relative to `rootDir`). */
+    files: readonly string[];
+    /** Mocha `--grep` expression; the scenario's suite name. */
+    grep?: string;
+    /** Per-test mocha timeout, ms. Default: {@link DEFAULT_MOCHA_TIMEOUT_MS}. */
+    timeoutMs?: number;
+    /** Environment for the extension host — this is how `CW_SCREENSHOT_DIR` arrives. */
+    env?: Record<string, string | undefined>;
+}
+
+/** A JS string literal that is safe on every platform. */
+function jsLiteral(value: string): string {
+    return JSON.stringify(toPosix(value));
+}
+
+/**
+ * Renders the self-contained `vscode-test` config for one scenario.
+ *
+ * Pure, so the content is unit-testable and two runs over the same inputs are
+ * byte-identical. Three details that matter:
+ *
+ * - `extensionDevelopmentPath` is written explicitly. `@vscode/test-cli`
+ *   defaults it to the *config file's* directory, which is under `out/` and has
+ *   no `package.json` — the extension would silently not load.
+ * - `files` are written absolute (and POSIX-slash) for the same reason: paths in
+ *   a `vscode-test` config are resolved relative to the config file.
+ * - `version` mirrors `.vscode-test.mjs`, so the CI matrix's `VSCODE_VERSION`
+ *   pick still applies to gate runs.
+ */
+export function renderGateConfig(options: GateConfigOptions): string {
+    const timeoutMs = options.timeoutMs ?? DEFAULT_MOCHA_TIMEOUT_MS;
+    const env = options.env ?? {};
+    const envEntries = Object.keys(env)
+        .filter((key) => env[key] !== undefined)
+        .sort()
+        .map((key) => `${JSON.stringify(key)}: ${JSON.stringify(env[key])}`);
+
+    const grep = options.grep === undefined ? '' : `, grep: ${JSON.stringify(options.grep)}`;
+
+    return [
+        '// Generated by src/discussionBot/scenarioGate.ts — deleted after the run.',
+        "import { defineConfig } from '@vscode/test-cli';",
+        '',
+        'export default defineConfig({',
+        '    tests: [',
+        '        {',
+        "            label: 'discussion',",
+        "            version: process.env['VSCODE_VERSION'] ?? 'stable',",
+        `            extensionDevelopmentPath: ${jsLiteral(options.rootDir)},`,
+        `            files: [${options.files.map(jsLiteral).join(', ')}],`,
+        `            env: { ${envEntries.join(', ')} },`,
+        `            mocha: { ui: 'tdd', color: false, timeout: ${timeoutMs}${grep} },`,
+        '        },',
+        '    ],',
+        '});',
+        '',
+    ].join('\n');
+}
+
+/**
+ * Writes the generated config, returning its path.
+ *
+ * It lives under `out/` — already git-ignored — and `runScenario` deletes it in a
+ * `finally` block, so a rerun can never inherit a previous run's config.
+ */
+export function writeGateConfig(target: string, options: GateConfigOptions): string {
+    fs.mkdirSync(path.dirname(target), { recursive: true });
+    fs.writeFileSync(target, renderGateConfig(options), 'utf8');
+    return target;
+}
+
+// ── The run command ──────────────────────────────────────────────────────────
+
+/** Inputs for {@link buildRunCommand}. */
+export interface RunCommandOptions {
+    /** Absolute path of the generated config. */
+    configPath: string;
+    /** Node executable that runs the test CLI; defaults to `process.execPath`. */
+    nodePath?: string;
+    /** `@vscode/test-cli`'s bin script; defaults to the installed package. */
+    cliPath?: string;
+    /** Platform override (tests); defaults to `process.platform`. */
+    platform?: NodeJS.Platform;
+    /**
+     * Whether an X display is available. On Linux without one the whole command
+     * is wrapped in `xvfb-run`; defaults to whether `DISPLAY` is set.
+     */
+    displayAvailable?: boolean;
+}
+
+/** Entry script of `@vscode/test-cli`, next to its package entry point. */
+const CLI_ENTRY = 'bin.mjs';
+
+/**
+ * Absolute path of `@vscode/test-cli`'s CLI script, or `undefined` when the
+ * package is not installed.
+ *
+ * Resolved from the package entry rather than hard-coded, so a hoisted
+ * `node_modules` layout still works.
+ */
+export function resolveVscodeTestCli(): string | undefined {
+    try {
+        return path.join(path.dirname(require.resolve('@vscode/test-cli')), CLI_ENTRY);
+    } catch {
+        return undefined;
+    }
+}
+
+/**
+ * The command that runs one scenario.
+ *
+ * Pure given its arguments, so the per-OS logic is unit-tested without a display
+ * and without spawning. Three deliberate details:
+ *
+ * 1. **`node <bin.mjs>`, not `npx vscode-test`.** Node refuses to spawn a `.cmd`
+ *    shim without a shell (`spawn EINVAL`, which is exactly how the first Windows
+ *    run failed), and `shell: true` would re-parse an argument list that can
+ *    contain spaces. Running the CLI's JS entry with the current Node executable
+ *    is the same program without either hazard.
+ * 2. **`xvfb-run` on Linux without a display**, with an explicit geometry:
+ *    `xvfb-run`'s 640×480 default would fail the collector's ≥ 800 px rule. The
+ *    wrapper belongs here, not around the outer CLI — only the test host needs a
+ *    display.
+ * 3. **A missing CLI is an error**, not a silent skip: the caller turns it into a
+ *    `failed` verdict that names `npm ci`.
+ */
+export function buildRunCommand(options: RunCommandOptions): ScreenCaptureCommand {
+    const platform = options.platform ?? process.platform;
+    const displayAvailable = options.displayAvailable
+        ?? (process.env['DISPLAY'] ?? '') !== '';
+    const nodePath = options.nodePath ?? process.execPath;
+    const cliPath = options.cliPath ?? resolveVscodeTestCli();
+
+    if (cliPath === undefined || cliPath === '') {
+        throw new ScreenCaptureError(
+            'the @vscode/test-cli package is not installed: run "npm ci" before the gate',
+        );
+    }
+
+    const args = [cliPath, '--config', options.configPath];
+
+    if (platform === 'linux' && !displayAvailable) {
+        return { cmd: 'xvfb-run', args: ['-a', '-s', XVFB_SCREEN, nodePath, ...args] };
+    }
+    return { cmd: nodePath, args };
+}
+
+// ── Running one scenario ─────────────────────────────────────────────────────
+
+/** Extra, injectable options for {@link runScenario}. */
+export interface ScenarioGateOptions extends ScenarioRunOptions {
+    /** Command runner to use; defaults to {@link spawnCommand}. */
+    run?: CommandRunner;
+    /** Platform override (tests); defaults to `process.platform`. */
+    platform?: NodeJS.Platform;
+    /** Directory for the generated config; default `out/test/e2e/discussion`. */
+    gateDir?: string;
+    /** Per-test mocha timeout; default {@link DEFAULT_MOCHA_TIMEOUT_MS}. */
+    mochaTimeoutMs?: number;
+    /** Streams every output line, so a CLI can show progress. */
+    onLine?: (stream: 'stdout' | 'stderr', line: string) => void;
+}
+
+/** PNG files in a directory, absolute and sorted by name. */
+export function listScreenshots(dir: string): string[] {
+    let entries: string[];
+    try {
+        entries = fs.readdirSync(dir);
+    } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === 'ENOENT') { return []; }
+        throw error;
+    }
+
+    return entries
+        .filter((name) => name.toLowerCase().endsWith('.png'))
+        .sort((left, right) => (left < right ? -1 : left > right ? 1 : 0))
+        .map((name) => path.join(dir, name));
+}
+
+/**
+ * Which expected screenshots are missing.
+ *
+ * `expected` wins when given; otherwise at least one PNG must exist — the risk
+ * table's mitigation for "Xvfb captured a blank frame".
+ */
+function screenshotProblem(
+    screenshotDir: string,
+    expected: readonly string[] | undefined,
+): string | undefined {
+    const present = new Set(listScreenshots(screenshotDir).map((file) => path.basename(file)));
+
+    if (expected !== undefined && expected.length > 0) {
+        const missing = expected
+            .map((name) => (name.toLowerCase().endsWith('.png') ? name : `${name}.png`))
+            .filter((name) => !present.has(name));
+        if (missing.length > 0) {
+            return `expected screenshot(s) not captured: ${missing.join(', ')}`;
+        }
+        return undefined;
+    }
+
+    if (present.size === 0) {
+        return `no screenshots were captured into ${screenshotDir}`;
+    }
+    return undefined;
+}
+
+/** Last `limit` characters of captured output, flattened onto one line. */
+function tailOf(text: string, limit = MAX_REASON_TAIL_CHARS): string {
+    const trimmed = text.trim();
+    if (trimmed === '') { return ''; }
+    const tail = trimmed.length > limit ? trimmed.slice(trimmed.length - limit) : trimmed;
+    return tail
+        .split(/\r?\n/)
+        .map((line) => line.trim())
+        .filter((line) => line !== '')
+        .join(' | ');
+}
+
+/**
+ * The gate as a {@link ScenarioRunner}, for callers that only need the seam.
+ *
+ * Declared by Phase 0, implemented here: a Playwright runner (Stage 2) can be
+ * dropped in without touching a single caller.
+ */
+export function createScenarioRunner(
+    defaults: ScenarioGateOptions,
+): { run: (mapping: ScenarioMapping, options: ScenarioGateOptions) => Promise<ScenarioResult> } {
+    return {
+        run: (mapping, options) => runScenario(mapping, { ...defaults, ...options }),
+    };
+}
+
+/**
+ * Executes one scenario and returns its verdict.
+ *
+ * Never throws for an expected outcome — a missing spec, a failing test and a
+ * timeout are all *results*, because a blocked publication is a normal outcome
+ * (exit code 3 in the workflow mapping) and not a broken pipeline.
+ */
+export async function runScenario(
+    mapping: ScenarioMapping,
+    options: ScenarioGateOptions,
+): Promise<ScenarioResult> {
+    const startedAt = Date.now();
+    const rootDir = path.resolve(options.rootDir);
+    const resolved = resolveScenario(mapping, rootDir);
+
+    const verdict = (
+        status: ScenarioResult['status'],
+        error?: string,
+        screenshots: string[] = [],
+    ): ScenarioResult => ({
+        id: mapping.id,
+        status,
+        durationMs: Date.now() - startedAt,
+        ...(error === undefined ? {} : { error }),
+        screenshots,
+    });
+
+    if (resolved.status === 'missing') {
+        return verdict(
+            'missing',
+            `no scenario spec at ${toPosix(resolved.specPath)}: the topic cannot be`
+                + ' demonstrated, so it may not be published',
+        );
+    }
+    if (!fs.existsSync(resolved.compiledPath)) {
+        return verdict(
+            'failed',
+            `the scenario spec is not compiled (${toPosix(resolved.compiledPath)} is missing);`
+                + ' run "npm run build" before the gate',
+        );
+    }
+
+    const timeoutMs = options.timeoutMs ?? DEFAULT_SCENARIO_TIMEOUT_MS;
+    const screenshotDir = options.screenshotDir === undefined
+        ? undefined
+        : path.resolve(rootDir, options.screenshotDir);
+    const gateDir = options.gateDir === undefined
+        ? path.join(rootDir, GATE_CONFIG_DIR)
+        : path.resolve(rootDir, options.gateDir);
+    const configPath = path.join(gateDir, GATE_CONFIG_FILE);
+    const run = options.run ?? spawnCommand;
+
+    if (screenshotDir !== undefined) {
+        fs.mkdirSync(screenshotDir, { recursive: true });
+    }
+
+    // `CW_SCREENSHOT_DIR` is how the scenario learns where to write PNGs; without
+    // it `capture()` is a no-op and the spec stays runnable by hand.
+    const env: Record<string, string | undefined> = {
+        ...options.env,
+        ...(screenshotDir === undefined ? {} : { [CW_SCREENSHOT_ENV]: screenshotDir }),
+    };
+
+    try {
+        writeGateConfig(configPath, {
+            rootDir,
+            files: [resolved.compiledPath],
+            grep: mapping.testName,
+            timeoutMs: options.mochaTimeoutMs ?? DEFAULT_MOCHA_TIMEOUT_MS,
+            env,
+        });
+
+        const command = buildRunCommand({
+            configPath,
+            ...(options.platform === undefined ? {} : { platform: options.platform }),
+        });
+
+        const outcome = await run(command, {
+            cwd: rootDir,
+            env: { ...process.env, ...env },
+            timeoutMs,
+            ...(options.onLine === undefined ? {} : { onLine: options.onLine }),
+        });
+
+        const screenshots = screenshotDir === undefined ? [] : listScreenshots(screenshotDir);
+
+        if (outcome.missingExecutable) {
+            return verdict(
+                'failed',
+                `${command.cmd} could not be started: install the project's dev dependencies`
+                    + ' ("npm ci") so that "vscode-test" is available',
+                screenshots,
+            );
+        }
+        if (outcome.timedOut) {
+            const tail = tailOf(outcome.stderr);
+            return verdict(
+                'failed',
+                `the scenario did not finish within ${timeoutMs} ms and was killed`
+                    + `${tail === '' ? '' : `: ${tail}`}`,
+                screenshots,
+            );
+        }
+        if (outcome.code !== 0) {
+            const tail = tailOf(outcome.stderr) || tailOf(outcome.stdout);
+            return verdict(
+                'failed',
+                `the scenario exited with code ${String(outcome.code)}`
+                    + `${tail === '' ? '' : `: ${tail}`}`,
+                screenshots,
+            );
+        }
+        if (screenshotDir !== undefined) {
+            const problem = screenshotProblem(screenshotDir, options.expectedScreenshots);
+            if (problem !== undefined) {
+                return verdict(
+                    'failed',
+                    `${problem} — the scenario passed but produced no usable proof`,
+                    screenshots,
+                );
+            }
+        }
+
+        return verdict('passed', undefined, screenshots);
+    } catch (error) {
+        // An I/O failure (a read-only checkout, a locked config) is a verdict, not
+        // a crash: the CLI turns it into exit code 3 with the reason in the PR body.
+        return verdict('failed', `${(error as Error).message}`);
+    } finally {
+        // Never leave a generated config behind: a rerun must not inherit it.
+        fs.rmSync(configPath, { force: true });
+    }
+}
+
+/**
+ * Runs several scenarios, **strictly sequentially**.
+ *
+ * Parallel runs would fight over one display and corrupt every screenshot, so
+ * this is a loop rather than `Promise.all`.
+ */
+export async function verifyAll(
+    mappings: readonly ScenarioMapping[],
+    options: ScenarioGateOptions,
+): Promise<ScenarioResult[]> {
+    const results: ScenarioResult[] = [];
+    for (const mapping of mappings) {
+        results.push(await runScenario(mapping, options));
+    }
+    return results;
+}
+
+/** One line per verdict, for a CLI or a workflow job summary. */
+export function describeResult(result: ScenarioResult): string {
+    const detail = result.error === undefined ? '' : ` — ${result.error}`;
+    return `${result.status.toUpperCase().padEnd(7)} ${result.id} (${result.durationMs} ms,`
+        + ` ${result.screenshots.length} screenshot(s))${detail}`;
+}

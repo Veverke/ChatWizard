@@ -26,6 +26,7 @@ import * as path from 'path';
 import { BotDisabledError, ConfigError, assertEnabled, loadConfig } from '../../src/discussionBot/config';
 import { analyzeSources, readSources, toPosixPath } from '../../src/discussionBot/docAnalyzer';
 import { loadRegistry, saveRegistry } from '../../src/discussionBot/registry';
+import { scenarioSpecPath } from '../../src/discussionBot/scenarioGate';
 import {
     buildCandidates,
     mergeRankedTopics,
@@ -53,14 +54,30 @@ interface DiscoverOptions {
 const DEFAULT_TOP = 10;
 
 /**
- * Where Phase 3's scenario specs live.
+ * Which catalog scenarios have no spec on disk.
  *
- * Discovery never *runs* a scenario — it only asks whether the spec exists, so
- * that a topic whose demonstration is not written yet cannot be picked. The
- * authoritative verdict (`passed` / `failed`) comes from the gate at generate
- * time; "exists" therefore means "no gate penalty yet", not "verified".
+ * The spec-location convention lives in `scenarioGate.ts` (`scenarioSpecPath`), so
+ * discovery and the gate cannot disagree about where a scenario lives.
+ *
+ * Only `missing` is recorded: an existing spec is not evidence that the feature
+ * works, so discovery stays silent about it and the gate decides later.
  */
-const SCENARIO_SPEC_RELATIVE_DIR = path.join('test', 'e2e', 'discussion');
+function missingScenarios(
+    rootDir: string,
+    candidates: readonly TopicCandidate[],
+): Record<string, ScenarioStatus> {
+    const statuses: Record<string, ScenarioStatus> = {};
+
+    for (const candidate of candidates) {
+        if (candidate.scenario === '' || statuses[candidate.scenario] !== undefined) { continue; }
+
+        if (!fs.existsSync(scenarioSpecPath(rootDir, candidate.scenario))) {
+            statuses[candidate.scenario] = 'missing';
+        }
+    }
+
+    return statuses;
+}
 
 const USAGE = [
     'Usage: tsx scripts/discussions/discover.ts [--root <dir>] [--dry-run] [--top <n>] [--why <topicId>]',
@@ -102,30 +119,6 @@ function parseArgs(argv: readonly string[]): DiscoverOptions {
         }
     }
     return options;
-}
-
-/**
- * Which catalog scenarios have no spec on disk.
- *
- * Only `missing` is recorded: an existing spec is not evidence that the feature
- * works, so discovery stays silent about it and the gate decides later.
- */
-function missingScenarios(
-    rootDir: string,
-    candidates: readonly TopicCandidate[],
-): Record<string, ScenarioStatus> {
-    const statuses: Record<string, ScenarioStatus> = {};
-
-    for (const candidate of candidates) {
-        if (candidate.scenario === '' || statuses[candidate.scenario] !== undefined) { continue; }
-
-        const specPath = path.join(rootDir, SCENARIO_SPEC_RELATIVE_DIR, `${candidate.scenario}.test.ts`);
-        if (!fs.existsSync(specPath)) {
-            statuses[candidate.scenario] = 'missing';
-        }
-    }
-
-    return statuses;
 }
 
 function printRanking(scored: readonly ScoredTopic[], top: number): void {

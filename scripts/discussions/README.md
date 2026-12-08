@@ -17,15 +17,18 @@ Design: `github-discussion-generator.md`. Build plan:
 | `npm run discussions:inspect` | local | print the feature inventory the analyzer extracted (Phase 1) |
 | `npm run discussions:discover` | weekly cron (`.github/workflows/discussion-discovery.yml`) | rank catalog topics, merge into `registry.topics` (Phase 2) |
 | `npm run discussions:generate` | local / manual workflow (Phase 4) | draft article + screenshots, `--dry-run` until Phase 5 |
+| `npm run discussions:verify` | local | run the E2E gate for one or more scenarios and print the three verdicts (Phase 3) |
 | `npm run discussions:pr` | manual or scheduled workflow (`.github/workflows/discussion-generate.yml`) | full cycle → branch + PR (Phase 5) |
 | `npm run discussions:publish` | on merge to `main` (`.github/workflows/discussion-publish.yml`) | merged article → GitHub Discussion (Phase 6) |
 | `npm run discussions:analytics` | weekly cron (`.github/workflows/discussion-analytics.yml`) | refresh `registry.performance` (Phase 7) |
 
-**Status:** phase 2 of 8. The contracts (`types`, `config`, `markdown`,
+**Status:** phase 3 of 8. The contracts (`types`, `config`, `markdown`,
 `registry`), the Documentation Analyzer (`docAnalyzer`), the Topic Selection
-Engine (`topicSelector`) and the `inspect` + `discover` CLIs exist. Each npm
-script above is added by the phase that ships its CLI, so `generate`, `pr`,
-`publish` and `analytics` do not exist yet.
+Engine (`topicSelector`), the E2E gate (`scenarioGate`), the screen capture
+adapters (`screenCapture`) and the PNG asset collector (`screenshotCollector`)
+exist, together with the `inspect`, `discover` and `verify` CLIs. Each npm script
+above is added by the phase that ships its CLI, so `generate`, `pr`, `publish` and
+`analytics` do not exist yet.
 
 Nothing in the pipeline ever writes to `README.md`, `docs/**` or
 `CHANGELOG.md`: sources are read-only by design. Generated articles and their
@@ -102,9 +105,47 @@ Two things this CLI deliberately does **not** do:
    from the gate when an article is generated.
 
 Discovery needs no `DISCUSSION_BOT_TOKEN`: it reads documentation, scores the
-catalog and writes one JSON file. Until the phase-3 gate lands, every catalog
-entry is `missing` a scenario and the ranking prints `next: none — …` — which is
-the honest answer, not a failure.
+catalog and writes one JSON file. Every catalog entry whose scenario spec does not
+exist yet is `missing` and cannot be selected — the ranking prints
+`next: none — …`, which is the honest answer, not a failure. Only
+`search-semantic-topic` has a spec today (phase 3), and it ranks first because it
+is the only topic that can actually be demonstrated.
+
+## What the gate proves (phase 3)
+
+`npm run discussions:verify` runs a scenario in a real VS Code window and returns
+one of three verdicts. `missing` and `failed` both **block publication**; this is
+the mechanism behind the design document's hardest rule:
+
+```text
+spec not on disk                              → missing   (blocks)
+generated vscode-test config + spawn          → failed    (blocks)
+exit 0 + ≥ 1 PNG (or every expected PNG)      → passed
+```
+
+```powershell
+npm run discussions:verify                                  # every catalog scenario
+npm run discussions:verify -- --scenario search-semantic-topic
+npm run discussions:verify -- --scenario a --scenario b --verbose
+npm run discussions:verify -- --shots out/cw-shots          # where the PNGs go
+```
+
+Exit codes: `0` everything passed (or the bot is disabled), `1` unexpected error,
+`3` the gate blocked at least one scenario. In CI `3` is **neutral** — an unready
+feature is a normal outcome, not a failure.
+
+Three things are deliberate:
+
+1. **A generated config, not a `.vscode-test.mjs` entry.** Scenarios need a
+   display, take tens of seconds and are not hermetic, so `npm test` never runs
+   one. The gate writes `out/test/e2e/discussion/.cw-gate.mjs` (with the explicit
+   `extensionDevelopmentPath`, one `files` entry and `mocha.grep` for the suite),
+   runs it, and deletes it in a `finally` block.
+2. **`node <bin.mjs>`, not `npx vscode-test`.** Node refuses to spawn a `.cmd`
+   shim without a shell (`spawn EINVAL`) and a shell would re-parse paths that
+   contain spaces, so the CLI's JS entry is run with the current Node instead.
+3. **Sequential runs only.** Two VS Code instances fighting over one display would
+   corrupt every screenshot, so `verifyAll` is a loop.
 
 
 ## The shape of one cycle
@@ -155,14 +196,17 @@ Get-Content .github/discussion-bot.yml
 # 3. rank the catalog without touching the registry            (Phase 2)
 npx tsx scripts/discussions/discover.ts --dry-run
 
-# 4. draft an article plus its screenshots, no git, no PR       (Phase 4)
+# 4. prove one topic with a real scenario + screenshots         (Phase 3)
+npx tsx scripts/discussions/verify.ts --scenario search-semantic-topic --verbose
+
+# 5. draft an article plus its screenshots, no git, no PR       (Phase 4)
 npx tsx scripts/discussions/generate.ts --topic recover-design-decisions --dry-run
 
-# 5. the whole cycle against a scratch fork, PR included        (Phase 5)
+# 6. the whole cycle against a scratch fork, PR included        (Phase 5)
 $env:DISCUSSION_BOT_TOKEN = '<pat>'
 npx tsx scripts/discussions/pr.ts --topic recover-design-decisions
 
-# 6. what a merged article becomes                              (Phase 6)
+# 7. what a merged article becomes                              (Phase 6)
 npx tsx scripts/discussions/publish.ts --file content/discussions/<date>-<topic>.md --dry-run
 ```
 
@@ -178,13 +222,48 @@ There is no Playwright and no web UI in this repository: "E2E" means
 OS-level grabs of that window while the scenario holds the UI in the wanted
 state:
 
-* `linux` → `import -window root` (ImageMagick) under `xvfb-run`
+* `linux` → `import -window root` (ImageMagick), inside the Xvfb display the gate
+  already created (`xvfb-run -a -s "-screen 0 1600x1000x24"`); the workflow
+  installs `imagemagick`
 * `darwin` → `screencapture -x -o`
 * `win32` → PowerShell `System.Windows.Forms` + `System.Drawing`
+
+A scenario calls `capture('01-semantic-query')` from
+`test/e2e/discussion/support/screenshot.ts`, which settles the UI (800 ms plus a
+focus reset, so no caret or tooltip lands in the frame) and then grabs the
+screen. Without `CW_SCREENSHOT_DIR` it captures nothing and the spec stays
+runnable by hand:
+
+```powershell
+npm run build
+npx vscode-test --grep "discussion:search-semantic-topic"   # no captures, no gate
+```
 
 Scenarios live in `test/e2e/discussion/` and are deliberately **not** part of
 `.vscode-test.mjs`: they need a display, take tens of seconds and are not
 hermetic. They run only through the gate, using a generated config file.
+
+What the collector then enforces (`src/discussionBot/screenshotCollector.ts`):
+
+| Rule | Why |
+|---|---|
+| must be a real PNG (signature + `IHDR`, 24 bytes parsed by hand) | a mislabelled or truncated file must not become "proof" |
+| ≥ 800 px wide | `xvfb-run`'s 640×480 default produces unusable frames |
+| ≤ 2 MB per image | a clone must not grow by tens of megabytes |
+| `01-…`, `02-…` naming | article order is filename order |
+
+Two known limits, recorded rather than hidden:
+
+1. A cold CI runner has no chat history, so a semantic-search frame can show the
+   empty state. The gate cannot tell "no results" from "no data" — which is one
+   more reason a human merges the PR.
+2. VS Code exposes no API for typing into a QuickPick, so the query in
+   `search-semantic-topic` is typed with the best-effort `type` command.
+
+Running the gate locally needs **no other VS Code instance**: `vscode-test` refuses
+to start while one is running (`Running extension tests from the command line is
+currently only supported if no other instance of Code is running`). The CI job
+runs on Linux, where that constraint does not exist.
 
 ## The config is the only per-repository file
 
