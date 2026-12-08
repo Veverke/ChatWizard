@@ -2498,6 +2498,8 @@
     "discussions:verify": "tsx scripts/discussions/verify.ts",
     "discussions:generate": "tsx scripts/discussions/generate.ts",
     "discussions:pr": "tsx scripts/discussions/pr.ts",
+    "discussions:publish": "tsx scripts/discussions/publish.ts",
+    "discussions:analytics": "tsx scripts/discussions/analytics.ts",
     "package:vsix:win32-x64": "npm run rebuild:native && npm run bundle && node scripts/package-vsix.mjs win32-x64",
     "package:vsix:linux-x64": "npm run rebuild:native && npm run bundle && node scripts/package-vsix.mjs linux-x64",
     "package:vsix:darwin-x64": "npm run rebuild:native && npm run bundle && node scripts/package-vsix.mjs darwin-x64",

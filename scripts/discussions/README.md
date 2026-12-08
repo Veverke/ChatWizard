@@ -22,20 +22,28 @@ Design: `github-discussion-generator.md`. Build plan:
 | `npm run discussions:publish` | on merge to `main` (`.github/workflows/discussion-publish.yml`) | merged article → GitHub Discussion (Phase 6) |
 | `npm run discussions:analytics` | weekly cron (`.github/workflows/discussion-analytics.yml`) | refresh `registry.performance` (Phase 7) |
 
-**Status:** phase 5 of 8. The contracts (`types`, `config`, `markdown`,
+**Status:** phase 7 of 8. The contracts (`types`, `config`, `markdown`,
 `registry`), the Documentation Analyzer (`docAnalyzer`), the Topic Selection
 Engine (`topicSelector`), the E2E gate (`scenarioGate`), the screen capture
 adapters (`screenCapture`), the PNG asset collector (`screenshotCollector`), the
 article generator (`articleGenerator`), the LLM providers (`llmProviders`), the
-article validator (`articleValidator`) and the PR publisher (`prPublisher`) exist,
-together with the `inspect`, `discover`, `verify`, `generate` and `pr` CLIs and
-the `discussion-generate` workflow. Each npm script above is added by the phase
-that ships its CLI, so `publish` and `analytics` do not exist yet.
+article validator (`articleValidator`), the PR publisher (`prPublisher`), the
+GraphQL client (`githubClient`), the Discussion publisher (`publisher`) and the
+analytics collector (`analytics`) exist, together with the `inspect`, `discover`,
+`verify`, `generate`, `pr`, `publish` and `analytics` CLIs and the
+`discussion-generate`, `discussion-publish` and `discussion-analytics` workflows.
+Each npm script above is added by the phase that ships its CLI.
 
 Nothing in the pipeline ever writes to `README.md`, `docs/**` or
 `CHANGELOG.md`: sources are read-only by design. Generated articles and their
 PNGs live under `content/discussions/` (not git-ignored — they are meant to be
 committed).
+
+`scripts/discussions/host.ts` holds the host seams more than one CLI needs — `git`
+through `spawnSync`, the `owner/repo` slug out of `GITHUB_REPOSITORY` or the
+origin remote, and the runtime's `fetch`. It is the scripts' counterpart to the
+pure engine in `src/discussionBot/`, and the reason `publish` and `analytics`
+cannot disagree about which repository they are working on.
 
 ## What the analyzer extracts (phase 1)
 
@@ -272,6 +280,137 @@ discarded and the template article ships — and the reason lands in
 `frontmatter.llm.unavailableReason` so a reviewer knows. A model outage is a
 warning, never a red build.
 
+## What publication does (phase 6)
+
+Merging the PR is the approval, and it is the only trigger: `discussion-publish`
+runs on `push` to `main` filtered to `content/discussions/**.md`, so the workflow
+that creates Discussions cannot be reached any other way.
+
+```text
+content/discussions/<stem>.md (merged)
+  → parse the frontmatter
+  → substitute every {{RAW_BASE}} with
+      https://raw.githubusercontent.com/<owner>/<repo>/<defaultBranch>   (the images)
+  → validate(atPublish: true)              → exit 2 if the file no longer holds up
+  → dedup 1: registry.published            → exit 0 "already published"
+  → dedup 2: normalised title on GitHub    ┐
+  → dedup 3: frontmatter.discussionNumber  ┴→ exit 0 "recorded" (no new Discussion)
+  → getRepoAndCategory(publishing.category) → names the real categories on a typo
+  → createDiscussion                       → one Discussion
+  → registry.published += entry, registry.topics -= topic
+  → the workflow commits the registry back
+```
+
+The three dedup checks are independent on purpose, and any one of them is enough:
+
+| Check | Catches | Cost |
+|---|---|---|
+| `registry.published` | every rerun that ever completed | one file read, **no request** |
+| `normalizeTitle` match on GitHub | the run that created the Discussion and died before committing the registry, and a hand-written duplicate | one paginated query |
+| `frontmatter.discussionNumber` | a Discussion whose title was later reworded | nothing |
+
+A hit on either of the last two is **recoverable**: the run records the existing
+Discussion instead of creating a second one, which is what makes a partial failure
+self-healing rather than merely idempotent. A dry run and an offline run
+(`--offline`, no network at all) print the rendered body so the substituted image
+URLs can be checked before anything is created.
+
+| Exit | Meaning | In CI |
+|---|---|---|
+| `0` | published, already published, or validated | green |
+| `1` | unexpected error (missing token, transport, bad category, no checkout) | red |
+| `2` | the merged article fails the structural contract | red |
+
+`--dry-run` without a token drops to offline instead of failing, so the article can
+be checked on a laptop without a PAT.
+
+## What analytics collects (phase 7)
+
+`npm run discussions:analytics` is the only thing in the pipeline that moves
+information *back*: it reads what each published Discussion actually did, then
+lets that engagement nudge the novelty of the unpublished topics in the same
+feature family. It runs on a Tuesday, a day after discovery, so the ranking
+discovery commits on Monday is what the learning step edits.
+
+```text
+registry.published (numbers)
+  → one paginated GraphQL query over repository.discussions(first: 100)
+  → filter client-side to those numbers
+  → { collectedAt, comments, reactions, upvotes, isAnswered, category } per discussion
+  → registry.performance[number] += sample      (rolling window: the newest 8)
+  → applyLearning → registry.topics[].analytics { noveltyAdjustment, breakdown }
+  → the workflow commits the registry: chore(discussions): refresh performance
+```
+
+What GitHub does and does not expose is fixed, so it is written down rather than
+rediscovered:
+
+| Metric | Available | Source |
+|---|---|---|
+| Comments | ✅ | `discussion.comments { totalCount }` |
+| Reactions | ✅ | `discussion.reactions { totalCount }` |
+| Upvotes | ✅ | `discussion.upvoteCount` |
+| Answered | ✅ | `discussion.isAnswered` |
+| Category | ✅ | `discussion.category { name }` |
+| **Views** | ❌ | **no GitHub API exposes Discussion view counts** — not GraphQL, not REST, not the repository traffic API |
+
+The registry therefore has **no `views` field at all**, and a unit test asserts
+that the serialised JSON never gains one. If view data is ever wanted, the
+workable substitute is a link tracker in the article's call to action — recorded
+as a future option, not implemented.
+
+```powershell
+npm run discussions:analytics                            # collect + learn
+npm run discussions:analytics -- --dry-run                # print the deltas, write nothing
+npm run discussions:analytics -- --repo veverke/ChatWizard
+npm run discussions:analytics -- --collected-at 2026-12-08T10:00:00Z
+```
+
+| Exit | Meaning | In CI |
+|---|---|---|
+| `0` | collected, or nothing to collect (an empty `registry.published`) | green |
+| `1` | missing/expired token, transport error, bad config | red |
+
+Unlike `generate`/`pr` there is no neutral code here: a failed collection leaves
+the registry a week stale, which is worth a red run.
+
+### Engagement score and the learning rule
+
+```text
+engagementScore = 2*comments + 1.5*upvotes + 1*reactions + 5*(isAnswered)
+```
+
+Simple and monotonic on purpose, per sample — a comment costs a reader effort, an
+upvote costs a click, and an answered Discussion is the outcome the pipeline
+exists for. It is not a vanity dashboard; it decides one thing:
+
+```text
+for each feature family with >= 2 published discussions (with a sample)
+    mean engagement > the repository median  → +1 novelty for its unpublished topics
+    mean engagement < the repository median  → -1
+    cumulative, capped at ±2, one step per collection
+```
+
+Four properties keep that honest:
+
+1. **A family is the feature**, not the `(feature, useCase)` pair — a pair is
+   unique per topic and publishing the same topic twice is forbidden, so grouping
+   by the pair could never reach the two-entry threshold.
+2. **The nudge lives in the registry, never in the catalog.** `.github/
+   discussion-bot.yml` stays a human's file; `applyLearning` writes
+   `topics[].analytics` and the ranking picks it up because discovery, generate
+   and pr all call `buildCandidates(config, inventory, registry)`. The reason sits
+   next to the number as a `source: 'analytics'` ledger entry, so the diff shows
+   *why* a topic moved.
+3. **It is applied at the novelty weight.** +2 novelty inside a 0.15 weight is
+   worth +0.30 of score — a nudge between near-ties, not a rewrite of the calendar.
+4. **It is reversible.** A family that falls back below the median walks down one
+   step per collection, and a topic that returns to zero loses its `analytics` key
+   entirely, so the undo is visible in the same diff.
+
+A Discussion GitHub no longer returns is recorded as `{ collectedAt, missing:
+true, … }` instead of being dropped: a deletion should be visible, not silent.
+
 ## The shape of one cycle
 
 ```text
@@ -332,12 +471,17 @@ npx tsx scripts/discussions/pr.ts --topic recover-design-decisions
 
 # 7. what a merged article becomes                              (Phase 6)
 npx tsx scripts/discussions/publish.ts --file content/discussions/<date>-<topic>.md --dry-run
+
+# 8. what the published discussions actually did                (Phase 7)
+npx tsx scripts/discussions/analytics.ts --dry-run
 ```
 
 Exit codes for `generate` / `pr`: `0` success, `1` unexpected error,
 `2` validation errors, `3` E2E gate blocked, `4` nothing to publish. Codes `3`
 and `4` are **neutral** in CI — an unready feature is a normal outcome, not a
-failure, so the weekly schedule never spams red builds.
+failure, so the weekly schedule never spams red builds. `publish` uses `0`
+(published / already published / validated), `1` (error) and `2` (invalid).
+`analytics` uses `0` (collected, or nothing to collect) and `1` (any error).
 
 ### Screenshots
 
