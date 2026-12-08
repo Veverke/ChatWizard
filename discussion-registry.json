@@ -322,6 +322,39 @@
       "warnings": []
     },
     {
+      "topicId": "move-a-project-without-losing-history",
+      "title": "What happens to your AI history when you rename a project folder?",
+      "feature": "workspace-management",
+      "useCase": "rename-tracking",
+      "problem": "A rename is meant to be a one-line change. Instead the session list goes empty: every source tool keys its history by the absolute path it saw, so the folder that suddenly has a new name looks like a folder you have never opened, and a quarter of conversations disappears from the tree.",
+      "alternative": "Keep the old folder lying around, re-clone into the old path, or copy the tool's private storage directory and hope its schema survives the next release.",
+      "painPoints": [
+        "Each tool records the workspace differently — a hashed storage folder, a `cwd` in a transcript, a project directory name — so one rename breaks several lookups at once.",
+        "Renaming a repository on GitHub changes the identity of every checkout fingerprinted after the rename, so an automatic match silently stops matching months later.",
+        "A half-finished move leaves the old folder behind *empty*, which tools read as \"still in use\"."
+      ],
+      "capabilities": [
+        "A fingerprint of the repository's remote and root commit, so a moved or renamed checkout is recognised as the same project.",
+        "Automatic linking when the match is unambiguous, and a question when it is not — an empty leftover folder or a similar name is evidence, not proof.",
+        "A watched-workspace picker to scope exactly which folders are indexed, including the ones a source tool still reports under an old path.",
+        "Linking widens the scope without copying a single session file."
+      ],
+      "outcomes": [
+        "The history follows the folder instead of being orphaned by it.",
+        "A rename costs nothing, and the decision to relink is visible rather than a silent guess."
+      ],
+      "scores": {
+        "seo": 6,
+        "userValue": 8,
+        "marketing": 7,
+        "novelty": 8
+      },
+      "scenario": "workspace-move-tracking",
+      "source": "catalog",
+      "featureDescription": "Workspace management choose exactly which Copilot / Claude workspaces get indexed.",
+      "warnings": []
+    },
+    {
       "topicId": "keep-history-across-machines",
       "title": "How do you keep your AI history when you switch machines?",
       "feature": "cloud-sync-opt-in",
@@ -420,7 +453,7 @@
     {
       "topicId": "see-when-work-happened",
       "title": "How do you see when you actually got work done?",
-      "feature": "analytics-monitoring",
+      "feature": "timeline",
       "useCase": "work-rhythm",
       "problem": "A week feels busy and produces little. The evidence is spread over sessions and days, and nothing looks at it across time.",
       "alternative": "Trust your memory of the week, or read the commit log and mistake commits for the whole of the work.",
@@ -446,7 +479,7 @@
       },
       "scenario": "timeline-work-rhythm",
       "source": "catalog",
-      "featureDescription": "Three panels provide data-driven insight into your AI usage.",
+      "featureDescription": "Timeline heat map, 2-hour work bursts, weekly topic drift, streaks, \"on this day\", inline keyword search.",
       "warnings": []
     },
     {

@@ -15,6 +15,16 @@ name: discussion-generate (non-failing)
 # `exit 3` (the gate blocked publication) and `exit 4` (nothing to publish) are
 # **neutral**: an unready feature is a normal outcome, not a failure, so the run
 # reports them in the job summary and stays green.
+#
+# Failure budget (Phase 8): the two neutral codes above are the only ones that pass
+# quietly. `exit 1` (a missing secret, an unreachable endpoint), `exit 2` (the draft
+# failed the structural contract) and anything unexpected fail the run — because those
+# are defects a human has to fix, and a red build is how they get noticed.
+#
+# Secret rotation (Phase 8): `DISCUSSION_BOT_TOKEN` is a PAT and it expires. The
+# first step fails with a message that names the secret and its scopes, and it writes
+# the same sentence to the job summary, so an expiry is diagnosable from the run page
+# alone — no log reading, no guesswork about which token is meant.
 
 on:
   workflow_dispatch:
@@ -55,6 +65,26 @@ jobs:
         with:
           node-version: 20
           cache: npm
+
+      # Before anything expensive: the token is what makes the push and the PR
+      # possible, and a missing or expired PAT otherwise surfaces ten minutes later as
+      # an opaque `git push` failure. The message names the secret and its scopes, and
+      # the summary keeps the sentence visible after the log has been collapsed.
+      - name: Check the Discussions token
+        env:
+          DISCUSSION_BOT_TOKEN: ${{ secrets.DISCUSSION_BOT_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ -z "${DISCUSSION_BOT_TOKEN:-}" ]; then
+            echo '::error::DISCUSSION_BOT_TOKEN is not set. Generation needs a personal access token with Contents: read/write, Pull requests: read/write and Discussions: read/write. GITHUB_TOKEN cannot open a Discussion, which is why this is a separate secret.'
+            exit 1
+          fi
+          {
+            echo '### Credentials'
+            echo '`DISCUSSION_BOT_TOKEN` is present. If a later step reports 401/403,'
+            echo 'check the **expiry date** of the secret first: rotation, not scope, is'
+            echo 'the usual reason this job starts failing.'
+          } >> "$GITHUB_STEP_SUMMARY"
 
       # The gate runs a scenario, the scenario screenshots the X screen it runs on.
       - name: Install a display and ImageMagick

@@ -17,7 +17,9 @@
 
 import { spawnSync } from 'child_process';
 import type { GraphQLFetch } from '../../src/discussionBot/githubClient';
+import { meterFetch } from '../../src/discussionBot/llmProviders';
 import { REPOSITORY_ENV } from '../../src/discussionBot/prPublisher';
+import type { FetchLike, MeteredFetch } from '../../src/discussionBot/llmProviders';
 
 /** One `git` invocation, for the callers that need the raw result. */
 export interface GitResult {
@@ -79,4 +81,19 @@ export function globalFetch(): GraphQLFetch {
         throw new Error('this runtime has no "fetch"; the discussions CLIs need Node 18 or newer');
     }
     return candidate as unknown as GraphQLFetch;
+}
+
+/**
+ * The runtime's `fetch` behind a call counter — the transport the cost guard
+ * measures.
+ *
+ * `generate.ts` and `pr.ts` hand this to `resolveProvider`, so "zero cost by
+ * default" is a number the CLI can check rather than a promise in a document: with
+ * no `DISCUSSION_BOT_LLM_*` variable set the count must stay at zero, and the run
+ * fails when it does not. A runtime without `fetch` yields `null`, which the
+ * provider reports as "unavailable" instead of crashing.
+ */
+export function meteredRuntimeFetch(): MeteredFetch {
+    const candidate = (globalThis as { fetch?: unknown }).fetch;
+    return meterFetch(typeof candidate === 'function' ? (candidate as unknown as FetchLike) : null);
 }

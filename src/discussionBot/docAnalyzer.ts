@@ -847,6 +847,22 @@ export function analyzeSources(
     const warnings: AnalyzerWarning[] = [];
     let features: Feature[] = [];
 
+    // A repository whose primary document is called something else (`DOCS.md`,
+    // `manual.md`) used to produce an *empty* inventory in total silence: every
+    // other source only annotates features that already exist, so there was nothing
+    // to annotate and nothing to report. Discovered in Phase 8 by running the
+    // pipeline against a second repository; a warning is the cheap half of the fix
+    // (making the role configurable is a schema change, i.e. a migration).
+    if (files.length > 0 && !files.some((file) => classifySource(file.path) === 'primary')) {
+        warnings.push({
+            source: PRIMARY_SOURCE_BASENAME,
+            message: `no source is named "${PRIMARY_SOURCE_BASENAME}", so no file defines the`
+                + ' features and the inventory is empty: the other sources can only annotate'
+                + ` existing features. Rename the document whose "##" sections describe the`
+                + ` product to "${PRIMARY_SOURCE_BASENAME}", or list it as that path.`,
+        });
+    }
+
     for (const kind of SOURCE_KIND_ORDER) {
         for (const file of files) {
             if (classifySource(file.path) !== kind) { continue; }

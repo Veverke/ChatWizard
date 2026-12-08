@@ -45,7 +45,7 @@ import { articleStem, formatArticleDate, generateArticle } from '../../src/discu
 import { formatIssues, hasErrors, validate } from '../../src/discussionBot/articleValidator';
 import { BotDisabledError, ConfigError, assertEnabled, loadConfig } from '../../src/discussionBot/config';
 import { analyzeSources, readSources, toPosixPath } from '../../src/discussionBot/docAnalyzer';
-import { describeResolution, polish, resolveProvider } from '../../src/discussionBot/llmProviders';
+import { describeResolution, polish, resolveProvider, costGuardReport } from '../../src/discussionBot/llmProviders';
 import {
     PR_EXIT_CODES as EXIT,
     REPOSITORY_ENV,
@@ -68,6 +68,7 @@ import {
 import { collect, copyToArticleDir } from '../../src/discussionBot/screenshotCollector';
 import { buildCandidates, scoreCandidates, selectNext } from '../../src/discussionBot/topicSelector';
 import { articleDirFor, writeArticle } from './articleFiles';
+import { meteredRuntimeFetch } from './host';
 import type { GitRunner, RestFetch } from '../../src/discussionBot/prPublisher';
 
 interface PrOptions {
@@ -336,7 +337,10 @@ async function main(): Promise<number> {
 
 
     // ── Polish (optional) ────────────────────────────────────────────────────
-    const resolution = resolveProvider({ disabled: options.noLlm });
+    // The LLM is this run's only network path before the pull-request step, and it
+    // is metered so the free path can be *checked* rather than assumed.
+    const meter = meteredRuntimeFetch();
+    const resolution = resolveProvider({ disabled: options.noLlm, fetchImpl: meter.fetch });
     console.log(`[pr] ${describeResolution(resolution)}`);
 
     let final = article;
@@ -364,10 +368,20 @@ async function main(): Promise<number> {
         };
     }
 
+    // ── The cost guard ───────────────────────────────────────────────────────
+    const guard = costGuardReport({ usedLlm: resolution.usedLlm, calls: meter.calls() });
+    console.log(`[pr] cost guard: ${guard.message}`);
+    if (!guard.ok) {
+        // A free run that reached the network is a bug, not a warning: the run stops
+        // here, before the first git command, so nothing is committed or pushed.
+        console.error(`[pr] ${guard.message}`);
+        console.log('[pr] nothing was committed and nothing was pushed');
+        return EXIT.error;
+    }
+
     // ── Final validation and write ───────────────────────────────────────────
     const issues = validate(final, validationOptions);
     const articleFile = writeArticle(options.rootDir, stem, final);
-
     console.log(`[pr] topic:     ${final.frontmatter.topicId} (score ${topic.score.toFixed(3)})`);
     console.log(`[pr] generator: ${final.frontmatter.generator}`);
     console.log(`[pr] scenario:  ${final.frontmatter.scenario}`);

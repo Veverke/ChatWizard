@@ -71,6 +71,11 @@ jobs:
             echo '::error::DISCUSSION_BOT_TOKEN is not set. Publishing needs a personal access token with Discussions: read/write (Contents: read/write, Pull requests: read/write). GITHUB_TOKEN cannot create Discussions, which is why this is a separate secret.'
             exit 1
           fi
+          {
+            echo '### Credentials'
+            echo '`DISCUSSION_BOT_TOKEN` is present. A 401/403 from here is almost always an'
+            echo '**expired** token rather than a missing scope — check its expiry date first.'
+          } >> "$GITHUB_STEP_SUMMARY"
 
       # `--ignore-scripts` keeps husky's `prepare` out of the way; the commit below
       # runs in a checkout nobody develops in.

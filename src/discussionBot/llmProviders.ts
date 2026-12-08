@@ -443,6 +443,88 @@ export async function polish(
     };
 }
 
+// ── The cost guard ───────────────────────────────────────────────────────────
+
+/**
+ * A transport that counts what it was asked to do.
+ *
+ * The engine's whole promise is **zero cost by default**: with none of the three
+ * `DISCUSSION_BOT_LLM_*` variables set, a cycle must make no outbound request at
+ * all. That is easy to state and easy to break — one eager `fetch` in a code path
+ * nobody thought about, and the "free" weekly job is quietly calling somebody's
+ * API. So the transport the CLI hands to `resolveProvider` is instrumented, and
+ * `costGuardReport` turns the count into a verdict the CLI can act on.
+ */
+export interface MeteredFetch {
+    /**
+     * The instrumented transport. `null` when the runtime has no `fetch` at all —
+     * passed straight through to `createOpenAiCompatProvider`, which then reports
+     * the provider as unavailable rather than crashing.
+     */
+    fetch: FetchLike | null;
+    /** How many calls have been made so far. */
+    calls: () => number;
+    /** Back to zero, so one run can measure a second phase separately. */
+    reset: () => void;
+}
+
+/**
+ * Wraps a transport in a call counter.
+ *
+ * The wrapper adds nothing to the request or the response: it delegates and counts,
+ * so the instrumented path is the real path.
+ */
+export function meterFetch(impl: FetchLike | null): MeteredFetch {
+    let calls = 0;
+
+    return {
+        fetch: impl === null
+            ? null
+            : (url: string, init: HttpRequestInit): Promise<HttpResponseLike> => {
+                calls++;
+                return impl(url, init);
+            },
+        calls: () => calls,
+        reset: () => {
+            calls = 0;
+        },
+    };
+}
+
+/** The cost guard's verdict, ready to print or to fail a run with. */
+export interface CostGuardReport {
+    /** False only when the free path made a request. */
+    ok: boolean;
+    /** One line for the CLI log; also the failure reason. */
+    message: string;
+}
+
+/**
+ * Judges one generation run by what it actually did.
+ *
+ * `usedLlm: false` (the default, and the only mode CI uses unless a secret is
+ * configured) **must** mean zero requests. `usedLlm: true` means the LLM was asked
+ * at most once by `polish`, so anything above one there is a retry loop that should
+ * be looked at — reported, not failed, because a slow endpoint legitimately retries
+ * inside `polish`'s own budget.
+ */
+export function costGuardReport(options: { usedLlm: boolean; calls: number }): CostGuardReport {
+    const { usedLlm, calls } = options;
+
+    if (!usedLlm) {
+        return calls === 0
+            ? { ok: true, message: 'zero-cost path: 0 outbound request(s) (template provider)' }
+            : {
+                ok: false,
+                message: `the zero-cost path made ${calls} outbound request(s): the template run`
+                    + ' must not touch the network — set the LLM variables deliberately, or'
+                    + ' remove the call',
+            };
+    }
+
+    return { ok: true, message: `LLM path: ${calls} outbound request(s)` };
+}
+
 /** One line per provider decision, for a CLI log. */
 export function describeResolution(resolution: ProviderResolution): string {
     if (resolution.usedLlm) {

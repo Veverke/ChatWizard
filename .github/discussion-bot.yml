@@ -3,9 +3,11 @@
 # GitHub Discussions automation — the *only* per-repository file in the pipeline.
 # Everything else (the engine, the workflows, the registry) is generic.
 #
-# Phases: this file is created in Phase 0 together with the seed catalog;
-# Phase 8 grows it to one topic per publishable feature family and adds the E2E
-# scenarios it references.
+# Phases: created in Phase 0 with the seed catalog; Phase 8 grew it to one topic
+# per publishable feature family and wrote the E2E scenario every entry names.
+# `test/unit/discussionBot.catalog.test.ts` now enforces that pairing in both
+# directions — an entry cannot reference a scenario nobody wrote, and a scenario
+# nobody references is reported as an orphan.
 #
 # Topic rules (from the design document):
 #   * the title is a *problem*, phrased as a question — never a feature name;
@@ -13,10 +15,21 @@
 #   * every entry names an E2E scenario, because a feature that cannot be
 #     demonstrated must not be published (`publishing.requireE2ETest: true`).
 #
-# Only `search-semantic-topic` has a spec today (Phase 3). The remaining scenario
-# ids are declared ahead of their specs: with `requireE2ETest: true` an entry
-# whose spec is missing still ranks, but is filtered out of selection until the
-# spec lands in Phase 8 — an unready feature is a normal outcome, not a failure.
+# Feature families covered below: search, timeline, workspace-file-history,
+# prompt-library, analytics, mcp-server, export, session-lifecycle,
+# code-blocks, workspace-digest, knowledge-base, cloud-sync, rest-api and
+# workspace-management. The design document's "workspace-linking" family is
+# `workspace-management` here: the user guide documents the watched-workspace
+# picker and the rename/relink behaviour under that heading, and the analyzer can
+# only attach an article to a heading the product actually writes.
+#
+# Two prerequisites a human does once, in the repository settings (no API can do
+# either):
+#   * **Discussions must be enabled** (Settings → General → Features →
+#     Discussions). `createDiscussion` fails without it.
+#   * `publishing.category` below must name a category that **exists** —
+#     "General" ships with every repository that enables Discussions. A name the
+#     repository does not have fails the publish job with the real names listed.
 
 version: 1
 enabled: true
@@ -376,7 +389,10 @@ topics:
 
     - topicId: see-when-work-happened
       title: "How do you see when you actually got work done?"
-      feature: analytics-monitoring
+      # `timeline`, not `analytics-monitoring`: the article is about the Timeline
+      # view, which is the surface `timeline-work-rhythm` photographs, and Phase 7
+      # groups a family by this field — so the family and the demo agree.
+      feature: timeline
       useCase: work-rhythm
       problem: >
         A week feels busy and produces little. The evidence is spread over
@@ -397,4 +413,47 @@ topics:
         - Patterns you can act on, visible without exporting anything.
       scores: { seo: 6, marketing: 6, novelty: 8, userValue: 7 }
       scenario: timeline-work-rhythm
+
+    # The design document's "workspace-linking" family, under the heading the
+    # product actually writes (`## Workspace & File History` → `### Workspace
+    # Management`). Rename/relink is documented in CHANGELOG.md, not the user
+    # guide, so the article rests on the watched-workspace picker the guide does
+    # document and cites the rename fix as evidence.
+    - topicId: move-a-project-without-losing-history
+      title: "What happens to your AI history when you rename a project folder?"
+      feature: workspace-management
+      useCase: rename-tracking
+      problem: >
+        A rename is meant to be a one-line change. Instead the session list goes
+        empty: every source tool keys its history by the absolute path it saw, so
+        the folder that suddenly has a new name looks like a folder you have never
+        opened, and a quarter of conversations disappears from the tree.
+      alternative: >
+        Keep the old folder lying around, re-clone into the old path, or copy the
+        tool's private storage directory and hope its schema survives the next
+        release.
+      painPoints:
+        - Each tool records the workspace differently — a hashed storage folder, a
+          `cwd` in a transcript, a project directory name — so one rename breaks
+          several lookups at once.
+        - Renaming a repository on GitHub changes the identity of every checkout
+          fingerprinted after the rename, so an automatic match silently stops
+          matching months later.
+        - A half-finished move leaves the old folder behind *empty*, which tools
+          read as "still in use".
+      capabilities:
+        - A fingerprint of the repository's remote and root commit, so a moved or
+          renamed checkout is recognised as the same project.
+        - Automatic linking when the match is unambiguous, and a question when it
+          is not — an empty leftover folder or a similar name is evidence, not
+          proof.
+        - A watched-workspace picker to scope exactly which folders are indexed,
+          including the ones a source tool still reports under an old path.
+        - Linking widens the scope without copying a single session file.
+      outcomes:
+        - The history follows the folder instead of being orphaned by it.
+        - A rename costs nothing, and the decision to relink is visible rather
+          than a silent guess.
+      scores: { seo: 6, marketing: 7, novelty: 8, userValue: 8 }
+      scenario: workspace-move-tracking
 
