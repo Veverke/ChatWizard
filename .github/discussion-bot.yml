@@ -1,0 +1,400 @@
+# .github/discussion-bot.yml
+#
+# GitHub Discussions automation — the *only* per-repository file in the pipeline.
+# Everything else (the engine, the workflows, the registry) is generic.
+#
+# Phases: this file is created in Phase 0 together with the seed catalog;
+# Phase 8 grows it to one topic per publishable feature family and adds the E2E
+# scenarios it references.
+#
+# Topic rules (from the design document):
+#   * the title is a *problem*, phrased as a question — never a feature name;
+#   * one topic per use case, not per feature (the same feature supports many);
+#   * every entry names an E2E scenario, because a feature that cannot be
+#     demonstrated must not be published (`publishing.requireE2ETest: true`).
+#
+# Only `search-semantic-topic` has a spec today (Phase 3). The remaining scenario
+# ids are declared ahead of their specs: with `requireE2ETest: true` an entry
+# whose spec is missing still ranks, but is filtered out of selection until the
+# spec lands in Phase 8 — an unready feature is a normal outcome, not a failure.
+
+version: 1
+enabled: true
+
+sources:
+  - README.md
+  - docs/user-guide.md
+  - docs/architecture.md
+  - docs/intent.md
+  - CHANGELOG.md
+
+schedule:
+  cron: "0 10 * * 1"
+
+approval:
+  mode: pull-request
+
+publishing:
+  category: General
+  requireE2ETest: true
+  defaultBranch: main
+
+screenshots:
+  enabled: true
+  viewport:
+    width: 1600
+    height: 1000
+
+tracking:
+  file: discussion-registry.json
+
+topics:
+  strategy: prioritize-unpublished
+  weights:
+    seo: 0.35
+    userValue: 0.3
+    marketing: 0.2
+    novelty: 0.15
+
+  catalog:
+    - topicId: recover-design-decisions
+      title: "How do you recover a design decision you made six months ago?"
+      feature: search
+      useCase: reverse-engineering
+      problem: >
+        The reasoning behind a decision lives in a conversation you cannot
+        search. The code remembers what you chose; nothing remembers why, and
+        the ADR that was supposed to record it was never written.
+      alternative: >
+        Grep through each AI tool's history directory, search your notes app, or
+        open the repository and try to reconstruct the reasoning from the diff.
+      painPoints:
+        - Chat history is scoped per tool and per workspace, so one question spans several folders.
+        - Exact keyword search fails when you no longer remember the words that were used.
+        - Transcripts disappear when a tool prunes old sessions or you switch machines.
+      capabilities:
+        - Semantic search that finds the conversation by meaning, across every tool in one index.
+        - Full-text and regex search with ranked snippets and jump-to-match.
+        - One reader for Copilot, Claude Code, Cline, Roo Code, Cursor, Windsurf, Aider and Antigravity.
+      outcomes:
+        - Answering "why did we do this?" in seconds instead of re-reading the repository.
+        - Decisions recovered with their original alternatives and trade-offs intact.
+      scores: { seo: 9, marketing: 10, novelty: 8, userValue: 10 }
+      scenario: search-semantic-topic
+
+    - topicId: find-chats-that-mention-a-file
+      title: "How do you find every AI conversation that discussed a specific file?"
+      feature: workspace-file-history
+      useCase: file-provenance
+      problem: >
+        A file looks the way it does because of conversations you had about it.
+        When you need to change it, the constraints those conversations agreed on
+        are nowhere near the code.
+      alternative: >
+        Search commit messages, read pull-request threads, or ask a colleague
+        whether they remember why the file is written that way.
+      painPoints:
+        - Commit messages record the change, not the conversation that justified it.
+        - Files touched by several tools have their history spread across several stores.
+        - Reviews only capture what was discussed in the review.
+      capabilities:
+        - A status bar counter and a CodeLens on every file AI sessions touched.
+        - Explorer right-click to open the file's session history.
+        - Extracted entities — files, functions, errors, URIs — that jump to the exact turn.
+      outcomes:
+        - The discussion behind a file is one click away, from the file itself.
+        - Onboarding a change no longer starts with an archaeology project.
+      scores: { seo: 8, marketing: 8, novelty: 7, userValue: 9 }
+      scenario: file-history-lookup
+
+    - topicId: stop-rewriting-the-same-prompt
+      title: "How do you stop rewriting the same prompt every week?"
+      feature: prompt-library
+      useCase: prompt-reuse
+      problem: >
+        The prompt that finally worked is buried in a conversation from three
+        weeks ago. You rewrite it from memory, worse, and pay for the difference.
+      alternative: >
+        Keep a scratch file of prompts, or copy them into a notes app and lose
+        track of which version actually produced a good result.
+      painPoints:
+        - Prompt snippets are scattered across tools with no shared library.
+        - Near-duplicates look identical until you read them side by side.
+        - Frequency is invisible, so the prompts you rely on most are the hardest to find.
+      capabilities:
+        - A prompt library with exact duplicates collapsed and near-duplicates clustered.
+        - Frequency ranking, search and one-click copy.
+        - The same library across every supported source tool.
+      outcomes:
+        - Reusing a proven prompt takes one search instead of a rewrite.
+        - Prompt drift becomes visible instead of silent.
+      scores: { seo: 7, marketing: 7, novelty: 6, userValue: 9 }
+      scenario: prompt-library-duplicates
+
+    - topicId: which-project-burns-tokens
+      title: "Which project is actually burning your AI tokens?"
+      feature: analytics-monitoring
+      useCase: cost-attribution
+      problem: >
+        Token spend is reported per tool, per plan, or per day — never per
+        project, and never next to the work it paid for.
+      alternative: >
+        Add up usage dashboards by hand, guess from session lengths, or wait for
+        an invoice that tells you nothing about which repository caused it.
+      painPoints:
+        - Providers bill by model and day; you need the answer per workspace.
+        - Long sessions hide short expensive ones.
+        - Estimates from one tool cannot be compared with another tool's numbers.
+      capabilities:
+        - Token estimates, daily activity and per-source session cards.
+        - Top projects and longest sessions, from one local index.
+        - Model usage per workspace and per session, over any date range.
+      outcomes:
+        - Cost attributed to the project that caused it, before the invoice arrives.
+        - A defensible answer when someone asks where the AI budget went.
+      scores: { seo: 8, marketing: 8, novelty: 7, userValue: 9 }
+      scenario: analytics-token-spend
+
+    - topicId: give-assistant-your-history
+      title: "How do you stop re-explaining your codebase to every new AI chat?"
+      feature: mcp-server-ai-integrations
+      useCase: context-injection
+      problem: >
+        Every new chat starts from zero. The assistant does not know what you
+        already decided, what you already tried, or which file the bug lives in.
+      alternative: >
+        Paste excerpts into the chat by hand, keep a long CONTEXT document up to
+        date, or repeat the same background paragraph in every conversation.
+      painPoints:
+        - Manually pasted context goes stale the moment you paste it.
+        - Each tool keeps its own history, so nothing is shared between them.
+        - The most useful context is the one you forgot to paste.
+      capabilities:
+        - An opt-in, loopback-only, bearer-token-protected MCP server with tools for search, similar sessions, context assembly and file or branch queries.
+        - Prompts for MCP clients such as Claude Desktop, Cursor and Continue.
+        - A Copilot chat participant for the same history, with no server needed.
+      outcomes:
+        - Answers that start from your real history instead of your memory of it.
+        - One context source shared by every assistant you use.
+      scores: { seo: 9, marketing: 10, novelty: 9, userValue: 10 }
+      scenario: mcp-server-context
+
+    - topicId: share-a-session-with-a-teammate
+      title: "How do you hand a useful AI session to a teammate without screenshots?"
+      feature: export-sharing
+      useCase: collaboration
+      problem: >
+        A session solved a problem well, and the only way to share it is a stack
+        of screenshots or a forwarded transcript nobody can read.
+      alternative: >
+        Screenshot the good parts, paste them into a ticket, and lose the
+        structure, the code blocks and the links in the process.
+      painPoints:
+        - Screenshots are unsearchable and cannot be copied from.
+        - Raw transcripts are noise; the useful turns are a fraction of the file.
+        - Every tool exports a different format.
+      capabilities:
+        - Markdown export for one session, a selection, a folder or a group, plus excerpts.
+        - Obsidian, Notion and self-contained HTML export.
+        - Inject any session as context into a new chat.
+      outcomes:
+        - A review-ready document instead of a folder of screenshots.
+        - The reasoning travels with the code.
+      scores: { seo: 7, marketing: 7, novelty: 6, userValue: 8 }
+      scenario: export-share-session
+
+    - topicId: recover-a-pruned-session
+      title: "What happens to your AI history when the tool prunes it?"
+      feature: session-lifecycle-management
+      useCase: retention
+      problem: >
+        Source tools rotate and delete their own history — sometimes after a
+        fixed window, sometimes on upgrade. The archive you rely on is not yours
+        and was never guaranteed.
+      alternative: >
+        Back up the tool's private storage directory and hope its schema does not
+        change, or lose the history and move on.
+      painPoints:
+        - Retention windows are undocumented and differ per tool.
+        - Private SQLite schemas change between releases.
+        - There is no restore path once a session is gone.
+      capabilities:
+        - Archive sessions so they survive even when the source tool prunes them.
+        - Retention limits that hide old history without deleting a source file.
+        - Pin, tag, bookmark and annotate what must be kept.
+      outcomes:
+        - History that outlives the tool that produced it.
+        - A deliberate retention policy instead of an accidental one.
+      scores: { seo: 8, marketing: 8, novelty: 8, userValue: 9 }
+      scenario: archive-pruned-session
+
+    - topicId: find-that-code-snippet
+      title: "Where did that snippet the AI wrote last month go?"
+      feature: code-blocks-panel
+      useCase: code-reuse
+      problem: >
+        The utility function you need already exists — in a reply you scrolled
+        past weeks ago, in a session you cannot identify.
+      alternative: >
+        Search the repository for something you half-remember, or ask the
+        assistant to write it again and review a worse version.
+      painPoints:
+        - Code written in a chat is not in version control until you copy it out.
+        - Code blocks are unsearchable inside transcripts, per tool, per workspace.
+        - Remembering which conversation produced a snippet is unrealistic.
+      capabilities:
+        - Every snippet archived, filterable by language, content, source and role.
+        - One-click copy, and a link back to the original conversation.
+        - Grouping and sorting by language, session and date.
+      outcomes:
+        - Proven code recovered instead of regenerated.
+        - A searchable library of everything the assistants already wrote for you.
+      scores: { seo: 7, marketing: 7, novelty: 6, userValue: 8 }
+      scenario: code-blocks-reuse
+
+    - topicId: standup-from-history
+      title: "How do you write a standup update from a week of AI sessions?"
+      feature: workspace-digest
+      useCase: reporting
+      problem: >
+        The work is done, but the record of it is spread across a week of
+        conversations, commits and terminal commands. Writing the update means
+        reconstructing it from memory.
+      alternative: >
+        Skim the commit log, re-read the ticket, and write a vague summary that
+        omits half of what actually happened.
+      painPoints:
+        - Commits record the result, not the investigation that preceded it.
+        - Investigation is where most of the week went.
+        - Doing it on Friday means doing it from memory.
+      capabilities:
+        - A digest over "this week" or "this sprint", grouped by branch and model.
+        - Terminal commands and file changes recorded per session.
+        - Action items extracted from the sessions themselves.
+      outcomes:
+        - A standup update assembled from what actually happened.
+        - Reporting time spent on the work instead of on describing it.
+      scores: { seo: 6, marketing: 7, novelty: 7, userValue: 8 }
+      scenario: digest-standup
+
+    - topicId: audit-what-the-agent-ran
+      title: "What did the agent actually run on your machine?"
+      feature: analytics-monitoring
+      useCase: agent-audit
+      problem: >
+        An agent edited files and executed commands inside your workspace. When
+        something broke afterwards, the transcript says what it was trying to
+        do, not what it actually ran.
+      alternative: >
+        Scroll the transcript, check shell history if it survived, and diff the
+        working tree against the last commit.
+      painPoints:
+        - Terminal commands sit inside prose far from their exit codes.
+        - Tool-call noise makes a wall of calls unreadable.
+        - File operations are not summarised anywhere.
+      capabilities:
+        - Every command with its exit code and output summary, plus run-in-terminal.
+        - Tool calls labelled as toolName [target] so the sequence is readable.
+        - A unified timeline of commands, file changes, diffs and errors.
+      outcomes:
+        - A reviewable record of what the agent executed, per session.
+        - Failures visible as failures instead of buried in text.
+      scores: { seo: 8, marketing: 8, novelty: 8, userValue: 9 }
+      scenario: agent-actions-audit
+
+    - topicId: turn-history-into-a-knowledge-base
+      title: "How do you turn a year of AI chats into a knowledge base?"
+      feature: knowledge-base
+      useCase: kb-curation
+      problem: >
+        After a year, your history contains the answers to most of the questions
+        you will ask again — with no structure, no index and no way in.
+      alternative: >
+        Leave it as a flat archive, or write a wiki by hand from the parts you
+        happen to remember.
+      painPoints:
+        - Raw transcripts are not a knowledge base — no topics, no clusters, no entry points.
+        - Manual curation cannot keep pace with new sessions.
+        - Nothing links a topic to the conversations behind it.
+      capabilities:
+        - Classification and clustering of sessions into topics.
+        - Heuristic and LLM-backed classification, so it degrades gracefully without a model.
+        - A knowledge-base view that links every topic back to its sessions.
+      outcomes:
+        - A browsable structure over history you already produced.
+        - Topic-level answers instead of session-level scrolling.
+      scores: { seo: 9, marketing: 9, novelty: 9, userValue: 8 }
+      scenario: knowledge-base-cluster
+
+    - topicId: keep-history-across-machines
+      title: "How do you keep your AI history when you switch machines?"
+      feature: cloud-sync-opt-in
+      useCase: portability
+      problem: >
+        History lives on one machine. A new laptop, a second desktop or a
+        reinstall means starting from an empty archive.
+      alternative: >
+        Copy the tool's storage folders by hand and keep a note of what to copy
+        after every reinstall.
+      painPoints:
+        - Each tool stores history somewhere different.
+        - Copying by hand happens once and then never again.
+        - Nobody wants their conversations on a third party's servers.
+      capabilities:
+        - Opt-in AES-256-GCM encrypted backup to a private GitHub Gist you own.
+        - A shared cache directory that several IDEs can point at.
+        - Local-only by default, with no account and no telemetry.
+      outcomes:
+        - The same history on every machine you work from.
+        - Backup that is encrypted, private and under your control.
+      scores: { seo: 7, marketing: 7, novelty: 7, userValue: 7 }
+      scenario: cloud-sync-continuity
+
+    - topicId: query-history-from-a-script
+      title: "How do you get your AI history into a script or a dashboard?"
+      feature: rest-api
+      useCase: automation
+      problem: >
+        The history is in a UI. Everything you want to do with it — metrics,
+        reports, custom tooling — needs it as data.
+      alternative: >
+        Parse the tool's private storage formats yourself and redo the work every
+        time a format changes.
+      painPoints:
+        - Storage formats are private and change between releases.
+        - A UI is not an interface for automation.
+        - Ad-hoc parsers rot in weeks.
+      capabilities:
+        - An opt-in REST API on loopback with bearer-token auth.
+        - Endpoints for sessions, search, stats and health.
+        - The same local index the UI reads, so the numbers agree.
+      outcomes:
+        - Scripts and dashboards over history without touching private formats.
+        - Automation that survives a source-tool update.
+      scores: { seo: 7, marketing: 6, novelty: 7, userValue: 7 }
+      scenario: rest-api-query
+
+    - topicId: see-when-work-happened
+      title: "How do you see when you actually got work done?"
+      feature: analytics-monitoring
+      useCase: work-rhythm
+      problem: >
+        A week feels busy and produces little. The evidence is spread over
+        sessions and days, and nothing looks at it across time.
+      alternative: >
+        Trust your memory of the week, or read the commit log and mistake commits
+        for the whole of the work.
+      painPoints:
+        - Session counts say nothing about intensity or focus.
+        - Topic drift across weeks is invisible.
+        - Streaks and bursts are the interesting signal and no tool reports them.
+      capabilities:
+        - A heat map, two-hour work bursts and streaks over any range.
+        - Weekly topic drift and an "on this day" view.
+        - Inline keyword search inside the timeline.
+      outcomes:
+        - A factual picture of when the work happened.
+        - Patterns you can act on, visible without exporting anything.
+      scores: { seo: 6, marketing: 6, novelty: 8, userValue: 7 }
+      scenario: timeline-work-rhythm
+

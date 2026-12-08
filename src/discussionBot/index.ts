@@ -1,0 +1,19 @@
+// src/discussionBot/index.ts
+//
+// Barrel export for the Discussions engine — the single import surface every
+// later phase (and the future `packages/discussion-engine`) uses:
+//
+//     import { loadConfig, loadRegistry, slugify } from '../src/discussionBot';
+//
+// Phase 0 exports the contracts, the config loader, the frontmatter codec and
+// the registry store. Later phases append `docAnalyzer`, `topicSelector`,
+// `scenarioGate`, `screenshotCollector`, `articleGenerator`, `articleValidator`,
+// `llmProviders`, `prPublisher`, `githubClient`, `publisher` and `analytics`.
+//
+// Nothing here imports `vscode`, so the extension bundle never reaches this
+// folder (`npm run bundle` size is an invariant, see the work plan).
+
+export * from './types';
+export * from './config';
+export * from './markdown';
+export * from './registry';
