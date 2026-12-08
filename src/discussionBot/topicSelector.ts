@@ -15,6 +15,7 @@
 // The scoring policy (weights from `topics.weights`, penalties fixed here):
 //
 //     score = w.seo*seo + w.userValue*userValue + w.marketing*marketing + w.novelty*novelty
+//             + w.novelty*analyticsAdjustment              (Phase 7: capped ±2)
 //             - 1000  already in registry.published        (hard block on selection)
 //             -  500  title already present on GitHub       (soft: deprioritised)
 //             -  250  scenario missing, requireE2ETest      (hard block on selection)
@@ -22,6 +23,13 @@
 // The two hard blocks are re-checked by `selectNext` instead of being trusted to
 // the arithmetic: a penalty keeps a topic out of first place, but only a filter
 // keeps it out of publication.
+//
+// The analytics term is the only one that does not come from the config: it is
+// what `analytics.applyLearning` wrote into the registry after collecting the
+// engagement of the published discussions of the same feature family. It is
+// applied at the *novelty weight* deliberately — "+1 point of novelty", not a
+// flat score bonus — so a family that engages better nudges the calendar instead
+// of rewriting it.
 
 import { ConfigError, DEFAULT_TOPIC_SCORE } from './config';
 import { normalizeTitle, slugify } from './markdown';
@@ -34,6 +42,7 @@ import type {
     ScenarioStatus,
     ScoreBreakdownEntry,
     ScoredTopic,
+    TopicAnalytics,
     TopicCandidate,
     TopicMetric,
     TopicScores,
@@ -58,6 +67,13 @@ export const MISSING_SCENARIO_PENALTY = -250;
 export const PUBLISHED_TERM = 'already-published';
 export const GITHUB_DUPLICATE_TERM = 'github-duplicate';
 export const MISSING_SCENARIO_TERM = 'scenario-missing';
+
+/**
+ * The term the Phase 7 analytics loop contributes — and the term
+ * `analytics.applyLearning` writes into a topic's ledger, so the ranking and the
+ * registry use one name for one idea.
+ */
+export const ANALYTICS_NOVELTY_TERM = 'novelty-analytics';
 
 /** Metrics are folded in this fixed order so the breakdown never reorders. */
 export const METRIC_ORDER: readonly TopicMetric[] = ['seo', 'userValue', 'marketing', 'novelty'];
@@ -154,14 +170,26 @@ function lowerFirstSentence(text: string): string {
  * candidate — it just carries an empty `featureDescription` and a warning, so a
  * stale catalog is visible in the CLI output instead of silently producing an
  * article with no documentary evidence behind it.
+ *
+ * `registry` is optional and carries the analytics ledger back into the ranking:
+ * discovery rebuilds `registry.topics` from the catalog on every run, so without
+ * this the adjustment the Phase 7 loop wrote on Tuesday would be forgotten by the
+ * following Monday. Passing nothing means "score the catalog as written", which
+ * is what the unit tests of the rest of this module do.
  */
 export function buildCandidates(
     config: DiscussionBotConfig,
     inventory: FeatureInventory,
+    registry?: Registry,
 ): TopicCandidate[] {
     const featuresById = new Map<string, Feature>(
         inventory.features.map((feature) => [feature.id, feature]),
     );
+
+    const analyticsById = new Map<string, TopicAnalytics>();
+    for (const topic of registry?.topics ?? []) {
+        if (topic.analytics !== undefined) { analyticsById.set(topic.topicId, topic.analytics); }
+    }
 
     return config.topics.catalog.map((entry) => {
         const feature = featuresById.get(entry.feature);
@@ -172,8 +200,10 @@ export function buildCandidates(
                     + 'the article will have no documented evidence for it',
             );
         }
+        const analytics = analyticsById.get(entry.topicId);
         return {
             ...entry,
+            ...(analytics === undefined ? {} : { analytics }),
             source: 'catalog',
             featureDescription: feature?.description ?? '',
             warnings,
@@ -204,6 +234,24 @@ function scoreCandidate(candidate: TopicCandidate, context: ScoringContext): Sco
             value: roundScore(raw * weight),
             source: 'config',
             note: `score ${raw} x weight ${weight}`,
+        });
+    }
+
+    // Phase 7: the engagement loop's nudge, weighted exactly like the novelty
+    // score it modifies. Only a non-zero adjustment produces a term, so a
+    // repository that has published nothing yet scores exactly as it did in
+    // Phase 2 — no term, no note, no diff.
+    const analytics = candidate.analytics?.noveltyAdjustment ?? 0;
+    if (analytics !== 0) {
+        const weight = context.config.topics.weights.novelty;
+        const ledger = candidate.analytics?.breakdown ?? [];
+        breakdown.push({
+            term: ANALYTICS_NOVELTY_TERM,
+            value: roundScore(analytics * weight),
+            source: 'analytics',
+            note: ledger.length > 0 && ledger[0].note !== undefined
+                ? ledger[0].note
+                : `novelty ${analytics > 0 ? '+' : ''}${analytics} from the analytics loop`,
         });
     }
 

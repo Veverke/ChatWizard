@@ -216,7 +216,7 @@ async function main(): Promise<number> {
     const registryPath = path.join(options.rootDir, config.tracking.file);
     const registry = loadRegistry(registryPath);
 
-    const candidates = buildCandidates(config, inventory);
+    const candidates = buildCandidates(config, inventory, registry);
     const scored = scoreCandidates(candidates, registry, [], config, {
         // No token is used for scoring: `githubClient` (Phase 6) supplies the real
         // discussion titles, and a title duplicate is only a soft penalty anyway.

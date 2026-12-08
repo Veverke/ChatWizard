@@ -27,6 +27,7 @@ import {
 import { analyzeSources, readSources } from '../../src/discussionBot/docAnalyzer';
 import { emptyRegistry } from '../../src/discussionBot/registry';
 import {
+    ANALYTICS_NOVELTY_TERM,
     ANALYZER_PROPOSAL_NOVELTY,
     GITHUB_DUPLICATE_PENALTY,
     GITHUB_DUPLICATE_TERM,
@@ -934,5 +935,103 @@ suite('discussionBot topicSelector — the committed catalog', () => {
         assert.ok(proposals.length > 0, 'the user guide documents verb-first use cases');
         assert.ok(proposals.every((proposal) => proposal.source === 'analyzer'));
         assert.deepStrictEqual(selection.topics, []);
+    });
+});
+
+// ---------------------------------------------------------------------------
+// The Phase 7 bridge: analytics → ranking
+// ---------------------------------------------------------------------------
+
+suite('discussionBot/topicSelector — analytics adjustments', () => {
+    /** A registry whose topic entry carries the ledger `analytics.applyLearning` writes. */
+    function registryWithAnalytics(topicId: string, noveltyAdjustment: number): Registry {
+        return {
+            ...emptyRegistry(),
+            topics: [{
+                ...candidate(topicId),
+                analytics: {
+                    noveltyAdjustment,
+                    breakdown: [{
+                        term: ANALYTICS_NOVELTY_TERM,
+                        value: noveltyAdjustment,
+                        source: 'analytics',
+                        note: 'family "search" is above the repository median',
+                    }],
+                },
+            }],
+        };
+    }
+
+    test('a candidate built without a registry carries no adjustment', () => {
+        const built = buildCandidates(config({ catalog: [entry('recover-design-decisions')] }), inventory());
+
+        assert.strictEqual(built[0].analytics, undefined);
+    });
+
+    test('buildCandidates carries the ledger back out of the registry', () => {
+        const built = buildCandidates(
+            config({ catalog: [entry('recover-design-decisions')] }),
+            inventory(),
+            registryWithAnalytics('recover-design-decisions', 2),
+        );
+
+        assert.strictEqual(built[0].analytics?.noveltyAdjustment, 2);
+    });
+
+    test('the adjustment is scored at the novelty weight, with an analytics source', () => {
+        const botConfig = config({ catalog: [entry('recover-design-decisions')] });
+        const [scored] = scoreCandidates(
+            buildCandidates(botConfig, inventory(), registryWithAnalytics('recover-design-decisions', 2)),
+            emptyRegistry(),
+            [],
+            botConfig,
+        );
+
+        const term = scored.breakdown.find((item) => item.term === ANALYTICS_NOVELTY_TERM);
+        assert.ok(term, 'the analytics term must be recorded in the breakdown');
+        assert.strictEqual(term.source, 'analytics');
+        assert.strictEqual(term.note, 'family "search" is above the repository median');
+        assert.ok(
+            Math.abs(term.value - 2 * DEFAULT_TOPIC_WEIGHTS.novelty) < 1e-9,
+            `+2 novelty is worth ${2 * DEFAULT_TOPIC_WEIGHTS.novelty}, got ${term.value}`,
+        );
+
+        const configTerms = scored.breakdown
+            .filter((item) => item.source === 'config')
+            .reduce((total, item) => total + item.value, 0);
+        assert.ok(
+            Math.abs(scored.score - (configTerms + term.value)) < 1e-9,
+            'the score is the sum of its terms',
+        );
+    });
+
+    test('a zero adjustment adds no term, so the score matches Phase 2 exactly', () => {
+        const botConfig = config({ catalog: [entry('recover-design-decisions')] });
+        const plain = scoreCandidates(buildCandidates(botConfig, inventory()), emptyRegistry(), [], botConfig);
+        const neutral = scoreCandidates(
+            buildCandidates(botConfig, inventory(), registryWithAnalytics('recover-design-decisions', 0)),
+            emptyRegistry(),
+            [],
+            botConfig,
+        );
+
+        assert.deepStrictEqual(
+            neutral[0].breakdown.filter((item) => item.source === 'analytics'),
+            [],
+        );
+        assert.strictEqual(neutral[0].score, plain[0].score);
+    });
+
+    test('a negative adjustment lowers the score instead of raising it', () => {
+        const botConfig = config({ catalog: [entry('recover-design-decisions')] });
+        const plain = scoreCandidates(buildCandidates(botConfig, inventory()), emptyRegistry(), [], botConfig);
+        const penalised = scoreCandidates(
+            buildCandidates(botConfig, inventory(), registryWithAnalytics('recover-design-decisions', -2)),
+            emptyRegistry(),
+            [],
+            botConfig,
+        );
+
+        assert.ok(penalised[0].score < plain[0].score);
     });
 });

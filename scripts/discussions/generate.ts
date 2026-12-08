@@ -148,7 +148,7 @@ async function main(): Promise<number> {
     const inventory = analyzeSources(read.files);
     const registry = loadRegistry(path.join(options.rootDir, config.tracking.file));
 
-    const candidates = buildCandidates(config, inventory);
+    const candidates = buildCandidates(config, inventory, registry);
     const scored = scoreCandidates(candidates, registry, [], config, {
         scenarioStatuses: missingScenarioStatuses(
             options.rootDir,

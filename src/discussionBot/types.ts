@@ -69,6 +69,28 @@ export interface TopicCatalogEntry {
 export type TopicSource = 'catalog' | 'analyzer';
 
 /**
+ * The analytics loop's memory for one topic: how much the published discussions
+ * in its family moved its *novelty* score, and why.
+ *
+ * It is a nested object rather than a bare `breakdown` on `TopicCandidate` for
+ * two reasons: `breakdown` already means "the score terms of *this* ranking"
+ * (`ScoredTopic`), and `toCandidate` strips that on the way into the registry —
+ * a stored score goes stale the moment a weight changes. An adjustment is not a
+ * score, it is a durable, capped nudge, so it needs its own field that survives
+ * the round trip.
+ */
+export interface TopicAnalytics {
+    /**
+     * Novelty points to add to the catalog's own score. Accumulates by one step
+     * per collection and is capped to ±2, so one lucky post cannot pin the
+     * calendar.
+     */
+    noveltyAdjustment: number;
+    /** The ledger behind the number: one entry, `source: 'analytics'`. */
+    breakdown: ScoreBreakdownEntry[];
+}
+
+/**
  * A catalog entry enriched with what the documentation analyzer found.
  *
  * `featureDescription` is empty (and `warnings` non-empty) when the catalog
@@ -79,6 +101,12 @@ export interface TopicCandidate extends TopicCatalogEntry {
     source: TopicSource;
     featureDescription: string;
     warnings: string[];
+    /**
+     * Set by `analytics.applyLearning` (Phase 7) and carried back into the
+     * ranking by `buildCandidates`, so a weekly discovery run does not forget
+     * what last week's engagement taught the pipeline.
+     */
+    analytics?: TopicAnalytics;
 }
 
 /** Which rule produced a scoring term; makes analytics-driven edits traceable. */
