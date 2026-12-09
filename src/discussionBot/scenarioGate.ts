@@ -168,6 +168,52 @@ export function resolveScenario(mapping: ScenarioMapping, rootDir: string): Reso
     };
 }
 
+// ── The activation precondition ──────────────────────────────────────────────
+
+/** The manifest VS Code reads to find an extension's entry point. */
+export const EXTENSION_MANIFEST = 'package.json';
+
+/**
+ * Why a checkout cannot be activated at all, or `undefined` when it can.
+ *
+ * `@vscode/test-cli` launches VS Code with `extensionDevelopmentPath`, and VS Code
+ * loads the extension through `package.json#main` — for this repository that is
+ * `./dist/extension.js`. `npm run build` compiles `src/**` into `out/**` but does
+ * **not** bundle, so a fresh CI checkout has no `dist/` and every scenario dies in
+ * about seven seconds with
+ *
+ *     Activating extension 'Veverke.chatwizard' failed:
+ *     Cannot find module '…/dist/extension.js'
+ *
+ * which reads as a broken feature and blocks a topic that is perfectly fine. The
+ * real log line is buried under the workbench's own noise, so the failure is easy
+ * to misdiagnose — as it was the first time `discussion-generate` ran. Checking
+ * here turns that into a one-line reason that names the missing command.
+ *
+ * A checkout with no `package.json` (a scratch fixture, another repository's
+ * scenarios) declares no entry point, so nothing is judged and nothing reported.
+ */
+export function missingExtensionEntry(rootDir: string): string | undefined {
+    let manifest: { main?: unknown };
+    try {
+        const raw = fs.readFileSync(path.join(rootDir, EXTENSION_MANIFEST), 'utf8');
+        manifest = JSON.parse(raw) as { main?: unknown };
+    } catch {
+        // No manifest, or one we cannot read: not this check's business.
+        return undefined;
+    }
+
+    if (typeof manifest.main !== 'string' || manifest.main === '') { return undefined; }
+
+    const entry = path.resolve(rootDir, manifest.main);
+    if (fs.existsSync(entry)) { return undefined; }
+
+    return `the extension entry point ${toPosix(entry)} does not exist, so VS Code cannot`
+        + ' activate the extension and every assertion would fail for the wrong reason:'
+        + ` "${EXTENSION_MANIFEST}#main" points at the esbuild bundle, which "npm run build"`
+        + ' (tsc → out/) does not produce — run "npm run bundle" before the gate';
+}
+
 // ── The generated vscode-test config ─────────────────────────────────────────
 
 /** Inputs for {@link renderGateConfig}. */
@@ -392,7 +438,7 @@ function screenshotProblem(
 }
 
 /** Last `limit` characters of captured output, flattened onto one line. */
-function tailOf(text: string, limit = MAX_REASON_TAIL_CHARS): string {
+function flatten(text: string, limit: number): string {
     const trimmed = text.trim();
     if (trimmed === '') { return ''; }
     const tail = trimmed.length > limit ? trimmed.slice(trimmed.length - limit) : trimmed;
@@ -401,6 +447,58 @@ function tailOf(text: string, limit = MAX_REASON_TAIL_CHARS): string {
         .map((line) => line.trim())
         .filter((line) => line !== '')
         .join(' | ');
+}
+
+/** Last `limit` characters of captured output, flattened onto one line. */
+function tailOf(text: string, limit = MAX_REASON_TAIL_CHARS): string {
+    return flatten(text, limit);
+}
+
+/** Characters of the *interesting* part of a failed run kept for the reason. */
+export const MAX_FAILURE_EXCERPT_CHARS = 600;
+
+/** Lines that open a failure report rather than describe the workbench. */
+const FAILURE_BLOCK = /^\s*\d+\)\s/;
+
+/**
+ * The part of a failed run's output that actually says what broke.
+ *
+ * A failing scenario prints thousands of lines *after* the assertion: Electron
+ * deprecation warnings, the agent host, an unresponsive-extension-host warning,
+ * `1 test failed.`. The tail of that log therefore contains everything except the
+ * reason, which is exactly how the first `discussion-generate` run reported a
+ * missing bundle as "…ehub' wants API proposal 'timeline'…". Mocha's numbered
+ * failure block is the part a human needs, so it wins over the noise; when there is
+ * none (a crash before the runner started) the caller's tail is still the answer.
+ *
+ * Pure and length-capped, so a scenario that prints a 10 MB stack cannot flood the
+ * PR body.
+ */
+export function failureExcerpt(
+    text: string,
+    limit = MAX_FAILURE_EXCERPT_CHARS,
+): string | undefined {
+    const lines = text.split(/\r?\n/);
+
+    let start = -1;
+    for (let index = 0; index < lines.length; index++) {
+        if (FAILURE_BLOCK.test(lines[index])) { start = index; }
+    }
+    if (start === -1) {
+        start = lines.findIndex((line) => /(AssertionError|Error:|Timeout of)/.test(line));
+    }
+    if (start === -1) { return undefined; }
+
+    // Prefix, not tail: the interesting part is the start of the report (which
+    // test, which assertion), and only the stack trace after it is disposable.
+    const excerpt = lines
+        .slice(start)
+        .map((line) => line.trim())
+        .filter((line) => line !== '')
+        .join(' | ');
+    if (excerpt === '') { return undefined; }
+
+    return excerpt.length > limit ? `${excerpt.slice(0, limit - 1)}…` : excerpt;
 }
 
 /**
@@ -457,6 +555,14 @@ export async function runScenario(
             `the scenario spec is not compiled (${toPosix(resolved.compiledPath)} is missing);`
                 + ' run "npm run build" before the gate',
         );
+    }
+
+    // The spec is on disk and compiled; the extension it drives must also be
+    // activatable, or the failure that follows names the wrong thing (see
+    // `missingExtensionEntry`).
+    const unactivatable = missingExtensionEntry(rootDir);
+    if (unactivatable !== undefined) {
+        return verdict('failed', unactivatable);
     }
 
     const timeoutMs = options.timeoutMs ?? DEFAULT_SCENARIO_TIMEOUT_MS;
@@ -522,11 +628,15 @@ export async function runScenario(
             );
         }
         if (outcome.code !== 0) {
-            const tail = tailOf(outcome.stderr) || tailOf(outcome.stdout);
+            // The assertion first (mocha's block), the workbench's own noise only as
+            // a fallback: a tail of Electron warnings names everything but the reason.
+            const detail = failureExcerpt(outcome.stdout)
+                ?? failureExcerpt(outcome.stderr)
+                ?? (tailOf(outcome.stderr) || tailOf(outcome.stdout));
             return verdict(
                 'failed',
                 `the scenario exited with code ${String(outcome.code)}`
-                    + `${tail === '' ? '' : `: ${tail}`}`,
+                    + `${detail === '' ? '' : `: ${detail}`}`,
                 screenshots,
             );
         }

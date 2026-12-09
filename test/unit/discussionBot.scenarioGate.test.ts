@@ -26,13 +26,17 @@ import {
     DEFAULT_SCENARIO_TIMEOUT_MS,
     GATE_CONFIG_FILE,
     MAX_REASON_TAIL_CHARS,
+    MAX_FAILURE_EXCERPT_CHARS,
     SCENARIO_SPEC_DIR,
+    EXTENSION_MANIFEST,
     buildRunCommand,
     compiledScenarioPath,
     createScenarioRunner,
     defaultTestName,
     describeResult,
+    failureExcerpt,
     listScreenshots,
+    missingExtensionEntry,
     missingScenarioStatuses,
     renderGateConfig,
     resolveScenario,
@@ -323,6 +327,86 @@ suite('discussionBot/scenarioGate — buildRunCommand', () => {
 });
 
 // ---------------------------------------------------------------------------
+// The activation precondition
+// ---------------------------------------------------------------------------
+
+suite('discussionBot/scenarioGate — the extension entry point', () => {
+    /**
+     * A checkout that declares `package.json#main` and, optionally, ships the file
+     * it names.
+     *
+     * The distinction is the whole point: `npm run build` compiles to `out/` but the
+     * entry point is the esbuild bundle in `dist/`, so a fresh CI checkout declares
+     * a `main` that does not exist.
+     */
+    function checkoutWith(main: string | undefined, shipEntry: boolean): string {
+        const root = tempDir('entry');
+        const manifest: Record<string, unknown> = { name: 'demo', publisher: 'demo' };
+        if (main !== undefined) { manifest['main'] = main; }
+        writeFile(path.join(root, EXTENSION_MANIFEST), JSON.stringify(manifest));
+        if (shipEntry) { writeFile(path.join(root, 'dist', 'extension.js'), '// bundled\n'); }
+        return root;
+    }
+
+    test('a bundle that was never built is reported, naming npm run bundle', () => {
+        const reason = missingExtensionEntry(checkoutWith('./dist/extension.js', false));
+
+        assert.ok(reason !== undefined, 'a missing entry point must be reported');
+        assert.ok(reason.includes('dist/extension.js'), reason);
+        assert.ok(reason.includes('npm run bundle'), reason);
+        assert.ok(reason.includes('#main'), 'the reason must point at the manifest field');
+    });
+
+    test('a bundle that exists is not reported', () => {
+        assert.strictEqual(missingExtensionEntry(checkoutWith('./dist/extension.js', true)), undefined);
+    });
+
+    test('a checkout with no manifest declares nothing, so nothing is judged', () => {
+        assert.strictEqual(missingExtensionEntry(tempDir('no-manifest')), undefined);
+    });
+
+    test('a manifest without main declares no entry point', () => {
+        assert.strictEqual(missingExtensionEntry(checkoutWith(undefined, false)), undefined);
+    });
+
+    test('an unparsable manifest is not judged', () => {
+        const root = tempDir('broken-manifest');
+        writeFile(path.join(root, EXTENSION_MANIFEST), '{ not json');
+
+        assert.strictEqual(missingExtensionEntry(root), undefined);
+    });
+
+    test('runScenario fails before spawning when the entry point is missing', async () => {
+        const root = checkoutWith('./dist/extension.js', false);
+        const mapping = seedScenario(root, 'demo');
+        const calls: RunCall[] = [];
+
+        const result = await runScenario(mapping, {
+            rootDir: root,
+            screenshotDir: 'out/shots',
+            run: fakeRunner({}, calls),
+        });
+
+        assert.strictEqual(result.status, 'failed');
+        assert.ok(result.error?.includes('npm run bundle'), result.error);
+        assert.strictEqual(
+            calls.length,
+            0,
+            'spawning VS Code to watch it fail to activate is seven wasted seconds and a misleading log',
+        );
+    });
+
+    test('a checkout whose entry point exists is unaffected', async () => {
+        const root = checkoutWith('./dist/extension.js', true);
+        const mapping = seedScenario(root, 'demo');
+
+        const result = await runScenario(mapping, { rootDir: root, run: fakeRunner() });
+
+        assert.strictEqual(result.status, 'passed', result.error);
+    });
+});
+
+// ---------------------------------------------------------------------------
 // runScenario — the three verdicts
 // ---------------------------------------------------------------------------
 
@@ -424,6 +508,44 @@ suite('discussionBot/scenarioGate — runScenario', () => {
         assert.ok(
             (result.error ?? '').length < MAX_REASON_TAIL_CHARS + 200,
             'the reason must be a tail, not the whole log',
+        );
+    });
+
+    test('the failure block is preferred over the workbench noise that follows it', async () => {
+        const root = tempDir('excerpt');
+        const mapping = seedScenario(root, 'demo');
+        // The shape of a real run: mocha's report on stdout, and then the workbench
+        // burying it under warnings on stderr.
+        const stdout = [
+            '  discussion:demo',
+            '    1) starts the thing',
+            '',
+            '  0 passing (7s)',
+            '  1 failing',
+            '',
+            '  1) discussion:demo',
+            '       starts the thing:',
+            "     Error: Cannot find module 'dist/extension.js'",
+            '',
+        ].join('\n');
+        const stderr = [
+            "Extension 'GitHub.remotehub' wants API proposal 'timeline' but that proposal DOES NOT EXIST.",
+            'Failed to create default profile extensions manifest in extensions installation folder.',
+            '1 test failed.',
+        ].join('\n');
+
+        const result = await runScenario(mapping, {
+            rootDir: root,
+            screenshotDir: 'out/shots',
+            run: fakeRunner({ code: 1, stdout, stderr }),
+        });
+
+        assert.strictEqual(result.status, 'failed');
+        assert.ok(result.error?.includes('Cannot find module'), result.error);
+        assert.ok(result.error?.includes('starts the thing'), result.error);
+        assert.ok(
+            !(result.error ?? '').includes('wants API proposal'),
+            `the reason must not be the noise after the report: ${result.error}`,
         );
     });
 
@@ -597,6 +719,52 @@ suite('discussionBot/scenarioGate — generated config lifecycle', () => {
 
         assert.strictEqual(result.status, 'passed', result.error);
         assert.deepStrictEqual(result.screenshots, []);
+    });
+});
+
+// ---------------------------------------------------------------------------
+// failureExcerpt — what the reason says when a run fails
+// ---------------------------------------------------------------------------
+
+suite('discussionBot/scenarioGate — failureExcerpt', () => {
+    test('takes mocha\'s numbered failure block and flattens it to one line', () => {
+        const text = [
+            '  discussion:demo',
+            '  0 passing (7s)',
+            '  1 failing',
+            '',
+            '  1) discussion:demo',
+            '       starts the thing:',
+            '     AssertionError: the command must be registered',
+        ].join('\n');
+
+        const excerpt = failureExcerpt(text);
+
+        assert.ok(excerpt !== undefined);
+        assert.ok(excerpt.startsWith('1) discussion:demo'), excerpt);
+        assert.ok(excerpt.includes('AssertionError: the command must be registered'), excerpt);
+        assert.ok(!excerpt.includes('\n'), 'the reason is a single line');
+    });
+
+    test('falls back to the first error line when there is no numbered block', () => {
+        const excerpt = failureExcerpt('booting\nError: spawn ENOENT\nmore noise');
+
+        assert.ok(excerpt !== undefined);
+        assert.ok(excerpt.includes('spawn ENOENT'), excerpt);
+    });
+
+    test('a log with no failure text has no excerpt, so the caller keeps the tail', () => {
+        assert.strictEqual(failureExcerpt('all quiet\nnothing to see'), undefined);
+        assert.strictEqual(failureExcerpt(''), undefined);
+    });
+
+    test('a huge stack trace cannot flood the reason', () => {
+        const text = `1) discussion:demo\n${'at somewhere deep\n'.repeat(2000)}Error: boom\n`;
+
+        const excerpt = failureExcerpt(text);
+
+        assert.ok(excerpt !== undefined);
+        assert.ok(excerpt.length <= MAX_FAILURE_EXCERPT_CHARS, String(excerpt.length));
     });
 });
 

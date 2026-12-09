@@ -107,6 +107,17 @@ jobs:
       - name: Compile, copy fixtures and rebuild native modules
         run: npm run build
 
+      # The gate activates the extension through `package.json#main`
+      # (`./dist/extension.js`), and `npm run build` only compiles `src/**` into
+      # `out/**` — it does not bundle. `dist/` is git-ignored, so a fresh runner
+      # has no entry point at all and *every* scenario dies in ~7 s with
+      # "Activating extension 'Veverke.chatwizard' failed: Cannot find module
+      # .../dist/extension.js", which reads like a broken feature and blocks a
+      # perfectly good topic. `npm run bundle` is the esbuild step that `ci.yml`
+      # and `release.yml` already run for exactly this reason.
+      - name: Bundle the extension (the entry point the gate activates)
+        run: npm run bundle
+
       # Not wrapped in `xvfb-run`: the gate creates the display for
       # `vscode-test` itself, and a second Xvfb would capture a blank frame.
       - name: Run one cycle (gate → article → branch → PR)
