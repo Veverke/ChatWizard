@@ -176,7 +176,7 @@ function main(): number {
     const registryPath = path.join(options.rootDir, config.tracking.file);
     const registry = loadRegistry(registryPath);
 
-    const candidates = buildCandidates(config, inventory);
+    const candidates = buildCandidates(config, inventory, registry);
     const scored = scoreCandidates(candidates, registry, [], config, {
         // Discovery has no token, so no GitHub titles to dedup against; the
         // generate step (Phase 5) passes the real ones.

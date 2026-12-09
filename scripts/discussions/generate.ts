@@ -20,6 +20,10 @@
  * `1` unexpected error, `2` validation errors, `3` E2E gate blocked (reserved for
  * Phase 5, which runs the gate), `4` nothing to publish. Codes `3` and `4` are
  * **neutral** in CI: an unready feature is a normal outcome, not a failure.
+ *
+ * The run is also **cost-guarded**: the LLM transport is metered, and a run that
+ * made an outbound request without an LLM configured exits `1` (Phase 8). "Zero
+ * cost by default" is a measurement here, not a promise.
  */
 
 import * as path from 'path';
@@ -32,7 +36,7 @@ import {
 } from '../../src/discussionBot/articleValidator';
 import { BotDisabledError, ConfigError, assertEnabled, loadConfig } from '../../src/discussionBot/config';
 import { analyzeSources, readSources, toPosixPath } from '../../src/discussionBot/docAnalyzer';
-import { describeResolution, polish, resolveProvider } from '../../src/discussionBot/llmProviders';
+import { describeResolution, polish, resolveProvider, costGuardReport } from '../../src/discussionBot/llmProviders';
 import { loadRegistry } from '../../src/discussionBot/registry';
 import { missingScenarioStatuses } from '../../src/discussionBot/scenarioGate';
 import { collect, copyToArticleDir } from '../../src/discussionBot/screenshotCollector';
@@ -41,6 +45,7 @@ import {
     scoreCandidates,
     selectNext,
 } from '../../src/discussionBot/topicSelector';
+import { meteredRuntimeFetch } from './host';
 
 /** Exit codes shared by `generate` and `pr` (work plan, Phase 5). */
 const EXIT = {
@@ -148,7 +153,7 @@ async function main(): Promise<number> {
     const inventory = analyzeSources(read.files);
     const registry = loadRegistry(path.join(options.rootDir, config.tracking.file));
 
-    const candidates = buildCandidates(config, inventory);
+    const candidates = buildCandidates(config, inventory, registry);
     const scored = scoreCandidates(candidates, registry, [], config, {
         scenarioStatuses: missingScenarioStatuses(
             options.rootDir,
@@ -226,7 +231,12 @@ async function main(): Promise<number> {
     }
 
     // ── Polish (optional) ────────────────────────────────────────────────────
-    const resolution = resolveProvider({ disabled: options.noLlm });
+    // Every outbound call this run could possibly make goes through this
+    // instrumented transport: generation itself is pure, so the LLM is the only
+    // network path there is. The counter is checked below, which is what makes
+    // "zero cost by default" a measurement rather than an intention.
+    const meter = meteredRuntimeFetch();
+    const resolution = resolveProvider({ disabled: options.noLlm, fetchImpl: meter.fetch });
     console.log(`[generate] ${describeResolution(resolution)}`);
 
     let final = article;
@@ -253,6 +263,14 @@ async function main(): Promise<number> {
             },
             body: article.body,
         };
+    }
+
+    // ── The cost guard ───────────────────────────────────────────────────────
+    const guard = costGuardReport({ usedLlm: resolution.usedLlm, calls: meter.calls() });
+    console.log(`[generate] cost guard: ${guard.message}`);
+    if (!guard.ok) {
+        console.error(`[generate] ${guard.message}`);
+        return EXIT.error;
     }
 
     // ── Final validation and write ───────────────────────────────────────────

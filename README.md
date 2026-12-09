@@ -253,6 +253,8 @@ See **[CHANGELOG.md](CHANGELOG.md)** for the full history.
 
 Issues and pull requests are welcome at [github.com/veverke/chatwizard](https://github.com/veverke/chatwizard). Found a bug or want a feature? [Open an issue](https://github.com/veverke/chatwizard/issues) — every report is read.
 
+The [Discussions automation](docs/discussions/README.md) explains how the project's GitHub Discussions are written: how to propose a topic, how to write the demo scenario an article is proved by, and which parts of a published draft a human always approves.
+
 If Chat Wizard saves you time, a ⭐ review takes 30 seconds and genuinely helps:
 [VS Code Marketplace](https://marketplace.visualstudio.com/items?itemName=Veverke.chatwizard&ssr=false#review-details) · [Open VSX](https://open-vsx.org/extension/Veverke/chatwizard) · [User survey](https://forms.gle/Mj4JtMsYLdxQds1R6)
 

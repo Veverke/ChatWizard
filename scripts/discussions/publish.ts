@@ -8,10 +8,11 @@
  * whatever `content/discussions/*.md` the merge touched, which is exactly what the
  * publish workflow needs on a `push` to the default branch.
  *
- * This is where the engine stops being pure again: `git` through `spawnSync`, the
- * token and `GITHUB_REPOSITORY` from the environment, the runtime's `fetch`, the
- * checkout root. `src/discussionBot/publisher.ts` receives all of it as parameters
- * and stays a pure function of its arguments (the folder rule in `types.ts`).
+ * This is where the engine stops being pure again: `git` through the shared
+ * `host.ts` seam, the token and `GITHUB_REPOSITORY` from the environment, the
+ * runtime's `fetch`, the checkout root. `src/discussionBot/publisher.ts` receives
+ * all of it as parameters and stays a pure function of its arguments (the folder
+ * rule in `types.ts`).
  *
  * Usage:
  *   npx tsx scripts/discussions/publish.ts                     # the touched articles
@@ -30,14 +31,13 @@
  * "already published" is the normal outcome of a rerun.
  */
 
-import { spawnSync } from 'child_process';
 import * as path from 'path';
 import { ARTICLE_CONTENT_DIR, formatArticleDate } from '../../src/discussionBot/articleGenerator';
 import { formatIssues } from '../../src/discussionBot/articleValidator';
 import { BotDisabledError, ConfigError, assertEnabled, loadConfig } from '../../src/discussionBot/config';
 import { analyzeSources, readSources, toPosixPath } from '../../src/discussionBot/docAnalyzer';
 import { GitHubError, createClient } from '../../src/discussionBot/githubClient';
-import type { GitHubClient, GraphQLFetch } from '../../src/discussionBot/githubClient';
+import type { GitHubClient } from '../../src/discussionBot/githubClient';
 import { REPOSITORY_ENV, TOKEN_ENV } from '../../src/discussionBot/prPublisher';
 import {
     PUBLISH_EXIT_CODES as EXIT,
@@ -47,6 +47,7 @@ import {
 } from '../../src/discussionBot/publisher';
 import type { PublishMode, PublishOutcome } from '../../src/discussionBot/publisher';
 import { loadRegistry, saveRegistry } from '../../src/discussionBot/registry';
+import { git, globalFetch, resolveEndpoints, resolveRepository } from './host';
 
 interface PublishOptions {
     rootDir: string;
@@ -131,19 +132,6 @@ function parseArgs(argv: readonly string[]): PublishOptions {
 
 // ── The host seams ───────────────────────────────────────────────────────────
 
-/** One `git` invocation; no shell, so a path with spaces survives. */
-function git(
-    rootDir: string,
-    args: readonly string[],
-): { code: number; stdout: string; stderr: string } {
-    const result = spawnSync('git', [...args], { cwd: rootDir, encoding: 'utf8' });
-    return {
-        code: result.status ?? 1,
-        stdout: result.stdout ?? '',
-        stderr: result.stderr ?? (result.error === undefined ? '' : result.error.message),
-    };
-}
-
 /**
  * The articles the last commit touched.
  *
@@ -183,46 +171,6 @@ function headSha(rootDir: string): string {
             + ' — pass --sha <commit> to name it yourself');
     }
     return sha;
-}
-
-/** `owner/repo` out of a GitHub remote URL, in either the SSH or the HTTPS form. */
-function parseGitHubSlug(remoteUrl: string): { owner: string; repo: string } | undefined {
-    const match = /github\.com[:/]+([^/\s]+)\/([^/\s]+?)(?:\.git)?$/.exec(remoteUrl.trim());
-    if (match === null) { return undefined; }
-    const [, owner, repo] = match;
-    return owner === undefined || repo === undefined || owner === '' || repo === ''
-        ? undefined
-        : { owner, repo };
-}
-
-/** `GITHUB_REPOSITORY`, then the origin remote — so a local run needs no exports. */
-function resolveRepository(
-    rootDir: string,
-): { target?: { owner: string; repo: string }; notes: string[] } {
-    const notes: string[] = [];
-
-    const [owner, repo] = (process.env[REPOSITORY_ENV] ?? '').trim().split('/');
-    if (owner !== undefined && repo !== undefined && owner !== '' && repo !== '') {
-        return { target: { owner, repo }, notes };
-    }
-
-    const remote = git(rootDir, ['config', '--get', 'remote.origin.url']);
-    const parsed = remote.code === 0 ? parseGitHubSlug(remote.stdout) : undefined;
-    if (parsed !== undefined) {
-        notes.push(`using ${parsed.owner}/${parsed.repo} from the origin remote`);
-        return { target: parsed, notes };
-    }
-
-    return { notes };
-}
-
-/** The runtime's `fetch`. Node 20 has one; anything older fails loudly here. */
-function globalFetch(): GraphQLFetch {
-    const candidate = (globalThis as { fetch?: unknown }).fetch;
-    if (typeof candidate !== 'function') {
-        throw new Error('this runtime has no "fetch"; the publish step needs Node 18 or newer');
-    }
-    return candidate as unknown as GraphQLFetch;
 }
 
 
@@ -296,6 +244,7 @@ async function main(): Promise<number> {
             token,
             owner: repository.owner,
             repo: repository.repo,
+            endpoint: resolveEndpoints().graphqlUrl,
             fetchImpl: globalFetch(),
         });
 

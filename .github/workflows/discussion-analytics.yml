@@ -1,0 +1,127 @@
+name: discussion-analytics
+
+# Weekly collection of what the published discussions actually did, fed back into
+# `discussion-registry.json` (`performance` + the learned novelty adjustment).
+#
+# Runs on a Tuesday, one day after the discovery cron, for two reasons: the ranking
+# discovery commits on Monday is what the learning step edits, and a job that runs
+# on the same day as another one that writes the same file is a merge conflict
+# waiting to happen.
+#
+# Why the PAT: reading Discussions through GraphQL needs the `discussions` scope,
+# and this pipeline keeps a single secret for every step that touches Discussions —
+# `DISCUSSION_BOT_TOKEN`. The first step fails with an explicit message when it is
+# missing, because a raw GraphQL 401 is unreadable.
+#
+# What it does NOT collect: view counts. No GitHub API exposes them, so the
+# registry has no `views` field at all (see src/discussionBot/analytics.ts).
+#
+# Exit codes: `0` collected (or nothing to collect), `1` anything else. Unlike
+# `discussion-generate`, nothing here is "neutral": a failed collection leaves the
+# registry a week stale, which is worth a red run.
+
+on:
+  schedule:
+    # One day after `.github/workflows/discussion-discovery.yml` (Mondays, 10:00
+    # UTC). GitHub Actions cannot read the YAML config, so the offsets are kept in
+    # sync by hand: change both, or neither.
+    - cron: '0 10 * * 2'
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 'Print the deltas without writing the registry'
+        type: boolean
+        required: false
+        default: false
+
+permissions:
+  # `contents: write` is for committing the registry back, nothing else.
+  contents: write
+
+concurrency:
+  group: discussion-analytics
+  cancel-in-progress: false
+
+jobs:
+  analytics:
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+
+      - name: Check the Discussions token
+        env:
+          DISCUSSION_BOT_TOKEN: ${{ secrets.DISCUSSION_BOT_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ -z "${DISCUSSION_BOT_TOKEN:-}" ]; then
+            echo '::error::DISCUSSION_BOT_TOKEN is not set. Collecting engagement needs a personal access token with Discussions: read/write (Contents: read/write, Pull requests: read/write). GITHUB_TOKEN cannot read Discussions for this pipeline, which is why this is a separate secret. Check its expiry date first: an expired token is the usual reason this job suddenly fails.'
+            exit 1
+          fi
+
+      # Only `js-yaml` is needed at runtime, so there is no VS Code download, no
+      # native rebuild and no `npm run build`: the job finishes in under a minute.
+      - name: Install dependencies
+        run: npm ci --ignore-scripts
+
+      - name: Collect the engagement metrics
+        id: analytics
+        env:
+          DISCUSSION_BOT_TOKEN: ${{ secrets.DISCUSSION_BOT_TOKEN }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          # Inputs go through the environment, never through `${{ }}` inside the
+          # script body: an input is data, and interpolating data into a shell
+          # command is how an injection gets in.
+          DRY_RUN_INPUT: ${{ inputs.dry_run }}
+        run: |
+          set -uo pipefail
+          args=()
+          if [ "${DRY_RUN_INPUT:-false}" = "true" ]; then
+            args+=("--dry-run")
+          fi
+
+          set +e
+          npx tsx scripts/discussions/analytics.ts "${args[@]}" 2>&1 | tee /tmp/analytics.txt
+          code=${PIPESTATUS[0]}
+          set -e
+
+          echo "exit_code=$code" >> "$GITHUB_OUTPUT"
+          {
+            echo '### Discussion analytics'
+            echo '```'
+            cat /tmp/analytics.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          case "$code" in
+            0)
+              echo 'Result: the performance registry is up to date, and the novelty adjustments it produced are in the diff below.' >> "$GITHUB_STEP_SUMMARY"
+              ;;
+            *)
+              echo "Result: collection failed (exit $code). If it names DISCUSSION_BOT_TOKEN, the token expired or lacks Discussions: read/write." >> "$GITHUB_STEP_SUMMARY"
+              exit "$code"
+              ;;
+          esac
+
+      # The registry is the pipeline's only durable memory: losing it is how a topic
+      # gets published twice, so it is committed by the bot in its own commit, with
+      # `[skip ci]` because nothing in this file is worth re-running.
+      - name: Commit the registry
+        if: success() && inputs.dry_run != true
+        run: |
+          set -euo pipefail
+          registry=$(node -e "const y=require('js-yaml');const fs=require('fs');process.stdout.write(y.load(fs.readFileSync('.github/discussion-bot.yml','utf8')).tracking.file||'discussion-registry.json')")
+          if [ -z "$(git status --porcelain -- "$registry")" ]; then
+            echo 'Registry unchanged — nothing to commit.' >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add "$registry"
+          git commit -m 'chore(discussions): refresh performance [skip ci]'
+          git push

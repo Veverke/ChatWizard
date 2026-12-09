@@ -45,7 +45,7 @@ import { articleStem, formatArticleDate, generateArticle } from '../../src/discu
 import { formatIssues, hasErrors, validate } from '../../src/discussionBot/articleValidator';
 import { BotDisabledError, ConfigError, assertEnabled, loadConfig } from '../../src/discussionBot/config';
 import { analyzeSources, readSources, toPosixPath } from '../../src/discussionBot/docAnalyzer';
-import { describeResolution, polish, resolveProvider } from '../../src/discussionBot/llmProviders';
+import { describeResolution, polish, resolveProvider, costGuardReport } from '../../src/discussionBot/llmProviders';
 import {
     PR_EXIT_CODES as EXIT,
     REPOSITORY_ENV,
@@ -68,6 +68,7 @@ import {
 import { collect, copyToArticleDir } from '../../src/discussionBot/screenshotCollector';
 import { buildCandidates, scoreCandidates, selectNext } from '../../src/discussionBot/topicSelector';
 import { articleDirFor, writeArticle } from './articleFiles';
+import { gateCliPath, meteredRuntimeFetch, resolveEndpoints } from './host';
 import type { GitRunner, RestFetch } from '../../src/discussionBot/prPublisher';
 
 interface PrOptions {
@@ -216,7 +217,7 @@ async function main(): Promise<number> {
     const registryPath = path.join(options.rootDir, config.tracking.file);
     const registry = loadRegistry(registryPath);
 
-    const candidates = buildCandidates(config, inventory);
+    const candidates = buildCandidates(config, inventory, registry);
     const scored = scoreCandidates(candidates, registry, [], config, {
         // No token is used for scoring: `githubClient` (Phase 6) supplies the real
         // discussion titles, and a title duplicate is only a soft penalty anyway.
@@ -265,6 +266,10 @@ async function main(): Promise<number> {
         return EXIT.gateBlocked;
     }
 
+    // The gate's launcher: the installed `@vscode/test-cli` unless the host names
+    // another entry (the pipeline end-to-end suite does, to run without VS Code).
+    const cliPath = gateCliPath();
+
     if (scenarioId !== '') {
         // A capture directory that is emptied first: a rerun must never inherit
         // the frames of a different topic that happened to write into the same
@@ -274,6 +279,7 @@ async function main(): Promise<number> {
         const [result] = await verifyAll([scenarioMapping(scenarioId)], {
             rootDir: options.rootDir,
             screenshotDir: options.shotsDir,
+            ...(cliPath === undefined ? {} : { cliPath }),
             ...(options.verbose
                 ? {
                     onLine: (stream: 'stdout' | 'stderr', line: string) =>
@@ -336,7 +342,10 @@ async function main(): Promise<number> {
 
 
     // ── Polish (optional) ────────────────────────────────────────────────────
-    const resolution = resolveProvider({ disabled: options.noLlm });
+    // The LLM is this run's only network path before the pull-request step, and it
+    // is metered so the free path can be *checked* rather than assumed.
+    const meter = meteredRuntimeFetch();
+    const resolution = resolveProvider({ disabled: options.noLlm, fetchImpl: meter.fetch });
     console.log(`[pr] ${describeResolution(resolution)}`);
 
     let final = article;
@@ -364,10 +373,20 @@ async function main(): Promise<number> {
         };
     }
 
+    // ── The cost guard ───────────────────────────────────────────────────────
+    const guard = costGuardReport({ usedLlm: resolution.usedLlm, calls: meter.calls() });
+    console.log(`[pr] cost guard: ${guard.message}`);
+    if (!guard.ok) {
+        // A free run that reached the network is a bug, not a warning: the run stops
+        // here, before the first git command, so nothing is committed or pushed.
+        console.error(`[pr] ${guard.message}`);
+        console.log('[pr] nothing was committed and nothing was pushed');
+        return EXIT.error;
+    }
+
     // ── Final validation and write ───────────────────────────────────────────
     const issues = validate(final, validationOptions);
     const articleFile = writeArticle(options.rootDir, stem, final);
-
     console.log(`[pr] topic:     ${final.frontmatter.topicId} (score ${topic.score.toFixed(3)})`);
     console.log(`[pr] generator: ${final.frontmatter.generator}`);
     console.log(`[pr] scenario:  ${final.frontmatter.scenario}`);
@@ -455,11 +474,13 @@ async function main(): Promise<number> {
     }
 
     const rest = globalRestFetch();
+    const endpoints = resolveEndpoints();
     const existing = await findOpenPr({
         fetch: rest,
         token,
         owner: target.owner,
         repo: target.repo,
+        apiBase: endpoints.apiBase,
         branch,
     });
     if (existing !== undefined) {
@@ -471,6 +492,7 @@ async function main(): Promise<number> {
         token,
         owner: target.owner,
         repo: target.repo,
+        apiBase: endpoints.apiBase,
         branch,
         base: config.publishing.defaultBranch,
         title,

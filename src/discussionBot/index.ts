@@ -12,7 +12,8 @@
 // LLM providers and the article validator; Phase 5 adds the PR publisher that
 // turns a draft into a branch and a reviewable pull request; Phase 6 adds the
 // GraphQL client and the Discussion publisher that runs after the merge. Phase 7
-// appends `analytics`.
+// adds the analytics collector that feeds published engagement back into the
+// next ranking.
 //
 // Nothing here imports `vscode`, so the extension bundle never reaches this
 // folder (`npm run bundle` size is an invariant, see the work plan).
@@ -32,4 +33,5 @@ export * from './llmProviders';
 export * from './prPublisher';
 export * from './githubClient';
 export * from './publisher';
+export * from './analytics';
 
