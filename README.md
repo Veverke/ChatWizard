@@ -12,6 +12,7 @@ Chat Wizard is a VS Code extension that turns the chat history your AI tools lea
 [![Open VSX](https://img.shields.io/open-vsx/v/Veverke/chatwizard?label=Open%20VSX)](https://open-vsx.org/extension/Veverke/chatwizard)
 [![License: MIT + Commons Clause](https://img.shields.io/badge/license-MIT%20%2B%20Commons%20Clause-blue.svg)](LICENSE)
 [![CI](https://github.com/veverke/chatwizard/actions/workflows/ci.yml/badge.svg)](https://github.com/veverke/chatwizard/actions/workflows/ci.yml)
+[![Sponsor Chat Wizard](https://img.shields.io/badge/%E2%9D%A4%EF%B8%8F%20Sponsor-Chat%20Wizard-ea4aaa)](https://github.com/sponsors/veverke)
 
 [User Guide](docs/user-guide.md) · [Changelog](CHANGELOG.md) · [Troubleshooting](docs/user-guide.md#troubleshooting) · [Report an issue](https://github.com/veverke/chatwizard/issues)
 
@@ -56,6 +57,7 @@ More demos: [export to Markdown](images/demos/export-to-markup.gif) · [session 
 - [Known limitations](#known-limitations)
 - [What's new](#whats-new)
 - [Contributing](#contributing)
+- [Support Chat Wizard](#-support-chat-wizard)
 - [License](#license)
 
 ---
@@ -257,6 +259,16 @@ The [Discussions automation](docs/discussions/README.md) explains how the projec
 
 If Chat Wizard saves you time, a ⭐ review takes 30 seconds and genuinely helps:
 [VS Code Marketplace](https://marketplace.visualstudio.com/items?itemName=Veverke.chatwizard&ssr=false#review-details) · [Open VSX](https://open-vsx.org/extension/Veverke/chatwizard) · [User survey](https://forms.gle/Mj4JtMsYLdxQds1R6)
+
+---
+
+## ❤️ Support Chat Wizard
+
+Chat Wizard is built and maintained in the open, and every feature in it started out as somebody's chat history disappearing. If it helps you search, understand and reuse AI-assisted development knowledge, you can support ongoing development:
+
+**[❤️ Sponsor Chat Wizard on GitHub](https://github.com/sponsors/veverke)** — one-off or monthly, cancel whenever you like.
+
+Not in a position to sponsor? A review on the [VS Code Marketplace](https://marketplace.visualstudio.com/items?itemName=Veverke.chatwizard&ssr=false#review-details) or [Open VSX](https://open-vsx.org/extension/Veverke/chatwizard), or a well-written [bug report](https://github.com/veverke/chatwizard/issues), helps just as much.
 
 ---
 

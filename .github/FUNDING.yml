@@ -1,0 +1,10 @@
+# GitHub Sponsors configuration.
+#
+# This is all GitHub needs to render its own "Sponsor" button in the repository
+# header and point it at the maintainer's GitHub Sponsors profile — the first of
+# Chat Wizard's sponsorship entry points. The other three (the README badge, the
+# README *Support Chat Wizard* section and the release-notes footer) and this file
+# are kept honest by `test/unit/sponsorshipVisibility.test.ts`.
+#
+# Docs: https://docs.github.com/repositories/managing-your-repositorys-settings-and-features/customizing-your-repository/displaying-a-sponsor-button-in-your-repository
+github: [veverke]

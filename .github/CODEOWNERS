@@ -1,0 +1,15 @@
+# CODEOWNERS
+#
+# Who GitHub asks for a review when a pull request touches a path. The last
+# matching pattern wins, so a more specific rule added below the catch-all takes
+# over from it — e.g. `/.github/workflows/ @veverke` for the CI surface only.
+#
+# Ownership only takes effect on the default branch (`master`), and only for
+# owners who have write access to the repository. There is no local validation of
+# this file: GitHub reports a syntax problem in the *Files changed* view of the
+# next pull request.
+#
+# Docs: https://docs.github.com/repositories/managing-your-repositorys-settings-and-features/customizing-your-repository/about-code-owners
+
+# Everything in the repository, until a more specific rule says otherwise.
+* @veverke
