@@ -18,7 +18,7 @@ name: discussion-publish
 
 on:
   push:
-    branches: [main]
+    branches: [master]
     paths:
       # The only glob the pipeline watches. An article and its PNG folder share a
       # stem, so the images cannot change without the `.md` changing too.

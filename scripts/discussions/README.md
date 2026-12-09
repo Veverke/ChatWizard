@@ -19,7 +19,7 @@ Design: `github-discussion-generator.md`. Build plan:
 | `npm run discussions:generate` | local (Phase 4) | draft article + screenshots only — never touches git |
 | `npm run discussions:verify` | local | run the E2E gate for one or more scenarios and print the three verdicts (Phase 3) |
 | `npm run discussions:pr` | manual or scheduled workflow (`.github/workflows/discussion-generate.yml`) | full cycle → branch + PR (Phase 5) |
-| `npm run discussions:publish` | on merge to `main` (`.github/workflows/discussion-publish.yml`) | merged article → GitHub Discussion (Phase 6) |
+| `npm run discussions:publish` | on merge to `master` (`.github/workflows/discussion-publish.yml`) | merged article → GitHub Discussion (Phase 6) |
 | `npm run discussions:analytics` | weekly cron (`.github/workflows/discussion-analytics.yml`) | refresh `registry.performance` (Phase 7) |
 | `npm run e2e:discussions` | **CI, every PR** (`ci.yml`) | the end-to-end regression guard: all eight phases, real CLIs, throw-away repository |
 
@@ -300,7 +300,7 @@ warning, never a red build.
 ## What publication does (phase 6)
 
 Merging the PR is the approval, and it is the only trigger: `discussion-publish`
-runs on `push` to `main` filtered to `content/discussions/**.md`, so the workflow
+runs on `push` to `master` filtered to `content/discussions/**.md`, so the workflow
 that creates Discussions cannot be reached any other way.
 
 ```text
@@ -435,7 +435,7 @@ discover (weekly cron)  →  candidate + score        → registry.topics
 generate (manual / after discover, Linux runner)
                         →  E2E gate → screenshots   → article.md + *.png
                         →  branch + PR              → human review
-merge to main           →  publish workflow         → Discussion + registry.published
+merge to master         →  publish workflow         → Discussion + registry.published
 weekly cron             →  analytics workflow       → registry.performance
 ```
 

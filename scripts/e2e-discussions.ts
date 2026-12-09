@@ -743,7 +743,10 @@ async function phaseEight(): Promise<void> {
     await step('the four workflows keep the triggers the plan promised', async () => {
         const config = yaml.load(
             fs.readFileSync(path.join(REPO_ROOT, '.github', 'discussion-bot.yml'), 'utf8'),
-        ) as { schedule: { cron: string } };
+        ) as { schedule: { cron: string }; publishing: { defaultBranch: string } };
+        check(typeof config.publishing.defaultBranch === 'string'
+            && config.publishing.defaultBranch !== '',
+        'the config must name the branch the pipeline publishes from');
 
         const discovery = readWorkflow('discussion-discovery.yml');
         equal('the discovery job is named', discovery.doc.name, 'Discussion Discovery');
@@ -756,8 +759,10 @@ async function phaseEight(): Promise<void> {
 
         const publish = readWorkflow('discussion-publish.yml');
         equal('the publish job is named', publish.doc.name, 'discussion-publish');
-        equal('publication is triggered by a merge to the default branch',
-            publish.doc.on?.push?.branches, ['main']);
+        // The one hand-synced pair that fails *silently* when it drifts: the workflow
+        // would never fire, and every image URL the publisher writes would 404.
+        equal('publication watches the branch the config calls the default',
+            publish.doc.on?.push?.branches, [config.publishing.defaultBranch]);
         equal('publication watches exactly one glob',
             publish.doc.on?.push?.paths, ['content/discussions/**.md']);
 

@@ -50,7 +50,13 @@ approval:
 publishing:
   category: General
   requireE2ETest: true
-  defaultBranch: main
+  # This repository's default branch is `master`, not `main`. Three things read
+  # this value: the PR base branch, the raw-URL base every article's images use,
+  # and — by hand — `discussion-publish.yml`'s `on.push.branches`. A mismatch here
+  # is silent: the publish workflow never fires, and every image in an already
+  # published Discussion 404s. `scripts/e2e-discussions.ts` (phase 8) now asserts
+  # that the workflow watches exactly this branch.
+  defaultBranch: master
 
 screenshots:
   enabled: true
