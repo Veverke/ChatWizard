@@ -24,8 +24,11 @@ import * as assert from 'assert';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
-import { SemanticIndexer, SemanticIndexerVsCodeApi, ModelUnavailableDetails } from '../../src/search/semanticIndexer';
-import { IEmbeddingEngine, ISemanticIndex, SEMANTIC_DIMS, SemanticScope } from '../../src/search/semanticContracts';
+import { SemanticIndexer, SemanticIndexerVsCodeApi, ModelUnavailableDetails, defaultVsCodeApi } from '../../src/search/semanticIndexer';
+import type { IEmbeddingEngine, ISemanticIndex, SemanticScope } from '../../src/search/semanticContracts';
+import { SEMANTIC_DIMS } from '../../src/search/semanticContracts';
+import type { BoundLogger } from '../../src/utils/logger';
+import type * as vscode from 'vscode';
 import { SemanticMessageResult } from '../../src/search/types';
 import { Session, Message } from '../../src/types/index';
 
@@ -115,10 +118,32 @@ class ProgressCapturingApi implements SemanticIndexerVsCodeApi {
     showModelUnavailable(_details: ModelUnavailableDetails): void { /* no-op */ }
 }
 
+/** Captures the log lines the default (silent) indexing-progress path writes. */
+function makeLoggerStub(): BoundLogger & { lines: string[] } {
+    const lines: string[] = [];
+    // The production logger runs `sprintf`; mirror just enough of it here.
+    const render = (msg: string, args: unknown[]): string => {
+        if (args.length === 0) { return msg; }
+        let i = 0;
+        return msg.replace(/%[sdf]/g, () => String(args[i++]));
+    };
+    const log: BoundLogger = {
+        debug(msg, ...args) { lines.push(render(msg, args)); },
+        info(msg, ...args) { lines.push(render(msg, args)); },
+        warn(msg, ...args) { lines.push(render(msg, args)); },
+        error(msg, ...args) { lines.push(render(msg, args)); },
+        withContext() { return log; },
+        getChannel() { return undefined as unknown as vscode.OutputChannel; },
+        setLevel() { /* no-op */ },
+    };
+    return Object.assign(log, { lines });
+}
+
 /** Trivial in-memory index. */
 class MemIndex implements ISemanticIndex {
     entries = new Set<string>();
     get size(): number { return this.entries.size; }
+    get sessionCount(): number { return this.entries.size; }
     has(id: string): boolean { return this.entries.has(id); }
     add(sessionId: string, _role: string, _messageIndex: number, _paragraphIndex: number, _vec: Float32Array): void {
         this.entries.add(sessionId);
@@ -383,5 +408,89 @@ suite('SemanticIndexer — chunked embedding', () => {
         assert.ok(engine.embedBatchCalls.length < 4,
             `Expected fewer embedBatch calls after dispose, got ${engine.embedBatchCalls.length}`);
         indexer.dispose(); // idempotent
+    });
+
+    // ── Session counting scope ────────────────────────────────────────────────
+    // Regression: the progress totals were lifetime counters of
+    // `scheduleSession()` calls, so a workspace of 92 chats that were each
+    // re-queued by a live append was reported as "812 sessions".
+
+    test('progress counts distinct sessions, not every scheduleSession() call', async () => {
+        const engine = new CallCountingEngine();
+        const index = new MemIndex();
+        const api = new ProgressCapturingApi();
+        const storageDir = fs.mkdtempSync(path.join(os.tmpdir(), 'semantic-chunk-test-'));
+        const indexer = new SemanticIndexer(
+            storageDir,
+            () => engine,
+            () => index,
+            api,
+            0, // no debounce
+        );
+        await indexer.initialize();
+
+        // Two chats are all this "workspace" has.
+        indexer.scheduleSession(bareSession('distinct-1', 'first version'));
+        indexer.scheduleSession(bareSession('distinct-2', 'second session'));
+        await new Promise(r => setTimeout(r, 300));
+
+        // Both keep being written to, exactly like a live transcript: each append
+        // re-schedules the same session with a new fingerprint.
+        for (let i = 0; i < 5; i++) {
+            indexer.scheduleSession(bareSession('distinct-1', `first version ${i}`));
+            indexer.scheduleSession(bareSession('distinct-2', `second session ${i}`));
+            await new Promise(r => setTimeout(r, 150));
+        }
+        await new Promise(r => setTimeout(r, 300));
+
+        assert.ok(api.progressReports.length > 0, 'expected progress reports');
+        // 12 scheduleSession() calls over 2 chats must never look like 12 sessions.
+        for (const report of api.progressReports) {
+            assert.ok(report.total <= 2,
+                `total must be distinct sessions, got ${report.total}: ${JSON.stringify(api.progressReports)}`);
+            assert.ok(report.completed <= report.total,
+                `completed (${report.completed}) must never exceed total (${report.total})`);
+        }
+        const last = api.progressReports[api.progressReports.length - 1];
+        assert.strictEqual(last.completed, last.total,
+            `last report should be complete: ${JSON.stringify(last)}`);
+        indexer.dispose();
+    });
+
+    // ── Silent progress (logged, never notified) ──────────────────────────────
+
+    test('default runIndexingProgress logs progress instead of showing a notification', async () => {
+        const logger = makeLoggerStub();
+        const api = defaultVsCodeApi(undefined, logger);
+        const reports: Array<[number, number]> = [];
+        let forwarded = 0;
+
+        await api.runIndexingProgress(async (report) => {
+            // 0 → 100 %, one session at a time: the throttle must keep the log
+            // to roughly one line per 10 %, not one per session.
+            for (let completed = 0; completed <= 100; completed++) {
+                reports.push([completed, 100]);
+                report(completed, 100);
+                forwarded++;
+            }
+        });
+
+        assert.strictEqual(forwarded, reports.length, 'the task must run with a working report()');
+        assert.ok(logger.lines.length > 0, 'progress must be logged');
+        assert.ok(logger.lines.length <= 12,
+            `expected ~one log line per 10 %, got ${logger.lines.length}: ${JSON.stringify(logger.lines)}`);
+        assert.ok(logger.lines[0].includes('0 / 100'), `first line: ${logger.lines[0]}`);
+        assert.ok(logger.lines[logger.lines.length - 1].includes('100 / 100'),
+            `last line: ${logger.lines[logger.lines.length - 1]}`);
+    });
+
+    test('default runIndexingProgress ignores reports with an empty total', async () => {
+        const logger = makeLoggerStub();
+        const api = defaultVsCodeApi(undefined, logger);
+        await api.runIndexingProgress(async (report) => {
+            report(0, 0);
+            report(0, 0);
+        });
+        assert.deepStrictEqual(logger.lines, [], 'nothing to report when no session is queued');
     });
 });

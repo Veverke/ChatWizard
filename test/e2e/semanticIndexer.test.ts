@@ -130,6 +130,11 @@ function makeIndexStub(): ISemanticIndex & {
         get lastSavedPath() { return state.lastSavedPath; },
         get lastLoadedPath() { return state.lastLoadedPath; },
         get size() { return entries.size; },
+        get sessionCount() {
+            const ids = new Set<string>();
+            for (const key of entries.keys()) { ids.add(key.split('::').slice(0, -3).join('::')); }
+            return ids.size;
+        },
         add(sessionId: string, role: 'user' | 'assistant', messageIndex: number, paragraphIndex: number, v: Float32Array) {
             entries.set(`${sessionId}::${role}::${messageIndex}::${paragraphIndex}`, v);
         },
@@ -212,11 +217,19 @@ suite('SemanticIndexer.isReady', () => {
 });
 
 suite('SemanticIndexer.indexedCount', () => {
-    test('reflects index.size', async () => {
+    test('reflects the number of distinct sessions, not vector entries', async () => {
         const { indexer, index } = await makeReadyIndexer();
         assert.strictEqual(indexer.indexedCount, 0);
         index.add('s1', 'user', 0, 0, new Float32Array(SEMANTIC_DIMS));
         assert.strictEqual(indexer.indexedCount, 1);
+        // A second vector for the same chat (an assistant paragraph) must not
+        // look like a second session: `index.size` counts entries.
+        index.add('s1', 'assistant', 1, 0, new Float32Array(SEMANTIC_DIMS));
+        assert.strictEqual(index.size, 2);
+        assert.strictEqual(indexer.indexedCount, 1);
+        index.add('s2', 'user', 0, 0, new Float32Array(SEMANTIC_DIMS));
+        assert.strictEqual(index.size, 3);
+        assert.strictEqual(indexer.indexedCount, 2);
         indexer.dispose();
     });
 });

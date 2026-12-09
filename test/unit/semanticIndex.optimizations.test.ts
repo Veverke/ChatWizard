@@ -56,6 +56,21 @@ suite('SemanticIndex – O(1) session tracking', () => {
         assert.strictEqual(idx.size, 0, `expected 0 after remove, got ${idx.size} (was ${before})`);
     });
 
+    test('sessionCount counts distinct sessions, not vectors', () => {
+        const idx = new SemanticIndex();
+        assert.strictEqual(idx.sessionCount, 0);
+        idx.add('s1', 'user', 0, 0, fakeEmbedding(1));
+        idx.add('s1', 'assistant', 1, 0, fakeEmbedding(2));
+        idx.add('s1', 'assistant', 1, 1, fakeEmbedding(3)); // 3 vectors, 1 chat
+        assert.strictEqual(idx.size, 3);
+        assert.strictEqual(idx.sessionCount, 1);
+        idx.add('s2', 'user', 0, 0, fakeEmbedding(4));
+        assert.strictEqual(idx.sessionCount, 2);
+        idx.remove('s1');
+        assert.strictEqual(idx.size, 1);
+        assert.strictEqual(idx.sessionCount, 1);
+    });
+
     test('_indexedSessions rebuilds after load()', async () => {
         const idx = new SemanticIndex();
         idx.add('session-abc', 'user', 0, 0, fakeEmbedding(3));

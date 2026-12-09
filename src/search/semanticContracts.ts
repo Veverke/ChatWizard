@@ -46,7 +46,16 @@ export interface IEmbeddingEngine {
 
 /** In-memory vector store with binary file persistence */
 export interface ISemanticIndex {
+    /** Number of stored **vectors** (one per title / message / paragraph). */
     readonly size: number;
+    /**
+     * Number of **distinct sessions** holding at least one vector.
+     *
+     * `size` counts entries — a few hundred chats easily reach several thousand
+     * because every assistant paragraph is its own entry — so anything the user
+     * sees ("N sessions indexed", "still indexing 40 / 92") must use this.
+     */
+    readonly sessionCount: number;
     add(sessionId: string, role: 'user' | 'assistant', messageIndex: number, paragraphIndex: number, embedding: Float32Array): void;
     remove(sessionId: string): void;
     has(sessionId: string): boolean;

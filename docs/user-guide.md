@@ -740,6 +740,8 @@ Ctrl+Shift+P → Chat Wizard: Search… → Find Sessions by Topic (Semantic)
 
 Tune sensitivity with `chatwizard.semanticMinScore` (default `0.35`; lower = more results, higher = stricter). Use `chatwizard.semanticIndexMaxAgeDays` (default `365`) to keep very old sessions out of the embedding index only.
 
+**Indexing runs in the background and is silent.** Progress is written to the **Chat Wizard** output channel (`Building vector embeddings — 40 / 92 sessions embedded (43%).`), never as a notification. The `x / y` counts are **distinct sessions from the current workspace**, not indexing passes: a chat that keeps growing while you work is re-embedded incrementally without ever counting twice.
+
 **Model controls:**
 - `Chat Wizard: Configure AI Model Source…` — pick a local folder or a mirror host.
 - `Chat Wizard: Retry Loading the AI Model` — retry after fixing the network.

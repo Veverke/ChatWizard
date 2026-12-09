@@ -63,6 +63,11 @@ export class SemanticIndex implements ISemanticIndex {
         return this._store.size;
     }
 
+    /** Number of distinct sessions holding at least one vector. */
+    get sessionCount(): number {
+        return this._indexedSessions.size;
+    }
+
     // ── CRUD ───────────────────────────────────────────────────────────────
 
     add(sessionId: string, role: 'user' | 'assistant', messageIndex: number, paragraphIndex: number, embedding: Float32Array): void {
