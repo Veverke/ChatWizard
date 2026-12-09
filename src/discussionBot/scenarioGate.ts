@@ -461,15 +461,89 @@ export const MAX_FAILURE_EXCERPT_CHARS = 600;
 const FAILURE_BLOCK = /^\s*\d+\)\s/;
 
 /**
+ * Lines that belong to the workbench, not to the failure.
+ *
+ * The first `discussion-generate` run reported a missing bundle as
+ *
+ *     …ehub' wants API proposal 'timeline' but that proposal DOES NOT EXIST…
+ *
+ * The sentence that mattered (`Cannot find module …/dist/extension.js`) was
+ * printed hundreds of lines earlier, so the tail of the log — everything except
+ * the reason — became the reason. The shouty line is VS Code talking about
+ * itself, and it is worth naming its source: `product.json#extensionEnabledApiProposals`
+ * still grants the already-finalized `timeline` proposal to `GitHub.remotehub`
+ * (hence the truncated `ehub`), which the workbench logs as an *error* on every
+ * run of this gate and which means nothing about this repository. The rest of the
+ * list is the same species: Electron deprecation warnings, a profile manifest the
+ * runner cannot rewrite, and the reporter's own "N tests failed." epilogue.
+ *
+ * A line matching any of these is ineligible to be the reason, so a useless
+ * sentence can never outrank the one that names what broke.
+ */
+const WORKBENCH_NOISE: readonly RegExp[] = [
+    /wants API proposal '[^']*' but that proposal DOES NOT EXIST/,
+    /Failed to create default profile extensions manifest/,
+    /already exists when overwrite flag is not set/,
+    /DeprecationWarning|\[DEP\d{4}\]/,
+    /--trace-deprecation/,
+    /Extension host test runner error/i,
+    /^\s*\d+ tests? failed\.?$/i,
+    /^\s*\[main \d{4}-\d{2}-\d{2}T/,
+];
+
+/** True when a line describes the workbench rather than the failure. */
+export function isWorkbenchNoise(line: string): boolean {
+    return WORKBENCH_NOISE.some((pattern) => pattern.test(line));
+}
+
+/**
+ * The same log without the lines a workbench prints about itself.
+ *
+ * Used for the last-resort tails (`timedOut` and a run with no reportable
+ * failure), which is where the noise otherwise surfaces: dropping it can only
+ * move earlier, real lines into view.
+ */
+export function withoutWorkbenchNoise(text: string): string {
+    return text
+        .split(/\r?\n/)
+        .filter((line) => !isWorkbenchNoise(line))
+        .join('\n');
+}
+
+/**
+ * Lines that name a cause worth reporting verbatim.
+ *
+ * Ordered the way a human reads a failed activation: a module that is not there,
+ * then an extension VS Code refused to activate, then an extension host that went
+ * away — and only then a plain assertion or a timeout.
+ */
+const FAILURE_SIGNALS: readonly RegExp[] = [
+    /Cannot find module/,
+    /Activating extension .* failed/i,
+    /Extension host .*(?:terminated|crash|disconnect)/i,
+    /AssertionError/,
+    /Timeout of \d+ ms exceeded/,
+    /\bError:\s/,
+];
+
+/** Trims an excerpt to the reason budget, marking the cut. */
+function capped(excerpt: string, limit: number): string | undefined {
+    if (excerpt === '') { return undefined; }
+    return excerpt.length > limit ? `${excerpt.slice(0, limit - 1)}…` : excerpt;
+}
+
+/**
  * The part of a failed run's output that actually says what broke.
  *
- * A failing scenario prints thousands of lines *after* the assertion: Electron
- * deprecation warnings, the agent host, an unresponsive-extension-host warning,
- * `1 test failed.`. The tail of that log therefore contains everything except the
- * reason, which is exactly how the first `discussion-generate` run reported a
- * missing bundle as "…ehub' wants API proposal 'timeline'…". Mocha's numbered
- * failure block is the part a human needs, so it wins over the noise; when there is
- * none (a crash before the runner started) the caller's tail is still the answer.
+ * A failing scenario prints thousands of lines, and only two kinds of line are
+ * worth a reviewer's attention:
+ *
+ * 1. Mocha's numbered failure block — which test, which assertion. When it exists
+ *    it wins outright, because it is the most specific thing in the log.
+ * 2. When there is no block (the run died before mocha could report: a missing
+ *    bundle, an extension host that never came up), the first line that names a
+ *    cause. Left to its tail this log said `…ehub' wants API proposal 'timeline'…`
+ *    about a *missing* `dist/extension.js` — the reason the noise list exists.
  *
  * Pure and length-capped, so a scenario that prints a 10 MB stack cannot flood the
  * PR body.
@@ -484,21 +558,27 @@ export function failureExcerpt(
     for (let index = 0; index < lines.length; index++) {
         if (FAILURE_BLOCK.test(lines[index])) { start = index; }
     }
-    if (start === -1) {
-        start = lines.findIndex((line) => /(AssertionError|Error:|Timeout of)/.test(line));
+
+    if (start !== -1) {
+        // Prefix, not tail: the interesting part is the start of the report (which
+        // test, which assertion), and only the stack trace after it is disposable.
+        return capped(
+            lines
+                .slice(start)
+                .map((line) => line.trim())
+                .filter((line) => line !== '')
+                .join(' | '),
+            limit,
+        );
     }
-    if (start === -1) { return undefined; }
 
-    // Prefix, not tail: the interesting part is the start of the report (which
-    // test, which assertion), and only the stack trace after it is disposable.
-    const excerpt = lines
-        .slice(start)
-        .map((line) => line.trim())
-        .filter((line) => line !== '')
-        .join(' | ');
-    if (excerpt === '') { return undefined; }
+    // No report to anchor on: take the cause, never the tail. A single line, because
+    // the lines around it are the workbench's own logging.
+    const cause = lines.find((line) => !isWorkbenchNoise(line)
+        && FAILURE_SIGNALS.some((pattern) => pattern.test(line)));
+    if (cause === undefined) { return undefined; }
 
-    return excerpt.length > limit ? `${excerpt.slice(0, limit - 1)}…` : excerpt;
+    return capped(cause.trim(), limit);
 }
 
 /**
@@ -619,7 +699,9 @@ export async function runScenario(
             );
         }
         if (outcome.timedOut) {
-            const tail = tailOf(outcome.stderr);
+            // Filtered like every other reason: the tail of a timed-out run is the
+            // workbench's own chatter, not the scenario's.
+            const tail = tailOf(withoutWorkbenchNoise(outcome.stderr));
             return verdict(
                 'failed',
                 `the scenario did not finish within ${timeoutMs} ms and was killed`
@@ -628,11 +710,13 @@ export async function runScenario(
             );
         }
         if (outcome.code !== 0) {
-            // The assertion first (mocha's block), the workbench's own noise only as
-            // a fallback: a tail of Electron warnings names everything but the reason.
+            // The report first, then the cause of a run that died before reporting;
+            // the workbench's own noise only as a last resort, and even then without
+            // the lines it prints about itself.
             const detail = failureExcerpt(outcome.stdout)
                 ?? failureExcerpt(outcome.stderr)
-                ?? (tailOf(outcome.stderr) || tailOf(outcome.stdout));
+                ?? (tailOf(withoutWorkbenchNoise(outcome.stderr))
+                    || tailOf(withoutWorkbenchNoise(outcome.stdout)));
             return verdict(
                 'failed',
                 `the scenario exited with code ${String(outcome.code)}`

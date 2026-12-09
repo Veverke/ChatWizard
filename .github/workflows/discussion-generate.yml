@@ -4,6 +4,20 @@ name: discussion-generate (non-failing)
 # branch and open (or update) one pull request. The PR is the human approval
 # gate — nothing is published from here.
 #
+# What a run actually produces, because the artifact is easy to mistake for the
+# deliverable:
+#
+#   exit 0, `dry_run` checked   → `content/discussions/**` in the
+#                                 `discussion-draft` artifact. **No branch, no
+#                                 PR**: `--dry-run` stops before the first git
+#                                 command (`scripts/discussions/pr.ts`).
+#   exit 0, `dry_run` unchecked → one branch + one pull request, plus the same
+#                                 artifact for a reviewer who cannot see the diff.
+#   exit 3 / 4 (neutral)        → the artifact, when a draft was written at all.
+#
+# Every run uploads that artifact (`if: always()`), which is why a zip appears
+# even when nothing was pushed.
+#
 # Deliberately **manual only** (`workflow_dispatch`). The discovery workflow is
 # the only scheduled job until the catalog and the scenarios are trusted; see the
 # work plan's Phase 8 "Scheduled cadence" task, which reviews this after ~6

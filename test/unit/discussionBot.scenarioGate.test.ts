@@ -45,6 +45,7 @@ import {
     scenarioMapping,
     scenarioSpecPath,
     verifyAll,
+    withoutWorkbenchNoise,
     writeGateConfig,
 } from '../../src/discussionBot/scenarioGate';
 import { ScreenCaptureError, XVFB_SCREEN, spawnCommand } from '../../src/discussionBot/screenCapture';
@@ -578,6 +579,46 @@ suite('discussionBot/scenarioGate — runScenario', () => {
         assert.ok(result.error?.includes('npm ci'), result.error);
     });
 
+    test('a failed run whose log is all noise reports the exit code alone', async () => {
+        const root = tempDir('noise-only');
+        const mapping = seedScenario(root, 'demo');
+
+        const result = await runScenario(mapping, {
+            rootDir: root,
+            run: fakeRunner({
+                code: 1,
+                stderr: [
+                    "Extension 'GitHub.remotehub' wants API proposal 'timeline' but that proposal DOES NOT EXIST.",
+                    '(node:3659) [DEP0169] DeprecationWarning: `url.parse()` behavior is not standardized',
+                    '1 test failed.',
+                ].join('\n'),
+            }),
+        });
+
+        assert.strictEqual(result.status, 'failed');
+        // No cause to report and nothing worth quoting: an honest short reason beats
+        // a confident wrong one (the bug this rule exists for).
+        assert.strictEqual(result.error, 'the scenario exited with code 1', result.error);
+    });
+
+    test('a timed-out run loses the workbench noise from its tail', async () => {
+        const root = tempDir('noise-timeout');
+        const mapping = seedScenario(root, 'demo');
+
+        const result = await runScenario(mapping, {
+            rootDir: root,
+            run: fakeRunner({
+                code: null,
+                timedOut: true,
+                stderr: ['Extension host test runner error 1 test failed.', 'xvfb-run: not found'].join('\n'),
+            }),
+        });
+
+        assert.strictEqual(result.status, 'failed');
+        assert.ok(result.error?.includes('xvfb-run: not found'), result.error);
+        assert.ok(!result.error?.includes('Extension host test runner error'), result.error);
+    });
+
     test('a runner that throws is a verdict, not a crash', async () => {
         const root = tempDir('throws');
         const mapping = seedScenario(root, 'demo');
@@ -756,6 +797,52 @@ suite('discussionBot/scenarioGate — failureExcerpt', () => {
     test('a log with no failure text has no excerpt, so the caller keeps the tail', () => {
         assert.strictEqual(failureExcerpt('all quiet\nnothing to see'), undefined);
         assert.strictEqual(failureExcerpt(''), undefined);
+    });
+
+    test('a run that died at startup reports its cause, never the workbench noise', () => {
+        // The soup the first `discussion-generate` gate printed *after* the sentence
+        // that mattered: VS Code is upset about a proposal it finalized, about a
+        // profile manifest it cannot rewrite, and about Electron's `url.parse()`.
+        const text = [
+            "Error: Activating extension 'Veverke.chatwizard' failed: Cannot find module",
+            "    '/home/runner/work/ChatWizard/ChatWizard/dist/extension.js'",
+            "Extension 'GitHub.remotehub' wants API proposal 'timeline' but that proposal DOES NOT EXIST. Likely, the proposal has been finalized (check 'vscode.d.ts') or was abandoned.",
+            'Failed to create default profile extensions manifest in extensions installation folder.',
+            "Unable to create file 'vscode-userdata:…/extensions.json' that already exists when overwrite flag is not set",
+            '(node:3659) [DEP0169] DeprecationWarning: `url.parse()` behavior is not standardized',
+            '1 test failed.',
+            'Extension host test runner error 1 test failed.',
+        ].join('\n');
+
+        const excerpt = failureExcerpt(text);
+
+        assert.ok(excerpt !== undefined, 'the missing module must be reported');
+        assert.ok(excerpt.includes('Cannot find module'), excerpt);
+        assert.ok(!excerpt.includes('API proposal'), excerpt);
+        assert.ok(!excerpt.includes('DEP0169'), excerpt);
+    });
+
+    test('a run whose whole log is workbench noise has no excerpt at all', () => {
+        const text = [
+            "Extension 'GitHub.remotehub' wants API proposal 'timeline' but that proposal DOES NOT EXIST.",
+            '(node:3659) [DEP0169] DeprecationWarning: `url.parse()` behavior is not standardized',
+            '1 test failed.',
+            'Extension host test runner error 1 test failed.',
+        ].join('\n');
+
+        assert.strictEqual(failureExcerpt(text), undefined);
+    });
+
+    test('the noise filter keeps every line that is not about the workbench', () => {
+        const text = [
+            'all quiet',
+            '1 test failed.',
+            'Extension host test runner error 1 test failed.',
+            'DeprecationWarning: something old',
+            'spawn ENOENT',
+        ].join('\n');
+
+        assert.strictEqual(withoutWorkbenchNoise(text), ['all quiet', 'spawn ENOENT'].join('\n'));
     });
 
     test('a huge stack trace cannot flood the reason', () => {
