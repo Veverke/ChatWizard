@@ -6,6 +6,7 @@ import { parseCopilotSession } from '../parsers/copilot';
 import {
     parseCopilotAgentSession,
     readCopilotAgentSourceTitle,
+    readCopilotAgentWorkspaceMeta,
 } from '../parsers/copilotAgent';
 import {
     getCopilotAgentHostDbPaths,
@@ -29,7 +30,7 @@ import {
 import { Session, SessionSource } from '../types/index';
 import { resolveClaudeProjectsPath, resolveClineStoragePath, resolveRooCodeStoragePath, resolveCursorStoragePath, resolveWindsurfStoragePath, resolveAntigravityBrainPath } from './configPaths';
 import { WorkspaceScopeManager } from './workspaceScope';
-import { filterSessionsByWorkspaceScope, isSessionInScope } from './sessionScopeFilter';
+import { filterSessionsByWorkspaceScope, isPathInScope, isSessionInScope } from './sessionScopeFilter';
 import { getSharedChannel } from '../utils/logger';
 import {
     discoverClineTasksAsync,
@@ -75,6 +76,20 @@ export class ChatWizardWatcher implements vscode.Disposable {
     private _agentHostDbTimer: ReturnType<typeof setTimeout> | undefined;
     /** Fingerprints of already-logged parse warnings — suppresses duplicate noise from live updates. */
     private _loggedParseWarnings = new Set<string>();
+    /**
+     * Fingerprints of already-reported out-of-scope sessions — suppresses the
+     * identical `[live] skipped out-of-scope …` line that every write to a live
+     * chat of *another* workspace would otherwise re-emit.
+     *
+     * The machine-global stores (Cline 4.x `~/.cline/data/sessions`, Copilot
+     * agent-host `~/.copilot/session-state`) are written while a chat runs — one
+     * append per agent turn — and every VS Code window watches them, so a single
+     * running out-of-scope chat produced thousands of identical log lines. The
+     * skip itself still happens on every event (the session must be kept out of
+     * the index); only the log line is reported once per session and scope.
+     * Cleared on `dispose()` so a scope change reports the situation again.
+     */
+    private _loggedOutOfScope = new Set<string>();
     /** Optional live session tracker — fed by every live (non-batch) upsert. */
     private _liveTracker: LiveSessionTracker | undefined;
     /** Feature 24: Optional cache manager for incremental parsing. */
@@ -556,6 +571,9 @@ this.index.remove(taskId);
         this._nodeWatchers = [];
         for (const t of this._nodeDebounceMap.values()) { clearTimeout(t); }
         this._nodeDebounceMap.clear();
+        // A new scope generation (restart / workspace switch) must be able to
+        // report the out-of-scope sessions again.
+        this._loggedOutOfScope.clear();
         if (this._agentHostDbTimer) {
             clearTimeout(this._agentHostDbTimer);
             this._agentHostDbTimer = undefined;
@@ -2130,12 +2148,23 @@ this.index.remove(taskId);
     /**
      * Drops an out-of-scope session from the index (it may have been indexed
      * before a scope change or by an older build) and records the reason.
+     *
+     * The drop happens on every call — a live chat of another workspace is
+     * re-delivered on each write — but the log line is emitted only once per
+     * (label, session, workspace): see `_loggedOutOfScope`.
      */
-    private _skipOutOfScope(session: Session, label: string): void {
+    private _skipOutOfScope(
+        session: Pick<Session, 'id' | 'workspaceId' | 'workspacePath'>,
+        label: string
+    ): void {
         this.index.remove(session.id);
+        const workspace = session.workspacePath ?? session.workspaceId;
+        const key = `${label}:${session.id}:${workspace}`;
+        if (this._loggedOutOfScope.has(key)) { return; }
+        this._loggedOutOfScope.add(key);
         this.channel.appendLine(
             `[live] skipped out-of-scope ${label} session ${session.id} ` +
-            `(workspace: ${session.workspacePath ?? session.workspaceId})`
+            `(workspace: ${workspace})`
         );
     }
 
@@ -2209,6 +2238,25 @@ this.index.remove(taskId);
 
     private onCopilotAgentSessionDirChanged(sessionDir: string): void {
         const sessionId = path.basename(sessionDir);
+        // Scope pre-check before the transcript is read.
+        //
+        // `~/.copilot/session-state` is machine-global, so a chat running in
+        // *another* window re-triggers this handler on every append, and its
+        // `events.jsonl` can be tens of megabytes (the parser reads up to 50 MB
+        // of it). The ~300-byte `workspace.yaml` already carries the `cwd` the
+        // parser resolves `workspacePath` from, so an out-of-scope chat is
+        // dropped without touching the transcript at all. Falls through to the
+        // full parse whenever the yaml does not declare a path (the parser then
+        // falls back to the transcript's `session.start` context).
+        const declared = readCopilotAgentWorkspaceMeta(sessionDir);
+        const declaredPath = declared['cwd'] || declared['git_root'];
+        if (declaredPath && !isPathInScope(declaredPath, this.scopeManager.getEffectivePaths())) {
+            this._skipOutOfScope(
+                { id: sessionId, workspaceId: 'copilot-agent', workspacePath: declaredPath },
+                'copilot agent'
+            );
+            return;
+        }
         const result = parseCopilotAgentSession(sessionDir);
         if (result.errors.length > 0) {
             this.channel.appendLine(`[warn] Copilot agent session parse errors in ${sessionDir}: ${result.errors.join('; ')}`);

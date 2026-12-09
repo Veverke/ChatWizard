@@ -450,6 +450,22 @@ suite('Live scope — Copilot agent-host', () => {
         );
     });
 
+    test('reports the skip once, however often the out-of-scope chat is written to', () => {
+        const dir = writeCopilotAgentSession(path.join(root, 'session-state'), 'agent-noisy', chatwizard);
+        const h = makeHarness([selling], ['hash-selling']);
+        // A *running* chat of another workspace re-delivers the same session
+        // directory on every append (the store is machine-global), which used to
+        // flood the output channel with the identical skip line.
+        callPrivate(h.watcher, 'onCopilotAgentSessionDirChanged', dir);
+        callPrivate(h.watcher, 'onCopilotAgentSessionDirChanged', dir);
+        callPrivate(h.watcher, 'onCopilotAgentSessionDirChanged', dir);
+        assert.strictEqual(h.index.size, 0, h.lines.join('\n'));
+        const skipLines = h.lines.filter(
+            l => l.includes('skipped out-of-scope') && l.includes('agent-noisy')
+        );
+        assert.strictEqual(skipLines.length, 1, h.lines.join('\n'));
+    });
+
     test('removes a stale out-of-scope agent chat that is already indexed', () => {
         const id = 'agent-stale';
         const dir = writeCopilotAgentSession(path.join(root, 'session-state'), id, chatwizard);
