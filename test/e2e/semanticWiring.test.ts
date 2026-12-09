@@ -77,6 +77,11 @@ function makeIndexStub(): ISemanticIndex & { addCalls: IndexAddCall[] } {
     return {
         addCalls,
         get size() { return entries.size; },
+        get sessionCount() {
+            const ids = new Set<string>();
+            for (const key of entries.keys()) { ids.add(key.split('::').slice(0, -3).join('::')); }
+            return ids.size;
+        },
         add(sessionId: string, role: 'user' | 'assistant', messageIndex: number, paragraphIndex: number, embedding: Float32Array) {
             addCalls.push({ sessionId, role, messageIndex, paragraphIndex });
             entries.set(`${sessionId}::${role}::${messageIndex}::${paragraphIndex}`, embedding);

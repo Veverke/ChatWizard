@@ -786,7 +786,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
                 context.globalStorageUri.fsPath, // model cache dir (shared across workspaces)
                 (cacheDir) => new EmbeddingEngine(cacheDir, undefined, semanticLog),
                 () => new SemanticIndex(),
-                defaultVsCodeApi(context.globalState),
+                defaultVsCodeApi(context.globalState, semanticLog),
                 undefined, /* queueStartDebounceMs */
                 semanticLog,
                 semanticEmbeddingsUri.fsPath, // embeddings file (per-workspace)

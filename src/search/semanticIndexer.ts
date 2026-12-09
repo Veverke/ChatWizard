@@ -60,6 +60,12 @@ const EMBED_CHUNK_SIZE = 30;
 const YIELD_INTERVAL = 1;
 /** Max time to wait for embedBatch() before falling back to zero-vectors. */
 const EMBED_TIMEOUT_MS = 30_000;
+/**
+ * Minimum time between two "building vector embeddings" log lines during a run.
+ * Progress is logged, never notified — this keeps a long run from flooding the
+ * Chat Wizard channel (a 10 % step is logged immediately, anything finer waits).
+ */
+const PROGRESS_LOG_INTERVAL_MS = 30_000;
 
 /**
  * Details handed to the UI when the AI model cannot be loaded.
@@ -96,8 +102,17 @@ export interface SemanticIndexerVsCodeApi {
      */
     loadModelWithProgress(task: (report: (msg: string) => void) => Promise<void>): Promise<void>;
     /**
-     * Run the embedding-queue task wrapped in a visible progress indicator.
-     * `report(completed, total)` is called after each session finishes.
+     * Run the embedding-queue task.
+     *
+     * There is deliberately **no** progress notification: indexing is background
+     * work the user cannot act on, and its counts move whenever a chat is written
+     * to. The default implementation writes throttled progress lines to the Chat
+     * Wizard output channel instead.
+     *
+     * `report(completed, total)` is called after each chunk, with the number of
+     * **distinct** sessions finished / queued in the current run — never the
+     * number of `scheduleSession()` calls (a live chat is re-queued on every
+     * append).
      */
     runIndexingProgress(task: (report: (completed: number, total: number) => void) => Promise<void>): Promise<void>;
     /**
@@ -128,7 +143,7 @@ export interface SemanticGlobalState {
 /** globalState key holding the one-time model-download consent. */
 export const SEMANTIC_CONSENT_KEY = 'chatwizard.semanticConsentGiven';
 
-export function defaultVsCodeApi(globalState?: SemanticGlobalState): SemanticIndexerVsCodeApi {
+export function defaultVsCodeApi(globalState?: SemanticGlobalState, log?: BoundLogger): SemanticIndexerVsCodeApi {
     return {
         async showConsentDialog(): Promise<boolean> {
             const choice = await vscode.window.showInformationMessage(
@@ -160,24 +175,38 @@ export function defaultVsCodeApi(globalState?: SemanticGlobalState): SemanticInd
             );
         },
         async runIndexingProgress(task: (report: (completed: number, total: number) => void) => Promise<void>): Promise<void> {
-            await vscode.window.withProgress(
-                { location: vscode.ProgressLocation.Notification, title: 'Chat Wizard: building vector embeddings for semantic search…', cancellable: false },
-                async (progress) => {
-                    // Determinate (increment) mode with live count text.
-                    // NOTE: If the total grows mid-run (archive restore adds sessions after
-                    // the first batch starts), the increment will be small or zero, but the
-                    // bar will NOT go backwards — it simply pauses until the next batch.
-                    // This is significantly better than an indeterminate spinner.
-                    let lastPct = 0;
-                    await task((completed, total) => {
-                        if (total === 0) { return; }
-                        const pct = Math.round((completed / total) * 100);
-                        const increment = Math.max(0, pct - lastPct);
-                        lastPct = pct;
-                        progress.report({ increment, message: `${completed} / ${total} sessions` });
-                    });
-                },
-            );
+            // Silent by design — logged, never notified.
+            //
+            // This used to be a `ProgressLocation.Notification` progress bar. It
+            // was noise: it appeared on activation, its numbers move whenever a
+            // chat is written to, and the user cannot act on it. The counts it
+            // showed were also lifetime counters (`scheduleSession()` calls), so a
+            // 92-chat workspace was reported as "812 sessions". Progress now goes
+            // to the Chat Wizard channel, throttled, over distinct sessions.
+            const logger = log ?? createLogger().withContext('SemanticIndexer');
+            let lastLoggedPct = -1;
+            let lastLoggedAt = 0;
+            await task((completed, total) => {
+                if (total === 0) { return; }
+                const pct = Math.round((completed / total) * 100);
+                const now = Date.now();
+                const first = lastLoggedPct < 0;
+                const done = completed >= total;
+                // First report, every 10 % step, completion — plus one line every
+                // PROGRESS_LOG_INTERVAL_MS so a stalled run is still visible.
+                if (!first && !done && pct - lastLoggedPct < 10 && now - lastLoggedAt < PROGRESS_LOG_INTERVAL_MS) {
+                    return;
+                }
+                lastLoggedPct = pct;
+                lastLoggedAt = now;
+                logger.info(
+                    'Building vector embeddings — %d / %d session%s embedded (%d%%).',
+                    completed,
+                    total,
+                    total === 1 ? '' : 's',
+                    pct,
+                );
+            });
         },
         markModelDownloaded(storagePath: string): void {
             // Always write the sentinel file synchronously — this is the reliable
@@ -288,8 +317,18 @@ export class SemanticIndexer implements ISemanticIndexer {
     // Embedding queue
     private _queue: QueueEntry[] = [];
     private _queueRunning = false;
-    private _totalSessionsQueued = 0;
-    private _totalSessionsCompleted = 0;
+    /**
+     * Distinct sessions queued for / finished by the **current** run.
+     *
+     * Sets, not counters, on purpose. `scheduleSession()` is called again for
+     * every live append, so one chat is re-queued many times while it is being
+     * written to (and its stale queued work is replaced). Lifetime counters
+     * therefore reported "812 sessions" for a 92-chat workspace — the number
+     * grew with activity, not with the workspace. Both sets are reset at the
+     * start of every run and never count a session twice.
+     */
+    private _runSessionsQueued = new Set<string>();
+    private _runSessionsCompleted = new Set<string>();
     /** Remaining queue entries per session; deleted when the session reaches 0. */
     private _pendingBySession = new Map<string, number>();
     /** Fingerprint for each session currently queued, used to replace stale queued work. */
@@ -371,8 +410,17 @@ export class SemanticIndexer implements ISemanticIndexer {
         return this._isReady;
     }
 
+    /**
+     * Number of sessions holding at least one vector.
+     *
+     * Deliberately the index's distinct-session count, not `index.size`: the
+     * latter counts vectors (one per title / message / paragraph — several
+     * thousand for a few hundred chats), while every consumer of this getter is
+     * talking about chats: the semantic search panel's "still indexing 40 / 92",
+     * the MCP `serverInfo` line ("N sessions indexed") and the startup log.
+     */
     get indexedCount(): number {
-        return this.index.size;
+        return this.index.sessionCount;
     }
 
     get isIndexing(): boolean {
@@ -680,7 +728,7 @@ export class SemanticIndexer implements ISemanticIndexer {
             return;
         }
 
-        this._totalSessionsQueued++;
+        this._runSessionsQueued.add(session.id);
         this._pendingBySession.set(session.id, added);
         this._pendingFingerprints.set(session.id, fingerprint);
 
@@ -925,7 +973,7 @@ export class SemanticIndexer implements ISemanticIndexer {
         this._stallTimer = setTimeout(() => {
             const elapsed = Date.now() - this._lastProgressTs;
             if (elapsed >= 120_000 && this._queueRunning && !this._disposed) {
-                this.log.warn('PROGRESS STALL — no progress for %dms (queue: %d entries, %d queued, %d completed)', elapsed, this._queue.length, this._totalSessionsQueued, this._totalSessionsCompleted);
+                this.log.warn('PROGRESS STALL — no progress for %dms (queue: %d entries, %d queued, %d completed)', elapsed, this._queue.length, this._runSessionsQueued.size, this._runSessionsCompleted.size);
                 // Reset the watchdog for another cycle
                 this._startStallWatchdog();
             }
@@ -948,7 +996,7 @@ export class SemanticIndexer implements ISemanticIndexer {
             // call will retry (with its 1.5s debounce).  If this is the initial bulk
             // batch, scheduleSession won't be called again until the next startup,
             // so schedule a retry with backoff.
-            const delay = this._totalSessionsQueued > 0 ? LOCK_RETRY_MAX_MS : 15_000;
+            const delay = this._pendingBySession.size > 0 ? LOCK_RETRY_MAX_MS : 15_000;
             this._lockRetryTimer = setTimeout(() => {
                 this._lockRetryTimer = undefined;
                 if (!this._disposed && this._queue.length > 0 && !this._queueRunning) {
@@ -964,6 +1012,11 @@ export class SemanticIndexer implements ISemanticIndexer {
         }
 
         this._queueRunning = true;
+        // Report progress over the distinct sessions of *this* run: seed the
+        // queued set from the remaining pending work (sessions arriving mid-run
+        // add themselves in scheduleSession()) and start with nothing completed.
+        this._runSessionsQueued = new Set(this._pendingBySession.keys());
+        this._runSessionsCompleted = new Set();
         this._startStallWatchdog();
 
         this.log.info('Queue started — %d entries across %d sessions', this._queue.length, this._pendingBySession.size);
@@ -1009,7 +1062,7 @@ export class SemanticIndexer implements ISemanticIndexer {
                             if (fingerprint !== undefined) {
                                 this._sessionFingerprints.set(sid, fingerprint);
                             }
-                            this._totalSessionsCompleted++;
+                            this._runSessionsCompleted.add(sid);
                         } else {
                             this._pendingBySession.set(sid, updated);
                         }
@@ -1029,7 +1082,7 @@ export class SemanticIndexer implements ISemanticIndexer {
                 this._lastProgressTs = Date.now();
 
                 // Report progress
-                report(this._totalSessionsCompleted, this._totalSessionsQueued);
+                report(this._runSessionsCompleted.size, this._runSessionsQueued.size);
 
                 // Yield to the event loop every YIELD_INTERVAL chunks so VS Code stays
                 // responsive during indexing. With YIELD_INTERVAL=1, we yield after every chunk
@@ -1056,10 +1109,15 @@ export class SemanticIndexer implements ISemanticIndexer {
         // Release the global lock so another instance can start building.
         this._releaseBulkLock();
 
-        this.log.info('Queue finished — %d sessions completed out of %d queued', this._totalSessionsCompleted, this._totalSessionsQueued);
+        this.log.info(
+            'Queue finished — %d session%s completed out of %d queued in this run',
+            this._runSessionsCompleted.size,
+            this._runSessionsCompleted.size === 1 ? '' : 's',
+            this._runSessionsQueued.size,
+        );
 
         // If more sessions were added while we were wrapping up, schedule a new queue
-        // run via the debounce timer so it shows a single fresh progress bar.
+        // run via the debounce timer so the counters (and log lines) start fresh.
         if (!this._disposed && this._queue.length > 0) {
             this.log.debug('Queue re-trigger — %d entries remaining', this._queue.length);
             this._queueStartTimer = setTimeout(() => {
@@ -1071,7 +1129,7 @@ export class SemanticIndexer implements ISemanticIndexer {
             return;
         }
 
-        if (!this._disposed && this._totalSessionsCompleted > 0) {
+        if (!this._disposed && this._runSessionsCompleted.size > 0) {
             if (this._indexingCompleteTimer !== undefined) {
                 clearTimeout(this._indexingCompleteTimer);
             }
@@ -1079,10 +1137,14 @@ export class SemanticIndexer implements ISemanticIndexer {
                 this._indexingCompleteTimer = undefined;
                 if (!this._disposed) {
                     // Silent by design: indexing completion is logged, never notified.
+                    // The count is the number of sessions that actually *hold*
+                    // embeddings (one fingerprint each) — not this run's work, and not
+                    // the number of scheduleSession() calls.
                     this.log.info(
-                        'Semantic search ready — %d session%s have vector embeddings',
-                        this._totalSessionsCompleted,
-                        this._totalSessionsCompleted === 1 ? '' : 's',
+                        'Semantic search ready — %d session%s have vector embeddings (%d embedded in this run).',
+                        this._sessionFingerprints.size,
+                        this._sessionFingerprints.size === 1 ? '' : 's',
+                        this._runSessionsCompleted.size,
                     );
                 }
             }, 5_000);
