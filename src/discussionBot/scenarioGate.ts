@@ -335,6 +335,16 @@ export interface ScenarioGateOptions extends ScenarioRunOptions {
     mochaTimeoutMs?: number;
     /** Streams every output line, so a CLI can show progress. */
     onLine?: (stream: 'stdout' | 'stderr', line: string) => void;
+    /**
+     * `@vscode/test-cli`'s entry script; defaults to the installed package (see
+     * {@link buildRunCommand}).
+     *
+     * Present so the pipeline end-to-end suite (`scripts/e2e-discussions.ts`) can
+     * exercise this gate — generated config, real child process, real PNG
+     * collection, real verdict mapping — without booting VS Code. The production
+     * CLIs leave it unset, so nothing about a normal run changes.
+     */
+    cliPath?: string;
 }
 
 /** PNG files in a directory, absolute and sorted by name. */
@@ -482,6 +492,7 @@ export async function runScenario(
         const command = buildRunCommand({
             configPath,
             ...(options.platform === undefined ? {} : { platform: options.platform }),
+            ...(options.cliPath === undefined ? {} : { cliPath: options.cliPath }),
         });
 
         const outcome = await run(command, {

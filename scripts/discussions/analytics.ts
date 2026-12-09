@@ -53,7 +53,7 @@ import { GitHubError, createClient } from '../../src/discussionBot/githubClient'
 import { REPOSITORY_ENV, TOKEN_ENV } from '../../src/discussionBot/prPublisher';
 import { loadRegistry, saveRegistry } from '../../src/discussionBot/registry';
 import type { PerformanceEntry, Registry } from '../../src/discussionBot/types';
-import { globalFetch, resolveRepository } from './host';
+import { globalFetch, resolveEndpoints, resolveRepository } from './host';
 
 interface AnalyticsOptions {
     rootDir: string;
@@ -233,6 +233,7 @@ async function main(): Promise<number> {
         token,
         owner: repository.owner,
         repo: repository.repo,
+        endpoint: resolveEndpoints().graphqlUrl,
         fetchImpl: globalFetch(),
     });
 

@@ -68,7 +68,7 @@ import {
 import { collect, copyToArticleDir } from '../../src/discussionBot/screenshotCollector';
 import { buildCandidates, scoreCandidates, selectNext } from '../../src/discussionBot/topicSelector';
 import { articleDirFor, writeArticle } from './articleFiles';
-import { meteredRuntimeFetch } from './host';
+import { gateCliPath, meteredRuntimeFetch, resolveEndpoints } from './host';
 import type { GitRunner, RestFetch } from '../../src/discussionBot/prPublisher';
 
 interface PrOptions {
@@ -266,6 +266,10 @@ async function main(): Promise<number> {
         return EXIT.gateBlocked;
     }
 
+    // The gate's launcher: the installed `@vscode/test-cli` unless the host names
+    // another entry (the pipeline end-to-end suite does, to run without VS Code).
+    const cliPath = gateCliPath();
+
     if (scenarioId !== '') {
         // A capture directory that is emptied first: a rerun must never inherit
         // the frames of a different topic that happened to write into the same
@@ -275,6 +279,7 @@ async function main(): Promise<number> {
         const [result] = await verifyAll([scenarioMapping(scenarioId)], {
             rootDir: options.rootDir,
             screenshotDir: options.shotsDir,
+            ...(cliPath === undefined ? {} : { cliPath }),
             ...(options.verbose
                 ? {
                     onLine: (stream: 'stdout' | 'stderr', line: string) =>
@@ -469,11 +474,13 @@ async function main(): Promise<number> {
     }
 
     const rest = globalRestFetch();
+    const endpoints = resolveEndpoints();
     const existing = await findOpenPr({
         fetch: rest,
         token,
         owner: target.owner,
         repo: target.repo,
+        apiBase: endpoints.apiBase,
         branch,
     });
     if (existing !== undefined) {
@@ -485,6 +492,7 @@ async function main(): Promise<number> {
         token,
         owner: target.owner,
         repo: target.repo,
+        apiBase: endpoints.apiBase,
         branch,
         base: config.publishing.defaultBranch,
         title,

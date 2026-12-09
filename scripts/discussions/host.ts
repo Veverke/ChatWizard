@@ -16,9 +16,10 @@
  */
 
 import { spawnSync } from 'child_process';
+import { GITHUB_GRAPHQL_ENDPOINT } from '../../src/discussionBot/githubClient';
 import type { GraphQLFetch } from '../../src/discussionBot/githubClient';
 import { meterFetch } from '../../src/discussionBot/llmProviders';
-import { REPOSITORY_ENV } from '../../src/discussionBot/prPublisher';
+import { GITHUB_API_BASE, REPOSITORY_ENV } from '../../src/discussionBot/prPublisher';
 import type { FetchLike, MeteredFetch } from '../../src/discussionBot/llmProviders';
 
 /** One `git` invocation, for the callers that need the raw result. */
@@ -72,6 +73,59 @@ export function resolveRepository(rootDir: string): RepositoryResolution {
     }
 
     return { notes };
+}
+
+/** GitHub's REST root, overridable for GitHub Enterprise Server. */
+export const API_URL_ENV = 'GITHUB_API_URL';
+
+/** GitHub's GraphQL endpoint, overridable for GitHub Enterprise Server. */
+export const GRAPHQL_URL_ENV = 'GITHUB_GRAPHQL_URL';
+
+/**
+ * `@vscode/test-cli`'s entry script, when the gate must not use the installed one.
+ *
+ * A host override rather than an engine flag: `src/discussionBot/**` may not read
+ * the environment, and the pipeline end-to-end suite needs to swap the VS Code
+ * launcher without touching a single production default.
+ */
+export const GATE_CLI_ENV = 'CW_VSCODE_TEST_CLI';
+
+/** Where the GitHub calls go. Both fields are absolute URLs. */
+export interface GitHubEndpoints {
+    /** `…/graphql`. */
+    graphqlUrl: string;
+    /** REST root, without a trailing slash: `…/api/v3` on GHES, `https://api.github.com` here. */
+    apiBase: string;
+}
+
+/**
+ * The endpoints the CLIs talk to.
+ *
+ * `GITHUB_API_URL` / `GITHUB_GRAPHQL_URL` are the variables GitHub Actions sets for
+ * *every* job, and on GitHub Enterprise Server they point at the appliance — so
+ * honouring them is what makes this pipeline portable without a fork, and it is
+ * also how the end-to-end suite points both transports at a local fake. Unset (the
+ * only case on github.com) means the public endpoints, i.e. no behaviour change.
+ */
+export function resolveEndpoints(): GitHubEndpoints {
+    const apiBase = (process.env[API_URL_ENV] ?? '').trim().replace(/\/+$/, '');
+    const explicit = (process.env[GRAPHQL_URL_ENV] ?? '').trim();
+
+    if (apiBase === '' && explicit === '') {
+        return { graphqlUrl: GITHUB_GRAPHQL_ENDPOINT, apiBase: GITHUB_API_BASE };
+    }
+
+    const resolvedBase = apiBase === '' ? GITHUB_API_BASE : apiBase;
+    return {
+        graphqlUrl: explicit === '' ? `${resolvedBase}/graphql` : explicit,
+        apiBase: resolvedBase,
+    };
+}
+
+/** {@link GATE_CLI_ENV}, or `undefined` when the gate should use the installed CLI. */
+export function gateCliPath(): string | undefined {
+    const value = (process.env[GATE_CLI_ENV] ?? '').trim();
+    return value === '' ? undefined : value;
 }
 
 /** The runtime's `fetch`. Node 20 has one; anything older fails loudly here. */

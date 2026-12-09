@@ -47,7 +47,7 @@ import {
 } from '../../src/discussionBot/publisher';
 import type { PublishMode, PublishOutcome } from '../../src/discussionBot/publisher';
 import { loadRegistry, saveRegistry } from '../../src/discussionBot/registry';
-import { git, globalFetch, resolveRepository } from './host';
+import { git, globalFetch, resolveEndpoints, resolveRepository } from './host';
 
 interface PublishOptions {
     rootDir: string;
@@ -244,6 +244,7 @@ async function main(): Promise<number> {
             token,
             owner: repository.owner,
             repo: repository.repo,
+            endpoint: resolveEndpoints().graphqlUrl,
             fetchImpl: globalFetch(),
         });
 

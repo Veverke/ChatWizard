@@ -91,3 +91,19 @@ exist.
 The engine itself lives in `src/discussionBot/**` and never ships: it is not imported by
 `src/extension.ts`, so `dist/extension.js` and the VSIX are byte-identical with and
 without it.
+
+## How the pipeline is tested
+
+Two suites, two jobs, deliberately not merged:
+
+- **`test/e2e/discussion/**` are demonstrations.** Each one drives the real workbench,
+  photographs three frames and exists so an article can show a feature working. They need
+  a display, take tens of seconds, and a human reviews the frames before a PR merges.
+- **`npm run e2e:discussions` is the regression guard.** It runs the real CLIs as separate
+  processes through all eight phases against a throw-away git repository and a local fake
+  GitHub — no display, no PAT, no network, ~2 minutes — and CI runs it on every PR. If a
+  phase stops doing what this document promises, that suite is what says so.
+
+A contributor changing the engine or a CLI should run `npm run e2e:discussions` before
+opening a PR; `scripts/discussions/README.md` documents what each phase's scenarios cover.
+

@@ -21,6 +21,7 @@ Design: `github-discussion-generator.md`. Build plan:
 | `npm run discussions:pr` | manual or scheduled workflow (`.github/workflows/discussion-generate.yml`) | full cycle → branch + PR (Phase 5) |
 | `npm run discussions:publish` | on merge to `main` (`.github/workflows/discussion-publish.yml`) | merged article → GitHub Discussion (Phase 6) |
 | `npm run discussions:analytics` | weekly cron (`.github/workflows/discussion-analytics.yml`) | refresh `registry.performance` (Phase 7) |
+| `npm run e2e:discussions` | **CI, every PR** (`ci.yml`) | the end-to-end regression guard: all eight phases, real CLIs, throw-away repository |
 
 **Status:** phase 8 of 8 — the pipeline is complete and hardened. The contracts
 (`types`, `config`, `markdown`, `registry`), the Documentation Analyzer
@@ -462,6 +463,13 @@ With none of the three set, generation is fully deterministic, offline and free
 (`generator: template` in the frontmatter). With all three set, the LLM may only
 rephrase — it may not change headings, images or structure.
 
+Two host variables, also optional:
+
+| Variable | Effect |
+|---|---|
+| `GITHUB_API_URL` / `GITHUB_GRAPHQL_URL` | where the REST and GraphQL calls go. GitHub Actions sets both, and on GitHub Enterprise Server they point at the appliance — honouring them is what makes the pipeline portable without a fork. Unset means `api.github.com`, i.e. no behaviour change. |
+| `CW_VSCODE_TEST_CLI` | the `@vscode/test-cli` entry the gate launches. Only the end-to-end suite sets it (to a stub that writes real PNGs); production leaves it unset so the installed CLI runs. |
+
 ## Running a full cycle locally
 
 ```powershell
@@ -599,6 +607,58 @@ GitHub Actions cannot read the YAML, so the two are kept in sync by hand). Gener
 stays `workflow_dispatch` until ~6 articles have been published and reviewed. That
 review is about trust in the automation; the roadmap's extraction gate (20–30
 discussions) is a separate and much later decision.
+
+## The end-to-end suite: the regression guard (one scenario per phase)
+
+`npm run e2e:discussions` (`scripts/e2e-discussions.ts`) is the guard that a *unit*
+test cannot be: it runs the **real CLIs, as separate processes**, the way the workflows
+do, against a throw-away repository with a real `git` remote and a real local HTTP
+GitHub. 28 scenarios cover all eight phases:
+
+| Phase | What it drives, and what it must refuse |
+|---|---|
+| 0 | `enabled: false` makes all four jobs no-ops with exit `0` and no registry; a malformed config names the dotted key |
+| 1 | `inspect` derives features from the docs, drops the deny-listed sections, caches CHANGELOG refs, and never rewrites a source |
+| 2 | `discover` ranks, blocks the undemonstrable topic, explains a score with `--why`, and is byte-identical on a rerun |
+| 3 | the gate's three verdicts, the generated config the host is handed, the deleted temp config, and "no frame ⇒ no pass" |
+| 4 | the seven-section article, `E_LENGTH` on a thin catalog entry, `E_NO_SCREENSHOT` on a frame-less run, template fallback when the model is down |
+| 5 | one branch, one commit, **one** PR; a rerun PATCHes it; a dirty tree is refused; a blocked gate pushes nothing |
+| 6 | merging publishes exactly once, with absolute image URLs; a rerun creates nothing; an edited merge is refused; a missing PAT sends no request |
+| 7 | engagement is collected (never a view count), the strong family is promoted and the weak one demoted, a published topic is never redrafted |
+| 8 | the four workflows keep their triggers, their crons (mirroring `schedule.cron`), their write scope and the credential guard |
+
+What is real and what is replaced:
+
+| Real | Replaced |
+|---|---|
+| every CLI and its exit codes, in its own process | `@vscode/test-cli` → a stub launcher (`CW_VSCODE_TEST_CLI`) that writes real PNGs |
+| `git` — branch, commit, `--force-with-lease`, the dirty-tree check | GitHub itself → a local fake (`GITHUB_API_URL` / `GITHUB_GRAPHQL_URL`) |
+| the engine, config, registry, frontmatter, article files | the Discussions/REST *state*, which the fake owns |
+
+```powershell
+npm run e2e:discussions                # all 28 (~2 minutes; CI runs this)
+npx tsx scripts/e2e-discussions.ts --phase=5      # one phase, while debugging
+npx tsx scripts/e2e-discussions.ts --phase=3,4    # a few
+```
+
+`test/e2e/discussion/**` deliberately stays what it is: a set of **demonstrations** that
+photograph a feature for an article, inside VS Code, reviewed by eye. Mixing the two jobs
+in one spec would mean a regression guard nobody can run without a display, or a demo
+nobody can trust. The two suites therefore share no code and no fixtures.
+
+### Two findings from writing it
+
+- **`spawnSync` deadlocks a fake that lives in the same process.** The runner's first
+  version blocked the event loop that had to answer the child's HTTP request, so phase 5
+  hung until killed. `runCli` spawns asynchronously; the rule is now written down in
+  `scripts/e2e/support/harness.ts`.
+- **The article names the product from an input nobody supplies.** `generateArticle`
+  takes `productName`, and `generate.ts`/`pr.ts` pass nothing, so the default
+  (`Chat Wizard`) reaches a repository whose product is called something else. The suite
+  asserts the current heading verbatim, with a comment: the day `product.name` becomes
+  configuration, that assertion fails and gets updated — rather than the leak going
+  unnoticed for another release. Stage 2's job, recorded here like the `docAnalyzer`
+  basename finding.
 
 ## The config is the only per-repository file
 

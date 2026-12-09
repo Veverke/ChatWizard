@@ -39,6 +39,15 @@ jobs:
       - name: TypeScript strict typecheck
         run: npx tsc --noEmit && npx tsc --noEmit -p tsconfig.scripts.json
 
+      # The pipeline's regression guard. It needs no VS Code, no PAT and no network:
+      # the CLIs run as real processes against a throw-away git repository and a local
+      # fake GitHub (`GITHUB_API_URL`/`GITHUB_GRAPHQL_URL`), and the E2E gate runs a
+      # stub launcher (`CW_VSCODE_TEST_CLI`). ~2 minutes, so one VS Code version is
+      # enough; the matrix's `insiders` half adds nothing here.
+      - name: GitHub Discussions pipeline (end-to-end)
+        if: matrix.vscode-version == 'stable'
+        run: npx tsx scripts/e2e-discussions.ts
+
       # Download VS Code first so rebuild-native.js can read the exact Electron
       # version from .vscode-test/ before recompiling better-sqlite3.
       # Without this step the native binary is compiled against system Node.js ABI

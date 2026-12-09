@@ -31,6 +31,7 @@ import {
     verifyAll,
 } from '../../src/discussionBot/scenarioGate';
 import type { ScenarioMapping } from '../../src/discussionBot/types';
+import { gateCliPath } from './host';
 
 interface VerifyOptions {
     rootDir: string;
@@ -114,9 +115,11 @@ async function main(): Promise<number> {
         `[verify] ${mappings.length} scenario(s); screenshots → ${options.screenshotDir}`,
     );
 
+    const cliPath = gateCliPath();
     const results = await verifyAll(mappings, {
         rootDir: options.rootDir,
         screenshotDir: options.screenshotDir,
+        ...(cliPath === undefined ? {} : { cliPath }),
         ...(options.verbose
             ? { onLine: (stream: 'stdout' | 'stderr', line: string) => console.log(`  ${stream}: ${line}`) }
             : {}),
