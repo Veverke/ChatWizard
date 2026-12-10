@@ -23,10 +23,19 @@ import {
     stripCopilotAgentPreamble,
     readCopilotAgentWorkspaceMeta,
     copilotAgentTitleFromMeta,
+    COPILOT_AGENT_MAX_EVENTS,
+    COPILOT_AGENT_MAX_FILE_BYTES,
 } from '../../src/parsers/copilotAgent';
 import { projectSessionToEvents } from '../../src/logs/projectSessionToEvents';
+import type { SessionTruncation } from '../../src/types/index';
 
 const SESSION_ID = 'eafa37da-58b9-401e-94c0-15fdd56a42d1';
+
+/**
+ * A user turn written **after** the 50 MB the parser is willing to read, so a
+ * capped parse cannot see it and a full read must.
+ */
+const LATE_TURN = 'a question asked long after the transcript outgrew the budget';
 
 function tmpDir(): string {
     const dir = path.join(os.tmpdir(), `cw-copilot-agent-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`);
@@ -111,6 +120,45 @@ function writeSession(
     fs.writeFileSync(path.join(dir, 'events.jsonl'), body, 'utf8');
     if (workspaceYaml !== null) {
         fs.writeFileSync(path.join(dir, 'workspace.yaml'), workspaceYaml, 'utf8');
+    }
+    return dir;
+}
+
+/**
+ * Writes a session whose `events.jsonl` is just over the 50 MB parse budget:
+ * the normal transcript, ~1 MB filler events the parser ignores, then a late
+ * user turn the cap hides.
+ *
+ * Filler events cost parse time but no memory (no matching tool call), which is
+ * what every real agent transcript looks like — an agent session logs a tool
+ * event per call.
+ */
+function writeOversizedTranscript(root: string): string {
+    const dir = path.join(root, SESSION_ID);
+    fs.mkdirSync(dir, { recursive: true });
+    const eventsFile = path.join(dir, 'events.jsonl');
+    const fd = fs.openSync(eventsFile, 'w');
+    try {
+        fs.writeSync(fd, EVENTS.map(e => JSON.stringify(e)).join('\n') + '\n');
+        const filler = JSON.stringify({
+            type: 'tool.execution_complete',
+            data: { toolCallId: 'filler', result: { content: 'x'.repeat(1024 * 1024) } },
+            timestamp: '2026-11-12T23:24:00.000Z',
+        }) + '\n';
+        const chunk = Buffer.from(filler, 'utf8');
+        let written = 0;
+        while (written <= 50 * 1024 * 1024) {
+            fs.writeSync(fd, chunk);
+            written += chunk.length;
+        }
+        // Past the budget — only a `fullRead` parse can reach this turn.
+        fs.writeSync(fd, JSON.stringify({
+            type: 'user.message',
+            data: { content: LATE_TURN },
+            timestamp: '2026-11-12T23:30:00.000Z',
+        }) + '\n');
+    } finally {
+        fs.closeSync(fd);
     }
     return dir;
 }
@@ -480,36 +528,68 @@ suite('Copilot agent-host — parseCopilotAgentSession', () => {
         // Regression: an oversize `events.jsonl` used to return an empty session,
         // which every caller discards — the chat silently disappeared from the
         // Sessions view with nothing but a [warn] line in the output channel.
-        const dir = path.join(root, SESSION_ID);
-        fs.mkdirSync(dir, { recursive: true });
-        const eventsFile = path.join(dir, 'events.jsonl');
-        const fd = fs.openSync(eventsFile, 'w');
-        try {
-            fs.writeSync(fd, EVENTS.map(e => JSON.stringify(e)).join('\n') + '\n');
-            // Filler events are ~1 MB each and are ignored by the parser (no
-            // matching tool call), so the payload costs parse time but no memory.
-            const filler = JSON.stringify({
-                type: 'tool.execution_complete',
-                data: { toolCallId: 'filler', result: { content: 'x'.repeat(1024 * 1024) } },
-                timestamp: '2026-11-12T23:24:00.000Z',
-            }) + '\n';
-            const chunk = Buffer.from(filler, 'utf8');
-            let written = 0;
-            while (written <= 50 * 1024 * 1024) {
-                fs.writeSync(fd, chunk);
-                written += chunk.length;
-            }
-        } finally {
-            fs.closeSync(fd);
-        }
+        const dir = writeOversizedTranscript(root);
 
         const { session, errors } = parseCopilotAgentSession(dir);
 
         assert.ok(session.messages.length > 0, 'the chat stays in the index');
-        const truncation = errors.find(e => e.includes('exceeds 50 MB'));
-        assert.ok(truncation, JSON.stringify(errors));
-        assert.ok(truncation!.includes('later turns are omitted'), truncation);
-        assert.ok(session.parseErrors?.some(e => e.includes('exceeds 50 MB')));
+        // A cap is *not* a parse error: nothing failed to read, the rest was
+        // never read. Keeping them apart is what lets the Sessions view badge
+        // this chat with ✂ instead of ⚠, and the log line say "capped".
+        assert.deepStrictEqual(errors, []);
+        assert.strictEqual(session.parseErrors, undefined);
+        assert.deepStrictEqual(session.truncated, {
+            limit: 'bytes',
+            kept: COPILOT_AGENT_MAX_FILE_BYTES,
+            totalBytes: fs.statSync(path.join(dir, 'events.jsonl')).size,
+        } satisfies SessionTruncation);
+    });
+
+    test('the turns past the cap are missing from a capped parse', () => {
+        const dir = writeOversizedTranscript(root);
+
+        const { session } = parseCopilotAgentSession(dir);
+
+        assert.ok(session.messages.some(m => m.content === 'testing - today is  nov 13rd'),
+            'the head of the conversation is there');
+        assert.ok(!session.messages.some(m => m.content === LATE_TURN),
+            'the turn written after the cap is not — this is the whole point of ✂');
+    });
+
+    test('fullRead parses the whole transcript and reports no truncation', () => {
+        // What the reader's "Load all messages" asks for on a capped chat: the
+        // one call that lifts the read budget. The tail turn proves it really
+        // read past the cap (the head-only parse cannot see it).
+        const dir = writeOversizedTranscript(root);
+
+        const { session, errors } = parseCopilotAgentSession(dir, undefined, { fullRead: true });
+
+        assert.deepStrictEqual(errors, []);
+        assert.strictEqual(session.truncated, undefined);
+        assert.ok(session.messages.some(m => m.content === LATE_TURN),
+            'the turn written past the 50 MB cap must be parsed');
+        assert.ok(session.messages.length > parseCopilotAgentSession(dir).session.messages.length,
+            'a full read holds strictly more turns than a capped one');
+    });
+
+    test('a transcript with more events than the budget is capped, not erroring', () => {
+        // The event budget is the second cap. Reachable only when the whole file
+        // was read, and it means exactly what the byte cap means.
+        const events: unknown[] = [EVENTS[0], EVENTS[1]];
+        while (events.length <= COPILOT_AGENT_MAX_EVENTS) {
+            events.push({
+                type: 'tool.execution_complete',
+                data: { toolCallId: 'nope' },
+                timestamp: '2026-11-12T23:24:00.000Z',
+            });
+        }
+        const dir = writeSession(root, SESSION_ID, events);
+
+        const { session, errors } = parseCopilotAgentSession(dir);
+
+        assert.deepStrictEqual(errors, []);
+        assert.strictEqual(session.truncated?.limit, 'events');
+        assert.strictEqual(session.truncated?.kept, COPILOT_AGENT_MAX_EVENTS);
     });
 
     test('multimodal (array) message content is flattened to text', () => {

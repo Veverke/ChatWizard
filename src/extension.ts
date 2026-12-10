@@ -10,6 +10,7 @@ import { discoverClaudeWorkspacesAsync } from './readers/claudeWorkspace';
 import { discoverCursorWorkspacesAsync } from './readers/cursorWorkspace';
 import { discoverWindsurfWorkspacesAsync } from './readers/windsurfWorkspace';
 import { friendlySourceName, sourceCodiconId } from './ui/sourceUi';
+import { canReparseInFull, reparseSessionInFull } from './parsers/fullReparse';
 import {
     SessionTreeProvider,
     SessionTreeItem,
@@ -596,6 +597,34 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     // mutated session so the index caches, views and chat DB stay in sync.
     SessionWebviewPanel._onSessionMutated = (session: import('./types/index').Session) => {
         index.upsert(session);
+    };
+    // A capped transcript (`Session.truncated`) holds only the head of the
+    // conversation: the parser stopped at its read budget (50 MB / 50 000 events
+    // for a Copilot agent session), and the sessions tree says so with a ✂ badge.
+    // The reader's "Load all messages" is the one place a user asks for the rest,
+    // so that is the one place the budget is lifted: re-read the source in full,
+    // then re-publish it — which drops the ✂, persists the full transcript and
+    // lets search cover the whole chat.
+    SessionWebviewPanel._reparseFull = async (session: import('./types/index').Session) => {
+        if (!canReparseInFull(session)) { return undefined; }
+        const complete = await vscode.window.withProgress(
+            {
+                location: vscode.ProgressLocation.Notification,
+                title: 'Chat Wizard: reading the full transcript…',
+                cancellable: false,
+            },
+            async () => {
+                // Let the notification paint first: the parse itself is
+                // synchronous and a 173 MB transcript holds the extension host
+                // for a moment, so a title that never rendered would look like a
+                // frozen button.
+                await new Promise<void>(resolve => setImmediate(resolve));
+                return reparseSessionInFull(session);
+            }
+        );
+        if (!complete) { return undefined; }
+        index.upsert(complete);
+        return complete;
     };
     // A re-parse that *adds information without touching the transcript* — the
     // block pass that fills `messages[].blocks`, a changed

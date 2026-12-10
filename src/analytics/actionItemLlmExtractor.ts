@@ -6,6 +6,9 @@
 import type { Session, ActionItem } from '../types/index';
 import { promptLlm } from './llmClient';
 
+/** Log label for this flow (see `LlmCompletionOptions.flow`). */
+const ACTION_ITEMS_LLM_FLOW = 'ActionItems';
+
 // ── Prompt building ─────────────────────────────────────────────────────────
 
 export function buildActionItemPrompt(session: Session): string {
@@ -82,7 +85,7 @@ export async function extractActionItemsWithLlm(
         const systemPrompt = buildActionItemSystemPrompt();
         const userContent = buildActionItemPrompt(session);
 
-        const raw = await promptLlm(systemPrompt, userContent, { timeoutMs: 30_000 });
+        const raw = await promptLlm(systemPrompt, userContent, { timeoutMs: 30_000, flow: ACTION_ITEMS_LLM_FLOW });
         if (raw === null) { return null; }
 
         const items = parseActionItems(raw);

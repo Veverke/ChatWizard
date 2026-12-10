@@ -134,6 +134,9 @@ export function cleanCommandPurpose(raw: string | null | undefined): string | nu
  */
 const PURPOSE_CACHE_PREFIX = 'cmd-purpose:';
 
+/** Log label for this flow (see `LlmCompletionOptions.flow`). */
+const COMMAND_PURPOSE_LLM_FLOW = 'CommandPurpose';
+
 function purposeCacheKey(event: Pick<CommandEvent, 'commandText' | 'cwd' | 'shell'>): string {
     return `${PURPOSE_CACHE_PREFIX}${[event.shell ?? '', event.cwd ?? '', event.commandText ?? ''].join('\u0000')}`;
 }
@@ -191,6 +194,7 @@ export async function deriveCommandPurpose(
         timeoutMs: 20_000,
         // A description is display-only: never spend retries on it.
         maxRetries: 0,
+        flow: COMMAND_PURPOSE_LLM_FLOW,
     }, deps);
 }
 

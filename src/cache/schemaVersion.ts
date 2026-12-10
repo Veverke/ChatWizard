@@ -49,7 +49,14 @@
  *       per database) keeps the invalidation honest for every workspace scope,
  *       not just the first window to start. Event ids are stable, so the
  *       re-projection upserts over the stale `agent_events` rows.
+ *   8 — A capped transcript is a first-class session fact: `sessions.truncated`
+ *       (JSON `{ limit, kept, totalBytes }`) records that a parser stopped at
+ *       its read budget, so a chat that outgrew 50 MB / 50 000 events stays
+ *       badged (✂) across restarts instead of looking complete. Added in place
+ *       by `_migrateColumns()`; the version bump re-parses each row once through
+ *       `parse_version`, which is what fills the column for chats already in the
+ *       cache.
  * */
 
 /** Current schema version. */
-export const CACHE_SCHEMA_VERSION = 7;
+export const CACHE_SCHEMA_VERSION = 8;

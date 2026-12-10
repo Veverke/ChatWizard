@@ -147,6 +147,14 @@ export class SessionTreeItem extends vscode.TreeItem {
         const summaryLine = summaryText ? `\n\n**Summary:** ${summaryText}` : '';
         const interruptedLine = summary.interrupted ? `\n\n⚠ *Response not available — cancelled or incomplete*` : '';
         const parseErrorsLine = summary.hasParseErrors ? `\n\n⚠ *This session has parse errors — some lines could not be read*` : '';
+        // A capped chat is *incomplete* ("some lines were never read"), which is
+        // a strictly bigger caveat than a damaged line — it gets its own icon and
+        // its own wording, and it explains the one way out (the reader's
+        // "Load all messages" re-reads the whole transcript).
+        const truncatedLine = summary.isTruncated
+            ? `\n\n✂ *Partial transcript — this chat was too large to index in full, so later turns are missing. ` +
+              'Open it and press "Load all messages" to read the whole conversation.*'
+            : '';
 
         const config = vscode.workspace.getConfiguration('chatwizard');
         const labelColor = config.get<string>('tooltipLabelColor', '');
@@ -163,7 +171,7 @@ export class SessionTreeItem extends vscode.TreeItem {
                 `\n\n${lbl('Last turn:')} ${lastTurnText}` +
                 `\n\n${lbl('Size:')} ${sizeText}` +
                 `\n\n${summary.userMessageCount} prompts · ${summary.assistantMessageCount} responses` +
-                pinnedLine + archivedLine + tagsLine + summaryLine + interruptedLine + parseErrorsLine
+                pinnedLine + archivedLine + tagsLine + summaryLine + interruptedLine + truncatedLine + parseErrorsLine
             );
             tooltip.isTrusted = true;
             tooltip.supportHtml = true;
@@ -175,7 +183,7 @@ export class SessionTreeItem extends vscode.TreeItem {
                 `**Last turn:** ${lastTurnText}` +
                 sizeLine + `\n\n` +
                 `${summary.userMessageCount} prompts · ${summary.assistantMessageCount} responses` +
-                pinnedLine + archivedLine + tagsLine + summaryLine + interruptedLine + parseErrorsLine
+                pinnedLine + archivedLine + tagsLine + summaryLine + interruptedLine + truncatedLine + parseErrorsLine
             );
         }
         this.tooltip = tooltip;
@@ -186,6 +194,11 @@ export class SessionTreeItem extends vscode.TreeItem {
             // Prefer bundled brand SVGs (Cursor, Cline, …) even when interrupted / parse warnings —
             // codicon fallbacks like $(edit) are misleading for product identity.
             this.iconPath = sourceBrandIcon(summary.source, extensionUri);
+        } else if (summary.isTruncated) {
+            // ✂ — a capped transcript. Deliberately *not* the ⚠ used for parse
+            // errors: this chat parsed perfectly, it simply is not all here.
+            const yellow = new vscode.ThemeColor('list.warningForeground');
+            this.iconPath = new vscode.ThemeIcon('cut', yellow);
         } else if (summary.interrupted) {
             const red = new vscode.ThemeColor('list.errorForeground');
             this.iconPath = new vscode.ThemeIcon(sourceCodiconId(summary.source), red);
@@ -198,9 +211,13 @@ export class SessionTreeItem extends vscode.TreeItem {
             this.iconPath = new vscode.ThemeIcon(sourceCodiconId(summary.source));
         }
 
-        if (summary.hasParseErrors) {
+        if (summary.isTruncated) {
+            // Synthetic URI lets the FileDecorationProvider add a ✂ badge overlay
+            // — the badge is what survives a bundled brand SVG icon.
+            this.resourceUri = vscode.Uri.from({ scheme: TRUNCATED_SESSION_SCHEME, path: '/' + summary.id });
+        } else if (summary.hasParseErrors) {
             // Synthetic URI lets the FileDecorationProvider add a ⚠ badge overlay on the icon
-            this.resourceUri = vscode.Uri.from({ scheme: 'chatwizard-warn', path: '/' + summary.id });
+            this.resourceUri = vscode.Uri.from({ scheme: PARSE_WARNING_SESSION_SCHEME, path: '/' + summary.id });
         }
 
         const statusSuffix = status ? `.${status}` : '';
@@ -568,17 +585,29 @@ function compareBy(key: SortKey, a: SessionSummary, b: SessionSummary): number {
 }
 
 // ---------------------------------------------------------------------------
-// Parse-warning file decoration provider
+// Parse-warning / capped-transcript file decoration provider
 // ---------------------------------------------------------------------------
 
 /**
- * Adds a ⚠ badge and yellow colour to tree items whose session has parse errors.
+ * Synthetic schemes a `SessionTreeItem.resourceUri` can carry so the
+ * `FileDecorationProvider` below can badge the row.
+ *
+ * Two schemes, not one: ⚠ means "some lines could not be read" and ✂ means
+ * "the transcript was too large to read in full" — different facts, different
+ * remedies (see `Session.truncated` and `reparseSessionInFull`).
+ */
+export const PARSE_WARNING_SESSION_SCHEME = 'chatwizard-warn';
+export const TRUNCATED_SESSION_SCHEME = 'chatwizard-truncated';
+
+/**
+ * Adds a ⚠ badge (parse errors) or a ✂ badge (capped transcript) plus the
+ * warning colour to tree items that carry one of the schemes above.
  * Register via vscode.window.registerFileDecorationProvider() in extension.ts.
- * Works alongside the yellow icon set on SessionTreeItem when hasParseErrors is true.
+ * Works alongside the coloured icon set on SessionTreeItem.
  */
 export class SessionParseWarningDecorationProvider implements vscode.FileDecorationProvider {
     provideFileDecoration(uri: vscode.Uri): vscode.FileDecoration | undefined {
-        if (uri.scheme === 'chatwizard-warn') {
+        if (uri.scheme === PARSE_WARNING_SESSION_SCHEME) {
             return {
                 badge: '⚠',
                 color: new vscode.ThemeColor('list.warningForeground'),
@@ -586,6 +615,16 @@ export class SessionParseWarningDecorationProvider implements vscode.FileDecorat
                 propagate: false,
             };
         }
+        if (uri.scheme === TRUNCATED_SESSION_SCHEME) {
+            return {
+                badge: '✂',
+                color: new vscode.ThemeColor('list.warningForeground'),
+                tooltip: 'Partial transcript — this chat was too large to index in full, ' +
+                    'so later turns are missing (open it and press "Load all messages")',
+                propagate: false,
+            };
+        }
+        return undefined;
     }
 }
 
@@ -1017,6 +1056,18 @@ export class SessionTreeProvider implements vscode.TreeDataProvider<SessionTreeN
                   f.archivedOnly || f.liveOnly);
     }
 
+    /**
+     * True when the chat carries a warning the user should see: non-fatal parse
+     * errors (⚠) **or** a capped transcript (✂).
+     *
+     * Both belong to `Filter Sessions… → only with warnings`; a capped chat was
+     * excluded while the truncation was only a `parseErrors` string, and it must
+     * not become invisible in that filter now that the two states are distinct.
+     */
+    private _hasWarnings(s: SessionSummary): boolean {
+        return !!(s.hasParseErrors || s.isTruncated);
+    }
+
     private _matchesFilter(s: SessionSummary): boolean {
         const f = this._filter;
         if (f.title && !s.title.toLowerCase().includes(f.title.toLowerCase())) { return false; }
@@ -1032,7 +1083,7 @@ export class SessionTreeProvider implements vscode.TreeDataProvider<SessionTreeN
         if (f.minMessages !== undefined && s.messageCount < f.minMessages) { return false; }
         if (f.maxMessages !== undefined && s.messageCount > f.maxMessages) { return false; }
         if (f.hideInterrupted && s.interrupted) { return false; }
-        if (f.onlyWithWarnings && !s.hasParseErrors) { return false; }
+        if (f.onlyWithWarnings && !this._hasWarnings(s)) { return false; }
         if (f.tags && f.tags.length > 0) {
             const sessionTags = this.index.getSidecarMeta(s.id)?.tags ?? [];
             if (!f.tags.some(t => sessionTags.includes(t))) { return false; }

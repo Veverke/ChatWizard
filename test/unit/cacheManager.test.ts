@@ -98,6 +98,41 @@ suite('CacheManager – SQLite persistent cache', () => {
         assert.strictEqual(index.get('s2')?.title, 'Session Two');
     });
 
+    /**
+     * Schema v8. A capped transcript has to survive a restart *as a capped
+     * transcript*: a warm start restores the cache instead of re-parsing, so a
+     * chat that lost its tail would come back looking complete — the ✂ badge and
+     * the reader's "Load all messages" would be gone for good.
+     */
+    test('a capped transcript round-trips, body and summary alike', async () => {
+        const truncated = { limit: 'bytes' as const, kept: 50 * 1024 * 1024, totalBytes: 173_510_741 };
+        cache.upsertSession({ ...makeSession({ id: 'capped' }), truncated });
+
+        const restored = cache.getSession('capped');
+        assert.deepStrictEqual(restored?.truncated, truncated);
+
+        const restoredIndex = new SessionIndex();
+        await cache.loadAll(restoredIndex);
+        assert.strictEqual(
+            restoredIndex.getAllSummaries().find(s => s.id === 'capped')?.isTruncated,
+            true
+        );
+    });
+
+    test('an unreadable truncation payload is ignored rather than fatal', () => {
+        cache.upsertSession(makeSession({ id: 'broken' }));
+
+        // Hand-edit the column the way a half-written payload would look.
+        const raw = new BetterSqlite3(path.join(dir, 'chatwizard-cache.db'));
+        try {
+            raw.prepare("UPDATE sessions SET truncated = '{ not json' WHERE id = 'broken'").run();
+        } finally {
+            raw.close();
+        }
+
+        assert.strictEqual(cache.getSession('broken')?.truncated, undefined);
+    });
+
     test('loadAll with empty DB does nothing', async () => {
         const index = new SessionIndex();
         await cache.loadAll(index);

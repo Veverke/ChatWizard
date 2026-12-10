@@ -21,7 +21,7 @@
 import BetterSqlite3 from 'better-sqlite3';
 import * as path from 'path';
 import * as fs from 'fs';
-import { Session, Message, SessionSource, RemovedTurn, MessageBlock } from '../types/index';
+import { Session, Message, SessionSource, RemovedTurn, MessageBlock, SessionTruncation } from '../types/index';
 import type { SessionIndex } from '../index/sessionIndex';
 import { CACHE_SCHEMA_VERSION } from './schemaVersion';
 import { GLOBAL_WORKSPACE_IDS, PATH_SCOPED_SOURCES, filterSessionsByWorkspaceScope } from '../watcher/sessionScopeFilter';
@@ -80,6 +80,12 @@ export interface DbSessionRow {
      * workspace scope (see `loadAll`).
      */
     parse_version: number | null;
+    /**
+     * JSON `SessionTruncation` — the transcript outgrew the parser's read
+     * budget, so this chat holds only its head (schema v8). `NULL` for a
+     * complete transcript and for every row written before v8.
+     */
+    truncated: string | null;
 }
 
 export interface DbMessageRow {
@@ -418,6 +424,20 @@ export class CacheManager implements ICacheManager {
                 // Column already added by a concurrent IDE sharing the cache — safe to ignore.
             }
         }
+
+        // Schema v8 — a capped transcript. Added in place like the two above, so
+        // tags, bookmarks, notes, folders and removed turns survive the upgrade.
+        // Rows written before it keep `NULL`, which simply means "not capped as
+        // far as the cache knows"; the `parse_version` bump makes each of them
+        // re-parse once (see `loadAll`), which fills the column for every chat
+        // that really is capped.
+        if (!sessionColumns.some((column) => column.name === 'truncated')) {
+            try {
+                this.db.exec('ALTER TABLE sessions ADD COLUMN truncated TEXT');
+            } catch {
+                // Column already added by a concurrent IDE sharing the cache — safe to ignore.
+            }
+        }
     }
 
     private _prepareStatements(): void {
@@ -427,10 +447,12 @@ export class CacheManager implements ICacheManager {
             upsertSession: this.db.prepare(`
                 INSERT INTO sessions (id, source, workspace_id, workspace_path, title, model,
                     file_path, file_size_bytes, created_at, updated_at, parse_errors, source_notes,
-                    is_compacted, compaction_summary, sub_source, archived, user_archived, parse_version)
+                    is_compacted, compaction_summary, sub_source, archived, user_archived, parse_version,
+                    truncated)
                 VALUES (@id, @source, @workspaceId, @workspacePath, @title, @model,
                     @filePath, @fileSizeBytes, @createdAt, @updatedAt, @parseErrors, @sourceNotes,
-                    @isCompacted, @compactionSummary, @subSource, @archived, @userArchived, @parseVersion)
+                    @isCompacted, @compactionSummary, @subSource, @archived, @userArchived, @parseVersion,
+                    @truncated)
                 ON CONFLICT(id) DO UPDATE SET
                     source = excluded.source,
                     workspace_id = excluded.workspace_id,
@@ -448,7 +470,8 @@ export class CacheManager implements ICacheManager {
                     sub_source = excluded.sub_source,
                     archived = excluded.archived,
                     user_archived = excluded.user_archived,
-                    parse_version = excluded.parse_version
+                    parse_version = excluded.parse_version,
+                    truncated = excluded.truncated
             `),
 
             upsertMessage: this.db.prepare(`
@@ -1253,7 +1276,34 @@ export class CacheManager implements ICacheManager {
             userArchived: session.userArchived ? 1 : 0,
             // Stamp which parser produced this row's blocks (schema v7).
             parseVersion: CACHE_SCHEMA_VERSION,
+            // A capped transcript survives a restart as a capped transcript
+            // (schema v8): the ✂ badge and the reader banner are driven by it.
+            truncated: session.truncated ? JSON.stringify(session.truncated) : null,
         };
+    }
+
+    /**
+     * Decode the `sessions.truncated` JSON column.
+     *
+     * Defensive like `_parseBlocks`: a hand-edited or half-written payload must
+     * never break session loading — an unreadable value simply means the chat is
+     * treated as complete.
+     */
+    private _parseTruncation(raw: string | null): SessionTruncation | undefined {
+        if (!raw) { return undefined; }
+        try {
+            const parsed = JSON.parse(raw) as Partial<SessionTruncation> | null;
+            if (!parsed || typeof parsed !== 'object') { return undefined; }
+            const limit = parsed.limit === 'events' ? 'events' : parsed.limit === 'bytes' ? 'bytes' : undefined;
+            if (!limit || typeof parsed.kept !== 'number') { return undefined; }
+            return {
+                limit,
+                kept: parsed.kept,
+                ...(typeof parsed.totalBytes === 'number' ? { totalBytes: parsed.totalBytes } : {}),
+            };
+        } catch {
+            return undefined;
+        }
     }
 
     /**
@@ -1332,6 +1382,7 @@ export class CacheManager implements ICacheManager {
             subSource: row.sub_source ?? undefined,
             archived: row.archived === 1 || undefined,
             userArchived: row.user_archived === 1 || undefined,
+            truncated: this._parseTruncation(row.truncated ?? null),
         };
     }
 }
@@ -1358,7 +1409,10 @@ CREATE TABLE IF NOT EXISTS sessions (
     sub_source    TEXT,
     archived      INTEGER NOT NULL DEFAULT 0,
     user_archived INTEGER NOT NULL DEFAULT 0,
-    parse_version INTEGER
+    parse_version INTEGER,
+    -- Schema v8 — set when the parser stopped at its read budget, so the chat
+    -- holds only the head of the transcript (JSON SessionTruncation).
+    truncated     TEXT
 );
 
 CREATE TABLE IF NOT EXISTS messages (

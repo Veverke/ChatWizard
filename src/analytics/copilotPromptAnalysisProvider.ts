@@ -8,6 +8,9 @@ import type { ModelId } from '../utils/modelPriceTable';
 import { resolveModelId } from '../utils/modelPriceTable';
 import { promptLlm } from './llmClient';
 
+/** Log label for this flow (see `LlmCompletionOptions.flow`). */
+const PROMPT_ANALYSIS_LLM_FLOW = 'PromptAnalysis';
+
 // ── Valid codes the LLM is allowed to emit ───────────────────────────────────
 const VALID_CODES = new Set<string>([
     'LARGE_CODE_BLOCK', 'OPEN_ENDED', 'MULTIPLE_QUESTIONS', 'VERY_LONG', 'REPETITIVE_PHRASING',
@@ -99,7 +102,7 @@ export class CopilotPromptAnalysisProvider implements ILlmAnalysisProvider {
             const userContent =
                 `Token count: ~${tokenCount}\n\nPrompt to analyze:\n${prompt.slice(0, 6000)}`;
 
-            const raw = await promptLlm(SYSTEM_PROMPT, userContent, { timeoutMs: 15_000 });
+            const raw = await promptLlm(SYSTEM_PROMPT, userContent, { timeoutMs: 15_000, flow: PROMPT_ANALYSIS_LLM_FLOW });
             if (raw === null) { return null; }
 
             return parseResponse(raw);

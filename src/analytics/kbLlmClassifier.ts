@@ -324,6 +324,9 @@ export function parseRefineResponse(raw: string): Map<string, string> | null {
     }
 }
 
+/** Log label for the knowledge-base classification flow (see `LlmCompletionOptions.flow`). */
+export const KB_LLM_FLOW = 'KB-LLM';
+
 /**
  * Refine raw 1st-pass category labels by asking the LLM to merge similar labels,
  * collapse variants, and subsume narrow categories into broader ones.
@@ -333,10 +336,15 @@ export function parseRefineResponse(raw: string): Map<string, string> | null {
  *   2. refineCategories — merge/deduplicate across all labels
  *   3. refineSubtypes — consolidate subtypes per parent category
  *
+ * @param flow Which feature is asking (default: the knowledge base). The reader
+ *             of the output channel needs it: the same refinement prompt is
+ *             reused by the automatic history classifier.
+ *
  * Returns a Map<originalLabel, refinedLabel> or `null` on failure.
  */
 export async function refineCategories(
     labels: string[],
+    flow: string = KB_LLM_FLOW,
 ): Promise<Map<string, string> | null> {
     if (labels.length < 2) { return null; }
 
@@ -347,6 +355,7 @@ export async function refineCategories(
         userContent: buildRefinePrompt(unique),
         timeoutMs: KB_LLM_TIMEOUT_MS,
         transform: parseRefineResponse,
+        flow,
         // An unparseable answer is worth another ask — this is the same retry
         // budget rate-limited calls get, owned by the shared component.
         retryRejectedAnswers: true,
@@ -444,6 +453,7 @@ export function parseSubtypeRefineResponse(raw: string): Map<string, string> | n
  */
 export async function refineSubtypes(
     entries: KbEntry[],
+    flow: string = KB_LLM_FLOW,
 ): Promise<Map<string, string> | null> {
     // Group entries by parent type
     const byParent = new Map<string, KbEntry[]>();
@@ -462,6 +472,7 @@ export async function refineSubtypes(
             userContent: buildSubtypeRefinePrompt(parentType, parentEntries),
             timeoutMs: KB_LLM_TIMEOUT_MS,
             transform: parseSubtypeRefineResponse,
+            flow,
             retryRejectedAnswers: true,
         });
 
@@ -499,10 +510,12 @@ export async function refineSubtypes(
 export async function classifySessionWithLlm(
     session: Session,
     levels: 2 | 3 = 2,
+    flow: string = KB_LLM_FLOW,
 ): Promise<ParsedClassification | null> {
     const raw = await askFreeModel({
         userContent: buildClassificationPrompt(session, levels),
         timeoutMs: KB_LLM_TIMEOUT_MS,
+        flow,
     });
 
     if (raw === null) {

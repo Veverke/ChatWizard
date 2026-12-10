@@ -30,6 +30,7 @@ import {
     MessageFileEditBlock,
     ParseResult,
     Session,
+    SessionTruncation,
 } from '../types/index';
 import { extractCodeBlocks } from './copilot';
 import {
@@ -58,10 +59,13 @@ import { getCopilotAgentHostTitle } from '../readers/copilotAgentHostDb';
 const MAX_OUTPUT_CHARS = 4_000;
 
 /** Maximum transcript size (bytes) read in one go. */
-const MAX_FILE_BYTES = 50 * 1024 * 1024; // 50 MB
+export const COPILOT_AGENT_MAX_FILE_BYTES = 50 * 1024 * 1024; // 50 MB
 
 /** Maximum number of events replayed from one transcript. */
-const MAX_EVENTS = 50_000;
+export const COPILOT_AGENT_MAX_EVENTS = 50_000;
+
+const MAX_FILE_BYTES = COPILOT_AGENT_MAX_FILE_BYTES;
+const MAX_EVENTS = COPILOT_AGENT_MAX_EVENTS;
 
 /** Maximum characters kept in a title derived from the first user turn. */
 const MAX_TITLE_CHARS = 120;
@@ -476,6 +480,24 @@ function applyCompletion(blocks: MessageBlock[], success: boolean | undefined, o
         }
     }
 }
+
+/**
+ * Options for `parseCopilotAgentSession`.
+ */
+export interface CopilotAgentParseOptions {
+    /**
+     * Read the transcript **without** the byte / event budget.
+     *
+     * The budget keeps a routine 170 MB agent transcript from costing the
+     * extension host a full replay on every startup, at the price of indexing
+     * only its head (the chat is then flagged ✂). This flag is set by exactly
+     * one caller: the reader's "Load all messages" on a session already known
+     * to be capped — the moment a user explicitly asks for the whole
+     * conversation, and the only moment where paying for it is what they want.
+     */
+    fullRead?: boolean;
+}
+
 /**
  * Reads a Copilot agent-host session directory and returns a `ParseResult`.
 
@@ -484,9 +506,17 @@ function applyCompletion(blocks: MessageBlock[], success: boolean | undefined, o
  *
  * @param sessionDir  Absolute path of `…/session-state/<sessionId>`.
  * @param workspaceId Optional workspace id (defaults to the session's cwd).
+ * @param options     `fullRead: true` lifts the read budget (see above).
  */
-export function parseCopilotAgentSession(sessionDir: string, workspaceId?: string): ParseResult {
+export function parseCopilotAgentSession(
+    sessionDir: string,
+    workspaceId?: string,
+    options?: CopilotAgentParseOptions
+): ParseResult {
     const errors: string[] = [];
+    const fullRead = options?.fullRead === true;
+    /** Set when the transcript outgrew the budget: the chat is a *prefix* of it. */
+    let truncated: SessionTruncation | undefined;
     const sessionId = path.basename(sessionDir);
     const eventsFile = path.join(sessionDir, 'events.jsonl');
 
@@ -513,17 +543,15 @@ export function parseCopilotAgentSession(sessionDir: string, workspaceId?: strin
     try {
         const stat = fs.statSync(eventsFile);
         fileSizeBytes = stat.size;
-        if (stat.size > MAX_FILE_BYTES) {
+        if (stat.size > MAX_FILE_BYTES && !fullRead) {
             // A long agent session logs every tool event, so this transcript
             // routinely outgrows the parse budget. Reading its *head* keeps the
-            // chat in the index — the truncation is reported on the session, so
-            // the reader shows a warning banner instead of the chat vanishing
-            // from the Sessions view (which is all a skipped parse used to do).
+            // chat in the index — the truncation is recorded on the session
+            // (`truncated`), so the reader shows a ✂ banner and the Sessions
+            // view badges the row, instead of the chat vanishing from the index
+            // (which is all a skipped parse used to do).
             raw = readJsonlHead(eventsFile, MAX_FILE_BYTES);
-            errors.push(
-                `events.jsonl exceeds 50 MB size limit (${stat.size} bytes) — ` +
-                `only the first ${MAX_FILE_BYTES} bytes were read, later turns are omitted`
-            );
+            truncated = { limit: 'bytes', kept: MAX_FILE_BYTES, totalBytes: stat.size };
         } else {
             raw = fs.readFileSync(eventsFile, 'utf8');
         }
@@ -567,7 +595,8 @@ export function parseCopilotAgentSession(sessionDir: string, workspaceId?: strin
     };
 
     const lines = raw.split('\n');
-    for (let i = 0; i < lines.length && i < MAX_EVENTS; i++) {
+    const eventBudget = fullRead ? Number.POSITIVE_INFINITY : MAX_EVENTS;
+    for (let i = 0; i < lines.length && i < eventBudget; i++) {
         const line = lines[i].trim();
         if (line.length === 0) { continue; }
 
@@ -679,8 +708,13 @@ export function parseCopilotAgentSession(sessionDir: string, workspaceId?: strin
         }
     }
 
-    if (lines.length > MAX_EVENTS) {
-        errors.push(`events.jsonl has more than ${MAX_EVENTS} events — truncated`);
+    if (!fullRead && lines.length > MAX_EVENTS) {
+        // The event budget is a second, independent cap: it can only bite when
+        // the whole file was read, and it means the same thing as the byte cap —
+        // this chat is a *prefix* of the conversation, not a damaged copy of it.
+        // A `fullRead` parse replays every event on purpose, so the overrun is
+        // its expected outcome rather than something to report.
+        truncated = truncated ?? { limit: 'events', kept: MAX_EVENTS, totalBytes: fileSizeBytes };
     }
 
     const workspacePath = meta['cwd'] || meta['git_root'] || cwd;
@@ -717,11 +751,16 @@ export function parseCopilotAgentSession(sessionDir: string, workspaceId?: strin
             fileSizeBytes,
             createdAt: createdAt ?? new Date(0).toISOString(),
             updatedAt: updatedAt ?? new Date(0).toISOString(),
-            // Non-fatal problems (truncation, malformed lines) belong on the
+            // Non-fatal problems (malformed lines) belong on the
             // session: the Sessions view renders them as a ⚠ badge + banner and
             // the cache persists them, so a damaged transcript stays visible
             // after a restart instead of only in the output channel.
             ...(errors.length > 0 ? { parseErrors: errors } : {}),
+            // A capped transcript is a *different* fact: nothing failed to
+            // parse, the rest was never read. Kept apart so the ✂ badge, the
+            // reader banner and "Load all messages" (which re-reads the whole
+            // file) can be driven by it without claiming an error.
+            ...(truncated ? { truncated } : {}),
         },
         errors,
     };

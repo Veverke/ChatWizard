@@ -113,11 +113,14 @@ export interface LabelRefinementInput {
     summary: string;
 }
 
+/** Log label for the automatic chat-history classifier (see `LlmCompletionOptions.flow`). */
+export const AUTO_CLASSIFY_LLM_FLOW = 'AutoClassify';
+
 /** Injection points — production defaults are the KB classifier + refinement passes. */
 export interface ChatSessionClassifierDeps {
     classifyOne?: (session: Session, levels: LabelLevels) => Promise<SingleClassification | null>;
-    refineCategories?: (labels: string[]) => Promise<Map<string, string> | null>;
-    refineLabelsUnderParent?: (inputs: LabelRefinementInput[]) => Promise<Map<string, string> | null>;
+    refineCategories?: (labels: string[], flow?: string) => Promise<Map<string, string> | null>;
+    refineLabelsUnderParent?: (inputs: LabelRefinementInput[], flow?: string) => Promise<Map<string, string> | null>;
 }
 
 // ── Public API ──────────────────────────────────────────────────────────────
@@ -296,6 +299,7 @@ async function defaultClassifyOne(
         embeddingCategories ?? ['Other'],
         embeddingEngine,
         levels,
+        AUTO_CLASSIFY_LLM_FLOW,
     );
     return {
         category: result.type,
@@ -314,7 +318,7 @@ async function refineTopLevel(
     if (labels.length < 2) { return entries; }
 
     const refine = deps.refineCategories ?? refineCategories;
-    const mapping = await refine(labels).catch(() => null);
+    const mapping = await refine(labels, AUTO_CLASSIFY_LLM_FLOW).catch(() => null);
     if (!mapping || mapping.size === 0) { return entries; }
 
     let changed = 0;
@@ -367,7 +371,7 @@ async function refineLevel(
     if (![...byParent.values()].some(n => n >= 2)) { return entries; }
 
     const refine = deps.refineLabelsUnderParent ?? refineLabelsUnderParentDefault;
-    const mapping = await refine(inputs).catch(() => null);
+    const mapping = await refine(inputs, AUTO_CLASSIFY_LLM_FLOW).catch(() => null);
     if (!mapping || mapping.size === 0) { return entries; }
 
     let changed = 0;
@@ -391,6 +395,7 @@ async function refineLevel(
  */
 async function refineLabelsUnderParentDefault(
     inputs: LabelRefinementInput[],
+    flow: string = AUTO_CLASSIFY_LLM_FLOW,
 ): Promise<Map<string, string> | null> {
     const entries: KbEntry[] = inputs.map(input => ({
         sessionId: input.title,
@@ -401,6 +406,6 @@ async function refineLabelsUnderParentDefault(
         tags: [],
         createdAt: '',
     }));
-    return refineSubtypes(entries);
+    return refineSubtypes(entries, flow);
 }
 

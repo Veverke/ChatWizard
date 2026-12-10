@@ -272,6 +272,18 @@ export interface Session {
     /** Non-fatal parse errors encountered while reading the source file (e.g. invalid JSON lines).
      *  Skipped-line placeholders are NOT included here — they appear as Message entries instead. */
     parseErrors?: string[];
+    /**
+     * Present when the parser stopped before the end of the transcript because
+     * the source outgrew its read budget — the chat is indexed from a *prefix*
+     * of the conversation, not from all of it.
+     *
+     * This is deliberately not a `parseError`: nothing failed to parse, the
+     * remaining bytes were never read. A 170 MB `events.jsonl` (an agent-host
+     * session logs every tool event) is routine, so the Sessions view badges
+     * such a chat with ✂ instead of ⚠, and the reader's "Load all messages"
+     * re-reads the transcript without the budget (see `reparseSessionInFull`).
+     */
+    truncated?: SessionTruncation;
     /** Informational notes (e.g. Cursor recovered prompts from aiService only) — not parse failures */
     sourceNotes?: string[];
     /** Copilot Chronicle checkpoint data merged into this session (if available) */
@@ -313,6 +325,23 @@ export interface Session {
      * Populated by readGitContextAsync() during file indexing.
      */
     gitContext?: GitContext;
+}
+
+/**
+ * How far a parser got through a transcript that outgrew its read budget.
+ *
+ * Recorded on the session (and persisted in the cache) so every surface — the
+ * Sessions tree badge, its tooltip, the reader banner, the output channel — can
+ * say *the same thing* about a chat that is only partially indexed.
+ * `describeTruncation()` in `src/logs/parseProblems.ts` is that one sentence.
+ */
+export interface SessionTruncation {
+    /** Which read budget stopped the parse. */
+    limit: 'bytes' | 'events';
+    /** Bytes read (`limit: 'bytes'`) or events replayed (`limit: 'events'`). */
+    kept: number;
+    /** Size of the transcript on disk in bytes, when known. */
+    totalBytes?: number;
 }
 
 /** Copilot Chronicle checkpoint summary attached to a Copilot session */
@@ -390,6 +419,13 @@ export interface SessionSummary {
     interrupted?: boolean;
     /** True when the session has one or more non-fatal parse errors */
     hasParseErrors?: boolean;
+    /**
+     * True when the source transcript outgrew the parser's read budget, so this
+     * chat holds only the beginning of the conversation (see
+     * `Session.truncated`). Drives the ✂ badge in the Sessions tree — a capped
+     * chat is *incomplete*, which is strictly more than a damaged line.
+     */
+    isTruncated?: boolean;
     /** True when the session is being served from the ChatWizard archive (source file deleted) */
     archived?: boolean;
     /** True when the user explicitly archived this session via the context menu (vs. auto-archived due to source tool pruning) */

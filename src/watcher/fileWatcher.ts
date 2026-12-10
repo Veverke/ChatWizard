@@ -32,6 +32,7 @@ import { resolveClaudeProjectsPath, resolveClineStoragePath, resolveRooCodeStora
 import { WorkspaceScopeManager } from './workspaceScope';
 import { filterSessionsByWorkspaceScope, isPathInScope, isSessionInScope } from './sessionScopeFilter';
 import { getSharedChannel } from '../utils/logger';
+import { parseProblemLogLines } from '../logs/parseProblems';
 import {
     discoverClineTasksAsync,
     discoverRooCodeTasksAsync,
@@ -899,11 +900,14 @@ this.index.remove(taskId);
             title,
             reparse: async (): Promise<Session | undefined> => {
                 const result = parseCopilotAgentSession(sessionDir);
-                if (result.errors.length > 0) {
-                    this.channel.appendLine(
-                        `[warn] Copilot agent session parse errors in ${sessionDir}: ${result.errors.join('; ')}`
-                    );
-                }
+                this._logParseProblems({
+                    source: 'Copilot agent',
+                    where: sessionDir,
+                    errors: result.errors,
+                    truncation: result.session.truncated
+                        ? { fileName: 'events.jsonl', truncation: result.session.truncated }
+                        : undefined,
+                });
                 // Same acceptance rule the collectors use.
                 if (result.session.messages.length === 0 ||
                     result.session.createdAt === new Date(0).toISOString()) {
@@ -1238,9 +1242,14 @@ this.index.remove(taskId);
                 const result = parseCopilotAgentSession(info.sessionDir);
                 current++;
                 onProgress?.(current, total);
-                if (result.errors.length > 0) {
-                    this.channel.appendLine(`[warn] Copilot agent session parse errors in ${info.sessionDir}: ${result.errors.join('; ')}`);
-                }
+                this._logParseProblems({
+                    source: 'Copilot agent',
+                    where: info.sessionDir,
+                    errors: result.errors,
+                    truncation: result.session.truncated
+                        ? { fileName: 'events.jsonl', truncation: result.session.truncated }
+                        : undefined,
+                });
                 if (result.session.messages.length === 0 ||
                     result.session.createdAt === new Date(0).toISOString()) {
                     return null;
@@ -2071,6 +2080,25 @@ this.index.remove(taskId);
         return null;
     }
 
+    /**
+     * Writes the lines describing one parse pass — the capped-transcript line and
+     * the (non-fatal) parse-errors line — suppressing repeats.
+     *
+     * Both statements are stable for a given transcript state, and the
+     * agent-host handler re-parses on a 500 ms debounce *while the agent writes*,
+     * so an unguarded `appendLine` would repeat the same sentence on every
+     * append of a chat that is merely large or mildly damaged. The fingerprint is
+     * the whole line, so a *new* problem (a worse truncation, another bad line)
+     * still gets through.
+     */
+    private _logParseProblems(input: Parameters<typeof parseProblemLogLines>[0]): void {
+        for (const line of parseProblemLogLines(input)) {
+            if (this._loggedParseWarnings.has(line)) { continue; }
+            this._loggedParseWarnings.add(line);
+            this.channel.appendLine(line);
+        }
+    }
+
     /** Wires in a live session tracker that gets notified on every non-batch upsert. */
     public setLiveTracker(tracker: LiveSessionTracker): void {
         this._liveTracker = tracker;
@@ -2258,9 +2286,14 @@ this.index.remove(taskId);
             return;
         }
         const result = parseCopilotAgentSession(sessionDir);
-        if (result.errors.length > 0) {
-            this.channel.appendLine(`[warn] Copilot agent session parse errors in ${sessionDir}: ${result.errors.join('; ')}`);
-        }
+        this._logParseProblems({
+            source: 'Copilot agent',
+            where: sessionDir,
+            errors: result.errors,
+            truncation: result.session.truncated
+                ? { fileName: 'events.jsonl', truncation: result.session.truncated }
+                : undefined,
+        });
         if (result.session.messages.length === 0 ||
             result.session.createdAt === new Date(0).toISOString()) {
             this.channel.appendLine(`[skip] empty/epoch copilot agent session ${sessionId}`);
