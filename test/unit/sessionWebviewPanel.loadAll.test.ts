@@ -137,6 +137,169 @@ suite('SessionWebviewPanel – Load all messages', () => {
     });
 });
 
+/**
+ * The "Load all messages" button on a **capped** chat.
+ *
+ * The messages past the parser's read budget are not in the session at all, so
+ * streaming harder cannot reach them: the host has to re-read the transcript
+ * without the budget first. That re-read is the whole point of the ✂ flag — the
+ * regression it prevents is a button that spins and produces nothing.
+ */
+suite('SessionWebviewPanel – Load all messages on a capped transcript', () => {
+    const CAPPED_ID = 'capped-session';
+    const TRUNCATION = { limit: 'bytes' as const, kept: 50 * 1024 * 1024, totalBytes: 173_510_741 };
+
+    interface CappedHarness {
+        state: any;
+        posted: Posted[];
+        reparseCalls: number;
+        setReparse(fn: ((session: any) => Promise<any>) | undefined): void;
+    }
+
+    function messages(count: number, from = 0): any[] {
+        return Array.from({ length: count }, (_, i) => ({
+            id: `m-${from + i}`,
+            role: (from + i) % 2 === 0 ? 'user' : 'assistant',
+            content: `message ${from + i}`,
+            codeBlocks: [],
+        }));
+    }
+
+    function sessionWith(count: number, truncated: boolean): any {
+        return {
+            id: CAPPED_ID,
+            title: 'Troubleshoot failed deployment validation',
+            source: 'copilot',
+            workspaceId: 'copilot-agent',
+            filePath: 'c:\\Users\\me\\.copilot\\session-state\\s1\\events.jsonl',
+            messages: messages(count),
+            createdAt: '2026-11-24T11:35:26.080Z',
+            updatedAt: '2026-11-24T12:00:00.000Z',
+            ...(truncated ? { truncated: TRUNCATION } : {}),
+        };
+    }
+
+    function makeCappedHarness(cappedCount: number): CappedHarness {
+        const posted: Posted[] = [];
+        const session = sessionWith(cappedCount, true);
+        const visibleMessages = SessionWebviewPanel._visibleMessagesOf(session);
+        const state: any = {
+            session,
+            visibleMessages,
+            renderedMessages: new Array(visibleMessages.length).fill(null),
+            renderSignature: '',
+            windowStart: 0,
+            windowEnd: visibleMessages.length, // everything it has is already on screen
+            streamVersion: 1,
+            assistantLabel: 'Copilot',
+            panel: { webview: { postMessage: (m: Posted) => { posted.push(m); return true; } } },
+        };
+        (SessionWebviewPanel as any)._panelState.set(CAPPED_ID, state);
+
+        const harness: CappedHarness = {
+            state,
+            posted,
+            reparseCalls: 0,
+            setReparse(fn) {
+                (SessionWebviewPanel as any)._reparseFull = fn
+                    ? async (s: any) => { harness.reparseCalls++; return fn(s); }
+                    : undefined;
+            },
+        };
+        return harness;
+    }
+
+    teardown(() => {
+        (SessionWebviewPanel as any)._panelState.delete(CAPPED_ID);
+        (SessionWebviewPanel as any)._reparseFull = undefined;
+        SessionWebviewPanel._renderCache.clear();
+    });
+
+    test('re-reads the whole transcript, then streams every message it found', async () => {
+        const harness = makeCappedHarness(60);
+        harness.setReparse(async () => sessionWith(95, false));
+
+        await SessionWebviewPanel._loadAllMessages(CAPPED_ID);
+
+        assert.strictEqual(harness.reparseCalls, 1, 'the source is re-read exactly once');
+        assert.strictEqual(harness.state.session.truncated, undefined,
+            'the reader now shows a complete transcript');
+        assert.strictEqual(harness.state.visibleMessages.length, 95);
+        assert.strictEqual(harness.state.windowEnd, 95, 'every recovered message is loaded');
+
+        const done = harness.posted.filter(m => m.type === 'loadAllDone');
+        assert.strictEqual(done.length, 1);
+        assert.strictEqual(done[0].total, 95);
+        assert.strictEqual(done[0].hasMore, false);
+
+        // The turns the cap had hidden really reach the DOM, in order. Only the
+        // `loadAll` batches are considered: the re-render of the adopted session
+        // streams its own initial window first.
+        const indices = harness.posted
+            .filter(m => m.type === 'appendChunk' && m.loadAll === true)
+            .flatMap(m => [...String(m.messagesHtml).matchAll(/data-msg-idx="(\d+)"/g)]
+                .map(mm => Number(mm[1])));
+        assert.deepStrictEqual(indices, Array.from({ length: 45 }, (_, i) => 50 + i));
+    });
+
+    test('a second "Load all messages" does not re-read the source', async () => {
+        const harness = makeCappedHarness(60);
+        harness.setReparse(async () => sessionWith(95, false));
+
+        await SessionWebviewPanel._loadAllMessages(CAPPED_ID);
+        await SessionWebviewPanel._loadAllMessages(CAPPED_ID);
+
+        assert.strictEqual(harness.reparseCalls, 1,
+            'the transcript is no longer capped, so there is nothing to re-read');
+    });
+
+    test('a failed re-read keeps the turns it has and says why, once', async () => {
+        const harness = makeCappedHarness(60);
+        harness.setReparse(async () => undefined);
+
+        await SessionWebviewPanel._loadAllMessages(CAPPED_ID);
+
+        assert.strictEqual(harness.posted.filter(m => m.type === 'appendChunk').length, 0,
+            'nothing may be streamed from a session that did not change');
+        const failures = harness.posted.filter(m => m.type === 'truncationLoadFailed');
+        assert.strictEqual(failures.length, 1, 'the user is told, in place');
+        assert.match(String(failures[0].message), /later turns are missing/);
+        assert.match(String(failures[0].message), /still shows every turn/);
+        assert.strictEqual(harness.state.session.truncated, TRUNCATION,
+            'the chat stays flagged as capped (the button is the retry)');
+    });
+
+    test('a re-read that still comes back capped is reported, not silently accepted', async () => {
+        const harness = makeCappedHarness(60);
+        harness.setReparse(async () => sessionWith(60, true));
+
+        await SessionWebviewPanel._loadAllMessages(CAPPED_ID);
+
+        assert.strictEqual(harness.posted.filter(m => m.type === 'truncationLoadFailed').length, 1);
+        assert.strictEqual(harness.state.session.truncated, TRUNCATION);
+    });
+
+    test('with no re-parse wired, the capped chat reports instead of pretending', async () => {
+        const harness = makeCappedHarness(60);
+        harness.setReparse(undefined);
+
+        await SessionWebviewPanel._loadAllMessages(CAPPED_ID);
+
+        assert.strictEqual(harness.posted.filter(m => m.type === 'truncationLoadFailed').length, 1);
+    });
+
+    test('a complete chat never touches the re-parse hook', async () => {
+        const harness = makeCappedHarness(60);
+        harness.state.session = sessionWith(60, false);
+        harness.setReparse(async () => { throw new Error('must not be called'); });
+
+        await SessionWebviewPanel._loadAllMessages(CAPPED_ID);
+
+        assert.strictEqual(harness.reparseCalls, 0);
+        assert.strictEqual(harness.posted.filter(m => m.type === 'truncationLoadFailed').length, 0);
+    });
+});
+
 
 suite('SessionWebviewPanel – Load all messages UI wiring', () => {
     const html = (SessionWebviewPanel as any)._getShellHtml() as string;
@@ -179,5 +342,30 @@ suite('SessionWebviewPanel – Load all messages UI wiring', () => {
         const body = html.slice(at, at + 900);
         assert.ok(/_loadingAll = false/.test(body), 'spinner state cleared');
         assert.ok(/runSearch\(query\)/.test(body), 'queued search re-runs');
+    });
+
+    test('a capped chat keeps the button even when nothing is left to stream', () => {
+        // The rest of a capped transcript is not in memory at all, so hiding the
+        // button when `_hasMore` is false would hide the only way to get it.
+        assert.ok(
+            html.includes("loadAllBtn.style.display = (_hasMore || !!_truncation) ? 'inline-block' : 'none';"),
+            'the button visibility must consider the cap, not only the loaded window'
+        );
+        assert.ok(html.includes('Load full transcript'), 'the label says what it will do');
+    });
+
+    test('a capped chat shows a partial-transcript banner that can load the rest', () => {
+        assert.ok(html.includes('truncation-banner'), 'banner styling is present');
+        assert.ok(html.includes('Partial transcript'), 'banner wording is present');
+        assert.ok(html.includes('Load the full transcript'), 'banner carries the action');
+        assert.ok(!/Partial transcript[\s\S]{0,400}Parse errors/.test(html), 'the two banners stay distinct');
+    });
+
+    test('a failed full read is reported in place instead of a silent no-op', () => {
+        assert.ok(html.includes("data.type === 'truncationLoadFailed'"), 'host message is handled');
+        assert.ok(html.includes('showTruncationLoadFailure'), 'failure is rendered');
+        const at = html.indexOf("data.type === 'truncationLoadFailed'");
+        const body = html.slice(at, at + 500);
+        assert.ok(/_loadingAll = false/.test(body), 'the spinner is released so the retry is possible');
     });
 });

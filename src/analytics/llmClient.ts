@@ -7,7 +7,7 @@
 import * as vscode from 'vscode';
 import * as fs from 'fs';
 import { execSync, execFile } from 'child_process';
-import { createLogger } from '../utils/logger';
+import { createLogger, type BoundLogger } from '../utils/logger';
 
 const log = createLogger().withContext('LLM');
 
@@ -39,6 +39,18 @@ export interface LlmCompletionOptions {
     systemPrompt?: string;
     /** Timeout in milliseconds for the completion request. Default: 30_000 */
     timeoutMs?: number;
+    /**
+     * Which feature asked for this completion — `KB-LLM`, `Entities`,
+     * `ActionItems`, `Summary`, `CommandPurpose`, `CombineChats`, …
+     *
+     * Several flows share the free LLM, and every one of them logs through the
+     * same client, so a line reading `[INFO] [LLM] VS Code LM: selected …` said
+     * nothing about *what* was being classified. A flow is appended as a nested
+     * context (`[LLM > KB-LLM]`) to **every** line this call emits, so the
+     * output channel reads as a per-flow trace without the flows having to
+     * duplicate the provider-selection logging.
+     */
+    flow?: string;
 }
 
 // ── VS Code LM API provider ────────────────────────────────────────────────
@@ -65,6 +77,7 @@ async function tryVsCodeLm(
     systemPrompt: string | undefined,
     userContent: string,
     timeoutMs: number,
+    log: BoundLogger,
 ): Promise<string | null> {
     // 1) Try the explicit free Copilot model chain
     for (const filter of VSCODE_MODEL_CHAIN) {
@@ -79,7 +92,7 @@ async function tryVsCodeLm(
             if (model?.[0]) {
                 const name = model[0].name || model[0].family || filter.family;
                 log.info(`VS Code LM: selected ${name}`);
-                const raw = await doSendRequest(model[0], systemPrompt, userContent, timeoutMs);
+                const raw = await doSendRequest(model[0], systemPrompt, userContent, timeoutMs, log);
                 if (raw === null) {
                     log.warn(`VS Code LM: selected ${name} but sendRequest failed`);
                 } else {
@@ -104,7 +117,7 @@ async function tryVsCodeLm(
         if (any?.[0]) {
             const name = any[0].name || any[0].family || 'unknown';
             log.info(`VS Code LM: any-Copilot-model fallback selected ${name}`);
-            const raw = await doSendRequest(any[0], systemPrompt, userContent, timeoutMs);
+            const raw = await doSendRequest(any[0], systemPrompt, userContent, timeoutMs, log);
             if (raw === null) {
                 log.warn(`VS Code LM: any-Copilot-model fallback ${name} sendRequest failed`);
             } else {
@@ -124,6 +137,7 @@ async function doSendRequest(
     systemPrompt: string | undefined,
     userContent: string,
     timeoutMs: number,
+    log: BoundLogger,
 ): Promise<string | null> {
     try {
         // Build messages: some models don't honour systemPrompt option,
@@ -159,6 +173,7 @@ async function tryCursorCli(
     systemPrompt: string | undefined,
     userContent: string,
     timeoutMs: number,
+    log: BoundLogger,
 ): Promise<string | null> {
     // Build the prompt
     const finalContent = systemPrompt
@@ -335,6 +350,10 @@ export async function promptLlm(
     options?: LlmCompletionOptions,
 ): Promise<string | null> {
     const timeoutMs = options?.timeoutMs ?? 30_000;
+    // Every line this call emits — provider selection, model choice, failures —
+    // carries the requesting flow (`[LLM > KB-LLM]`), so the channel answers
+    // "which feature is asking the free LLM for something?" without a guess.
+    const callLog = options?.flow ? log.withContext(options.flow) : log;
 
     // Respect the user's LLM provider setting
     const provider = vscode.workspace
@@ -342,11 +361,11 @@ export async function promptLlm(
         .get<'auto' | 'vscode' | 'cursor'>('llmProvider', 'auto');
 
     if (provider === 'vscode') {
-        return await tryVsCodeLm(systemPrompt, userContent, timeoutMs);
+        return await tryVsCodeLm(systemPrompt, userContent, timeoutMs, callLog);
     }
 
     if (provider === 'cursor') {
-        return await tryCursorCli(systemPrompt, userContent, timeoutMs);
+        return await tryCursorCli(systemPrompt, userContent, timeoutMs, callLog);
     }
 
     // 'auto' — when running in Cursor, skip VS Code LM (it's never available)
@@ -360,13 +379,13 @@ export async function promptLlm(
     }
 
     // In VS Code: try VS Code LM API first, then Cursor CLI as fallback
-    const vscodeResult = await tryVsCodeLm(systemPrompt, userContent, timeoutMs);
+    const vscodeResult = await tryVsCodeLm(systemPrompt, userContent, timeoutMs, callLog);
     if (vscodeResult !== null) return vscodeResult;
 
-    const cursorResult = await tryCursorCli(systemPrompt, userContent, timeoutMs);
+    const cursorResult = await tryCursorCli(systemPrompt, userContent, timeoutMs, callLog);
     if (cursorResult !== null) return cursorResult;
 
-    log.warn('All LLM providers failed — returning null');
+    callLog.warn('All LLM providers failed — returning null');
     return null;
 }
 

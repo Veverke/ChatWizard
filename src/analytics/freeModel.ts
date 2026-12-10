@@ -58,6 +58,8 @@ export type FreeModelCompletion = (
     systemPrompt: string | undefined,
     userContent: string,
     timeoutMs: number,
+    /** Which flow is asking (see `FreeModelRequest.flow`) — carried into the logs. */
+    flow?: string,
 ) => Promise<string | null>;
 
 /** Injection points (tests, or a caller with its own provider). */
@@ -94,6 +96,16 @@ export interface FreeModelRequest<T = string> {
     retryRejectedAnswers?: boolean;
     /** Per-request timeout. Default: {@link FREE_MODEL_DEFAULT_TIMEOUT_MS}. */
     timeoutMs?: number;
+    /**
+     * Which feature is asking — `KB-LLM`, `AutoClassify`, `CommandPurpose`,
+     * `CombineChats`, …
+     *
+     * A dozen different flows share this one client, so without it every line
+     * `llmClient` writes (`[INFO] [LLM] VS Code LM: trying copilot/o4-mini`)
+     * describes the transport but not the request. The flow becomes a nested log
+     * context (`[LLM > CommandPurpose]`) for the whole call.
+     */
+    flow?: string;
     /** Extra attempts after a rate-limited request. Default: {@link FREE_MODEL_MAX_RETRIES}. */
     maxRetries?: number;
     /** Backoff base. Default: {@link FREE_MODEL_BASE_DELAY_MS}. */
@@ -172,8 +184,8 @@ function delay(ms: number): Promise<void> {
 async function loadCompletion(): Promise<FreeModelCompletion | undefined> {
     try {
         const mod = await import('./llmClient.js');
-        return (systemPrompt, userContent, timeoutMs) =>
-            mod.promptLlm(systemPrompt, userContent, { timeoutMs });
+        return (systemPrompt, userContent, timeoutMs, flow) =>
+            mod.promptLlm(systemPrompt, userContent, { timeoutMs, flow });
     } catch (err) {
         log.warn('LLM client unavailable: %s', err);
         return undefined;
@@ -240,7 +252,7 @@ async function run<T>(
         }
 
         try {
-            const raw = await complete(request.systemPrompt, request.userContent, timeoutMs);
+            const raw = await complete(request.systemPrompt, request.userContent, timeoutMs, request.flow);
             if (raw === null || raw === undefined) {
                 // No provider answered — another attempt cannot change that.
                 log.debug('no free model answered');

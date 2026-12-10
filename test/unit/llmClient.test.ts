@@ -56,6 +56,58 @@ suite('llmClient', () => {
             const result = await promptLlm(undefined, 'test');
             assert.strictEqual(result, null);
         });
+
+        /**
+         * Several flows share the free LLM (KB classification, the automatic
+         * classifier, command purposes, action items, …) and all of them log
+         * through this one client, so `[INFO] [LLM] VS Code LM: selected …` said
+         * nothing about *who* was asking. The flow now rides along as a nested
+         * context on every line the call emits.
+         */
+        test('every line a call emits cites the requesting flow', async () => {
+            mock = setupMockLmApi({ responseText: 'flow-aware response' });
+            const { promptLlm } = await import('../../src/analytics/llmClient.js');
+            const { getSharedChannel } = await import('../../src/utils/logger.js');
+            const channel = getSharedChannel();
+
+            const lines: string[] = [];
+            const original = channel.appendLine.bind(channel);
+            (channel as unknown as { appendLine: (v: string) => void }).appendLine = (v: string) => { lines.push(v); };
+            try {
+                const result = await promptLlm(undefined, 'test', { flow: 'KB-LLM' });
+                assert.strictEqual(result, 'flow-aware response');
+            } finally {
+                (channel as unknown as { appendLine: typeof original }).appendLine = original;
+            }
+
+            const llmLines = lines.filter(l => l.includes('[LLM'));
+            assert.ok(llmLines.length > 0, 'the call must log its provider selection');
+            assert.ok(
+                llmLines.every(l => l.includes('[LLM > KB-LLM]')),
+                `every line must name the flow, got: ${JSON.stringify(llmLines)}`
+            );
+        });
+
+        test('a call without a flow keeps the plain [LLM] context', async () => {
+            mock = setupMockLmApi({ responseText: 'anonymous response' });
+            const { promptLlm } = await import('../../src/analytics/llmClient.js');
+            const { getSharedChannel } = await import('../../src/utils/logger.js');
+            const channel = getSharedChannel();
+
+            const lines: string[] = [];
+            const original = channel.appendLine.bind(channel);
+            (channel as unknown as { appendLine: (v: string) => void }).appendLine = (v: string) => { lines.push(v); };
+            try {
+                await promptLlm(undefined, 'test');
+            } finally {
+                (channel as unknown as { appendLine: typeof original }).appendLine = original;
+            }
+
+            const llmLines = lines.filter(l => l.includes('[LLM'));
+            assert.ok(llmLines.length > 0, 'the call must log its provider selection');
+            assert.ok(llmLines.every(l => l.includes('[LLM]')), JSON.stringify(llmLines));
+            assert.ok(!llmLines.some(l => l.includes('[LLM >')), JSON.stringify(llmLines));
+        });
     });
 
     suite('isLlmAvailable', () => {

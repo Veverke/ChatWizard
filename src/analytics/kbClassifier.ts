@@ -10,7 +10,7 @@ import type { Session } from '../types/index';
 import type { KbEntryType } from '../types/kb';
 import { EMBEDDING_FALLBACK_CATEGORIES } from '../types/kb';
 import type { IEmbeddingEngine } from '../search/semanticContracts';
-import { classifySessionWithLlm } from './kbLlmClassifier';
+import { classifySessionWithLlm, KB_LLM_FLOW } from './kbLlmClassifier';
 import { classifySessionWithEmbedding } from './kbEmbeddingClassifier';
 import { createLogger } from '../utils/logger';
 
@@ -58,6 +58,9 @@ export interface CategoryClassification {
  * @param levels     How many folder levels to ask the model for. The knowledge
  *                     base uses 2 (topic + sub-topic); the automatic history
  *                     classifier uses up to 3.
+ * @param flow       Which feature is asking — stamped on every LLM log line this
+ *                     call produces (`[LLM > KB-LLM]` / `[LLM > AutoClassify]`).
+ *                     Defaults to the knowledge base.
  * @returns The best-matching category, optional subtype(s), and whether the LLM was used.
  */
 export async function classifySessionWithCategories(
@@ -65,12 +68,13 @@ export async function classifySessionWithCategories(
     categories: string[],
     embeddingEngine?: IEmbeddingEngine | null,
     levels: 2 | 3 = 2,
+    flow: string = KB_LLM_FLOW,
 ): Promise<CategoryClassification> {
     // Resolve which embedding engine to use
     const engine = resolveEngine(embeddingEngine);
 
     // Try LLM first — no predefined categories, it invents a label freely
-    const llmResult = await classifySessionWithLlm(session, levels);
+    const llmResult = await classifySessionWithLlm(session, levels, flow);
     if (llmResult) {
         return {
             type: llmResult.folder,

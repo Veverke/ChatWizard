@@ -150,10 +150,17 @@ export const CONDENSE_SYSTEM_PROMPT = [
     'Write compact Markdown bullet points, at most about 250 words. Do not add commentary about the task itself.',
 ].join('\n');
 
+/**
+ * Log label for the combine-chats flow (see `LlmCompletionOptions.flow`):
+ * both the per-chat condense pass and the final merge are this one feature.
+ */
+const COMBINE_LLM_FLOW = 'CombineChats';
+
 /** `1 chat` / `3 chats`. */
 function plural(count: number, one: string, many = `${one}s`): string {
     return count === 1 ? one : many;
 }
+
 
 /** Display name for a source, tolerating an unknown/absent one. */
 function sourceLabel(input: CombineSessionInput): string {
@@ -443,6 +450,7 @@ export async function combineChats(
                 userContent: buildCondensePrompt(usable[i], i, transcripts[i]),
                 timeoutMs: CONDENSE_TIMEOUT_MS,
                 maxRetries: 1,
+                flow: COMBINE_LLM_FLOW,
             }, deps);
 
             const trimmed = (digest ?? '').trim();
@@ -471,6 +479,7 @@ export async function combineChats(
         timeoutMs: MERGE_TIMEOUT_MS,
         // A merge is a one-shot, user-initiated action: do not retry a rejection.
         maxRetries: 0,
+        flow: COMBINE_LLM_FLOW,
     }, deps));
 
     const usedLlm = merged !== null;

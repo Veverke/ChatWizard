@@ -19,6 +19,7 @@ import {
 } from './sessionRenderer';
 import { buildEntityTypeGroups } from './sessionEntities';
 import { countTruncatedBlocks, isVisibleMessage, sessionRenderSignature } from '../utils/messageBlocks';
+import { describeTruncation } from '../logs/parseProblems';
 
 // ── Streaming constants ───────────────────────────────────────────────────────
 const INITIAL_WINDOW = 50;   // messages shown in initial render
@@ -154,6 +155,31 @@ export class SessionWebviewPanel {
             return;
         }
 
+        SessionWebviewPanel._adoptSession(session);
+    }
+
+    /**
+     * Replaces the session an open reader is showing and re-streams it from the
+     * first message.
+     *
+     * Shared by `refreshSession()` (a re-parse landed while the reader was open)
+     * and `_loadAllMessages()` (a capped transcript was re-read in full), so the
+     * two cannot drift: the render cache key, the visible-message list, the
+     * stream version bump and the initial-window stream are applied identically.
+     *
+     * Returns `false` when there is no reader for that session, or when it is
+     * already showing exactly this content (nothing to do).
+     */
+    private static _adoptSession(session: Session): boolean {
+        const state = SessionWebviewPanel._panelState.get(session.id);
+        if (!state) { return false; }
+
+        const signature = sessionRenderSignature(session);
+        if (signature === state.renderSignature) {
+            state.session = session;
+            return false;
+        }
+
         const visibleMessages = SessionWebviewPanel._visibleMessagesOf(session);
         state.session = session;
         state.visibleMessages = visibleMessages;
@@ -177,6 +203,7 @@ export class SessionWebviewPanel {
             undefined,
             { targetMsgIdx: null, targetBlockIdx: null, highlightColor: null, shouldScroll: false }
         );
+        return true;
     }
 
     /** Per-panel window / streaming state */
@@ -210,6 +237,20 @@ export class SessionWebviewPanel {
      */
     static _revealSessionFile:
         ((sessionId: string, filePath: string, archived: boolean) => void | Promise<void>) | undefined;
+
+    /**
+     * Re-reads a capped session's transcript **without** the parser's read
+     * budget, returning the complete session (and re-publishing it into the
+     * index/cache) or `undefined` when the source cannot be re-read.
+     *
+     * Wired from `extension.ts` to `reparseSessionInFull()`. Only reached from
+     * `_loadAllMessages()` on a session carrying `Session.truncated` — i.e. a
+     * capped chat whose reader pressed "Load all messages", the one explicit
+     * request for the whole conversation that exists anywhere in the extension.
+     * Undefined in tests and in hosts without the wiring, where a capped
+     * session simply keeps showing what it has.
+     */
+    static _reparseFull: ((session: Session) => Promise<Session | undefined>) | undefined;
 
     // ── Public entry point ────────────────────────────────────────────────────
 
@@ -481,6 +522,12 @@ export class SessionWebviewPanel {
             createdAt:        session.createdAt,
             model:            friendlyModelName(session.model),
             parseErrors:      session.parseErrors ?? [],
+            // A capped transcript: the reader says so in a banner and keeps its
+            // "Load all messages" button available even when every message it
+            // *has* is already on screen — pressing it re-reads the whole file.
+            truncation:       session.truncated
+                ? describeTruncation(path.basename(session.filePath), session.truncated)
+                : null,
             sourceNotes:      session.sourceNotes ?? [],
             filePath:         session.filePath,
             branch:           session.gitContext?.branch ?? session.chronicleData?.branch ?? null,
@@ -592,6 +639,14 @@ export class SessionWebviewPanel {
      * that only covers the initially loaded excerpt of a long session is useless,
      * so the reader loads the whole transcript first and re-runs the query.
      *
+     * **A capped session has a second, earlier step.** When the transcript
+     * outgrew the parser's read budget (`Session.truncated`), the messages past
+     * the cap are not in this session at all — streaming harder cannot reach
+     * them. The transcript is therefore re-read *without* the budget first
+     * (`_reparseCappedSession`), and the full session is then streamed from the
+     * top. This is the only place the budget is lifted, and only because the
+     * user asked for exactly that.
+     *
      * Chunks are sent with `loadAll: true` so the webview keeps its progress
      * indicator running until the final batch arrives. The operation aborts
      * silently when a newer render starts (streamVersion bump — panel re-show).
@@ -599,7 +654,17 @@ export class SessionWebviewPanel {
     static async _loadAllMessages(panelId: string): Promise<void> {
         const initial = SessionWebviewPanel._panelState.get(panelId);
         if (!initial) { return; }
-        const myVersion = initial.streamVersion;
+
+        if (initial.session.truncated) {
+            const complete = await SessionWebviewPanel._reparseCappedSession(panelId);
+            // A failed re-read leaves the transcript exactly as it was; the
+            // webview was told why, and its button stays available.
+            if (!complete) { return; }
+        }
+
+        const started = SessionWebviewPanel._panelState.get(panelId);
+        if (!started) { return; }
+        const myVersion = started.streamVersion;
 
         // Same overlap rule as _loadMoreMessages: wait for the initial window.
         await SessionWebviewPanel._waitForStreamIdle(panelId);
@@ -645,6 +710,82 @@ export class SessionWebviewPanel {
                 total,
             });
         }
+    }
+
+    /**
+     * Re-reads a capped session's transcript in full and shows the result.
+     *
+     * Returns `true` when the reader is now showing a *complete* transcript —
+     * including the case where the re-read produced the same content — and
+     * `false` when nothing better could be produced, in which case the webview
+     * is told once, by name, instead of the button appearing to do nothing.
+     *
+     * The result is a **snapshot** of the file as it is now: a later append is
+     * re-parsed under the budget again (the head only), which puts the ✂ back.
+     * That is deliberate — reading 170 MB on every 500 ms live re-parse is not
+     * an option — and it keeps the badge honest: a chat whose transcript is over
+     * the budget is always shown as a chat whose transcript is over the budget.
+     */
+    private static async _reparseCappedSession(panelId: string): Promise<boolean> {
+        const state = SessionWebviewPanel._panelState.get(panelId);
+        const session = state?.session;
+        if (!state || !session?.truncated) { return true; }
+
+        const reparse = SessionWebviewPanel._reparseFull;
+        if (!reparse) {
+            SessionWebviewPanel._channel?.appendLine(
+                `[warn] Session ${session.id}: transcript is capped and no full re-parse is wired; ` +
+                'showing what was indexed'
+            );
+            SessionWebviewPanel._postTruncationFailure(panelId, session);
+            return false;
+        }
+
+        let complete: Session | undefined;
+        try {
+            complete = await reparse(session);
+        } catch (err) {
+            SessionWebviewPanel._channel?.appendLine(
+                `[warn] Session ${session.id}: full transcript re-parse failed: ` +
+                `${err instanceof Error ? err.message : String(err)}`
+            );
+        }
+
+        // The re-parse is asynchronous and the index update that goes with it may
+        // already have re-rendered this reader (a `refreshSession` bump). Read the
+        // state again rather than trusting the object captured before the await.
+        const after = SessionWebviewPanel._panelState.get(panelId);
+        if (!after) { return false; }
+
+        if (!complete || complete.truncated) {
+            SessionWebviewPanel._postTruncationFailure(panelId, session);
+            return false;
+        }
+
+        // Skip the re-render when the change listener already adopted it.
+        if (sessionRenderSignature(after.session) !== sessionRenderSignature(complete)) {
+            SessionWebviewPanel._adoptSession(complete);
+        }
+
+        SessionWebviewPanel._channel?.appendLine(
+            `[info] Session ${session.id}: full transcript re-read — ` +
+            `${session.messages.length} → ${complete.messages.length} messages`
+        );
+        return true;
+    }
+
+    /** Tells the reader once that the whole transcript could not be read. */
+    private static _postTruncationFailure(panelId: string, session: Session): void {
+        const state = SessionWebviewPanel._panelState.get(panelId);
+        if (!state) { return; }
+        const reason = session.truncated
+            ? describeTruncation(path.basename(session.filePath), session.truncated)
+            : 'the transcript could not be re-read';
+        void state.panel.webview.postMessage({
+            type:    'truncationLoadFailed',
+            message: `Could not read the rest of this transcript (${reason}). ` +
+                'The chat still shows every turn ChatWizard could read.',
+        });
     }
 
     // ── Render helpers (delegate to sessionRenderer.ts) ─────────────────────
@@ -1023,6 +1164,33 @@ export class SessionWebviewPanel {
     }
     .parse-errors-banner ul { margin: 6px 0 0; padding-left: 1.5em; }
     .parse-errors-banner li { margin: 3px 0; font-family: var(--vscode-editor-font-family, monospace); font-size: 0.9em; }
+    /* A capped transcript: the chat is readable but incomplete — same family as
+       the parse banner, distinct glyph and wording, and it never claims an error. */
+    .truncation-banner {
+      background: rgba(200, 160, 0, 0.08);
+      border: 1px solid rgba(200, 160, 0, 0.35);
+      border-left: 3px solid #c8a800;
+      border-radius: var(--cw-radius);
+      padding: 10px 14px;
+      margin-bottom: 14px;
+      font-size: 0.85em;
+      color: var(--vscode-editorWarning-foreground, #c8a800);
+    }
+    .truncation-banner button {
+      margin-left: 6px;
+      font-size: 0.95em;
+      cursor: pointer;
+    }
+    .truncation-load-failed {
+      display: none;
+      background: rgba(200, 160, 0, 0.12);
+      border: 1px solid rgba(200, 160, 0, 0.35);
+      border-radius: var(--cw-radius);
+      padding: 8px 12px;
+      margin-bottom: 14px;
+      font-size: 0.85em;
+      color: var(--vscode-editorWarning-foreground, #c8a800);
+    }
     .source-notes-banner {
       background: rgba(0, 120, 212, 0.08);
       border: 1px solid rgba(0, 120, 212, 0.35);
@@ -1409,6 +1577,11 @@ ${cwInteractiveJs()}
   var _loadingAll  = false;
   // Search term waiting for the full transcript to arrive; re-run on completion.
   var _pendingSearchQuery = null;
+  // Description of a capped transcript (see Session.truncated), or null when
+  // this chat was indexed in full. While it is set, "Load all messages" stays
+  // available even with nothing left to stream: pressing it re-reads the whole
+  // source file (the host lifts the parser's read budget for it).
+  var _truncation = null;
   var _bookmarks   = [];  // Array<{ messageIndex: number, note: string|null, createdAt: string }>
   var _annotations = [];  // Array<{ messageIndex: number, text: string, createdAt: string, updatedAt: string|null }>
   // Feature 51 — the turn currently selected for removal, and the turn the
@@ -1611,19 +1784,48 @@ ${cwInteractiveJs()}
   }
 
   function updateLoadAllButton() {
-    loadAllBtn.style.display = _hasMore ? 'inline-block' : 'none';
+    // A capped transcript keeps the button: the rest of the chat is not in memory
+    // at all, so "nothing left to stream" does not mean "nothing left to load".
+    loadAllBtn.style.display = (_hasMore || !!_truncation) ? 'inline-block' : 'none';
     loadAllBtn.disabled = _loadingAll;
     loadAllBtn.classList.toggle('cw-loading', _loadingAll);
-    if (loadAllLbl) { loadAllLbl.textContent = _loadingAll ? 'Loading all messages\\u2026' : 'Load all messages'; }
+    if (loadAllLbl) {
+      loadAllLbl.textContent = _loadingAll
+        ? 'Loading all messages\\u2026'
+        : (_truncation ? 'Load full transcript' : 'Load all messages');
+    }
+    if (_truncation) {
+      loadAllBtn.title = 'This chat was too large to index in full. ' +
+        'Reads the entire transcript from disk, then loads every message.';
+    } else {
+      loadAllBtn.title = 'Load every message in this session, so search covers the whole chat';
+    }
   }
 
-  // Ask the host to stream every remaining message into the DOM.
+  // Ask the host to stream every remaining message into the DOM (and, for a
+  // capped transcript, to re-read the source file without the read budget first).
   function startLoadAll() {
-    if (_loadingAll || !_hasMore) { return; }
+    if (_loadingAll) { return; }
+    if (!_hasMore && !_truncation) { return; }
     _loadingAll = true;
     updateLoadAllButton();
     updateLoadMoreButton();
     vscode.postMessage({ type: 'loadAllMessages' });
+  }
+
+  // The host could not produce the rest of a capped transcript: say so once, in
+  // place, instead of leaving a button that looks like it did nothing.
+  function showTruncationLoadFailure(message) {
+    var el = document.getElementById('truncation-load-failed');
+    if (!el) {
+      el = document.createElement('div');
+      el.id = 'truncation-load-failed';
+      el.className = 'truncation-load-failed';
+      var container = document.getElementById('messages-container');
+      container.parentNode.insertBefore(el, container);
+    }
+    el.textContent = message;
+    el.style.display = 'block';
   }
 
   // Everything is in the DOM: drop the spinner and re-run the search that was
@@ -2501,6 +2703,26 @@ ${cwInteractiveJs()}
         container.insertBefore(banner, container.firstChild);
       }
 
+      // Capped-transcript banner — the chat parsed fine, it just is not all here.
+      // Deliberately a separate banner from the parse errors above (and it says
+      // what to do about it).
+      _truncation = data.truncation || null;
+      if (_truncation) {
+        var cutBanner = document.createElement('div');
+        cutBanner.className = 'truncation-banner';
+        cutBanner.id = 'truncation-banner';
+        cutBanner.innerHTML =
+          '&#9986; <strong>Partial transcript</strong> &mdash; ' + escH(_truncation) +
+          '. ChatWizard read only the beginning of this file.';
+        var cutBtn = document.createElement('button');
+        cutBtn.type = 'button';
+        cutBtn.textContent = 'Load the full transcript';
+        cutBtn.title = 'Reads the entire transcript from disk, then loads every message';
+        cutBtn.addEventListener('click', function() { startLoadAll(); });
+        cutBanner.appendChild(cutBtn);
+        container.insertBefore(cutBanner, container.firstChild);
+      }
+
       highlightAll();
 
       _hasMore     = !!data.hasMore;
@@ -2555,6 +2777,15 @@ ${cwInteractiveJs()}
       // guarantees the spinner is cleared even if the last chunk was dropped.
       _hasMore = !!data.hasMore;
       finishLoadAll();
+    }
+
+    if (data.type === 'truncationLoadFailed') {
+      // The rest of a capped transcript could not be read. Keep the button alive
+      // (it is the retry) and say what happened in place of a silent no-op.
+      _loadingAll = false;
+      updateLoadAllButton();
+      updateLoadMoreButton();
+      showTruncationLoadFailure(String(data.message || 'Could not read the rest of this transcript.'));
     }
 
     if (data.type === 'annotationUpdated') {

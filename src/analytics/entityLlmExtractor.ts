@@ -10,6 +10,9 @@
 import type { Session, ExtractedEntities } from '../types/index';
 import { promptLlm } from './llmClient';
 
+/** Log label for this flow (see `LlmCompletionOptions.flow`). */
+const ENTITIES_LLM_FLOW = 'Entities';
+
 // ── Prompt building ─────────────────────────────────────────────────────────
 
 export function buildEntitySystemPrompt(): string {
@@ -96,7 +99,7 @@ export async function extractEntitiesWithLlm(
         const systemPrompt = buildEntitySystemPrompt();
         const userContent = buildEntityUserPrompt(session);
 
-        const raw = await promptLlm(systemPrompt, userContent, { timeoutMs: 30_000 });
+        const raw = await promptLlm(systemPrompt, userContent, { timeoutMs: 30_000, flow: ENTITIES_LLM_FLOW });
         if (raw === null) { return null; }
 
         const parsed = parseEntityResponse(raw);

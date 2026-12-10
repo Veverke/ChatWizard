@@ -6,6 +6,9 @@
 import type { ActionItem } from '../types/index';
 import { promptLlm } from './llmClient';
 
+/** Log label for this flow (see `LlmCompletionOptions.flow`). */
+const ACTION_ITEM_VERIFIER_LLM_FLOW = 'ActionItemVerifier';
+
 // ── Prompt building ─────────────────────────────────────────────────────────
 
 function buildVerifySystemPrompt(): string {
@@ -91,7 +94,7 @@ export async function verifyActionItemsWithLlm(
         const systemPrompt = buildVerifySystemPrompt();
         const userContent = buildVerifyUserPrompt(sessionTitle, items);
 
-        const raw = await promptLlm(systemPrompt, userContent, { timeoutMs: 30_000 });
+        const raw = await promptLlm(systemPrompt, userContent, { timeoutMs: 30_000, flow: ACTION_ITEM_VERIFIER_LLM_FLOW });
         if (raw === null) { return items; }
 
         const { validIndices } = parseVerificationResponse(raw, items.length);
