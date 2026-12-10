@@ -62,6 +62,13 @@ const EXCLUDED_FILES = new Set([
     'semanticSearchPanel.ts',
     'semanticWiring.test.ts',
     'semanticIndexer.test.ts',
+    // The hot-path perf phases are skipped by `npm run test:coverage` on purpose
+    // (the CPU profiler they drive corrupts V8 coverage — see
+    // test/e2e/perfHotPaths.e2e.test.ts). Their modules are therefore only
+    // *loaded* by that run, so counting them would measure dead code. CI runs
+    // them in their own `npm run test:perf` step.
+    'perfHotPaths.e2e.test.ts',
+    'perfProbe.ts',
 ]);
 
 // ── Load the istanbul summary ─────────────────────────────────────────────────

@@ -31,15 +31,19 @@ import { LogViewFilters, matchesLogFilters } from './logFilters';
 import { MAX_EVENTS_PER_QUERY } from './logEventStore';
 import { LogEvent, LogEventFilter } from './types';
 
-/**
- * Rows requested per store round-trip.
- *
- * One full request is the common case (`limit` is at most the store's own row
- * cap), so a section normally needs a single query; the paging loop only runs
- * on when the budget is still unfilled after a full page — e.g. a Diff Explorer
- * page made mostly of `patch` file operations it does not render.
- */
-export const DEFAULT_SCOPED_EVENT_PAGE_SIZE = MAX_EVENTS_PER_QUERY;
+// Why the default page is the section's own budget
+// ------------------------------------------------
+// `getEvents` hydrates — JSON-parses — every row of a page *before* the
+// `accept` predicate and `matchesLogFilters` run here, so a page larger than
+// the section can render pays to parse rows that are discarded immediately.
+// In a host profile of the shipped extension that over-fetch made up the
+// majority of the per-refresh cost: a 5 000-row page feeding a 2 000-row
+// section, four sections per refresh, tens of refreshes per minute.
+//
+// The paging loop still covers the case where a full page yields too few
+// matching rows (e.g. a Diff Explorer page made mostly of `patch` file
+// operations it does not render), so a smaller page costs round-trips, never
+// correctness.
 
 /**
  * Safety valve: a store that ignored `offset` would otherwise loop forever.
@@ -62,7 +66,7 @@ export interface ScopedEventQuery {
     accept?: (event: LogEvent) => boolean;
     /** Maximum number of *matching* rows to return. */
     limit: number;
-    /** Rows per round-trip (defaults to `DEFAULT_SCOPED_EVENT_PAGE_SIZE`). */
+    /** Rows per round-trip (defaults to the section's own `limit` — see the note above). */
     pageSize?: number;
 }
 
@@ -86,7 +90,7 @@ export function queryScopedEvents(
     query: ScopedEventQuery
 ): ScopedEventResult {
     const limit = Math.max(1, Math.floor(query.limit));
-    const requestedPageSize = Math.floor(query.pageSize ?? DEFAULT_SCOPED_EVENT_PAGE_SIZE);
+    const requestedPageSize = Math.floor(query.pageSize ?? limit);
     const pageSize = Math.min(
         Math.max(1, requestedPageSize),
         MAX_EVENTS_PER_QUERY
