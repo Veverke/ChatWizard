@@ -52,7 +52,7 @@ import { parseCopilotAgentSession } from '../../src/parsers/copilotAgent';
 import type { Message, MessageBlock, Session } from '../../src/types/index';
 import { removeTempDir } from '../helpers/fsCleanup';
 import { formatSummary, ownerFromModulePath } from '../helpers/cpuProfileSummary';
-import { formatSample, measurePhase, type PerfProbeSample } from '../helpers/perfProbe';
+import { formatSample, measurePhase, measureProbeOverhead, type PerfProbeSample } from '../helpers/perfProbe';
 
 // ── Budgets ────────────────────────────────────────────────────────────────
 
@@ -280,6 +280,11 @@ suite('E2E perf: parsing a Copilot agent transcript stays linear', () => {
     test('doubling the transcript does not more than double the parse', async function () {
         this.timeout(240_000);
 
+        // The profiler's own cost, printed so the budgets below are honest: it
+        // must be far smaller than the work being measured.
+        const overhead = await measureProbeOverhead();
+        console.log(`[perf] profiler + event-loop overhead per phase: ${overhead.toFixed(1)}ms`);
+
         const smallDir = writeCopilotAgentTranscript(dir, 'session-small', TURNS_SMALL);
         const largeDir = writeCopilotAgentTranscript(dir, 'session-large', TURNS_SMALL * 2);
 
@@ -321,6 +326,13 @@ const OTHER_ROOT = 'c:\\src\\chatwizard';
 /** Chats in the active workspace; the noise store doubles only the *other* one. */
 const IN_SCOPE_SESSIONS = 40;
 const NOISE_SESSIONS = 200;
+
+/**
+ * Refreshes per measured phase. One refresh of one section is a few
+ * milliseconds — too few profiler samples to reason about — so the phase
+ * repeats it, exactly as a burst of debounced refreshes does in the real host.
+ */
+const SCOPED_QUERY_ITERATIONS = 5;
 
 /**
  * Seed a store: the active workspace's chats, plus `noise` chats from another.
@@ -404,7 +416,7 @@ suite('E2E perf: the scoped event query does not pay for other workspaces', () =
         assert.ok(sanity.returned > 0, 'the scope must match the seeded rows, or this proves nothing');
 
         const small = await measurePhase('scoped-200-noise', () => {
-            scopedQuery(service!);
+            for (let i = 0; i < SCOPED_QUERY_ITERATIONS; i++) { scopedQuery(service!); }
         }, { profileDir: PROFILE_DIR, ownerOf });
 
         // A second store: same in-scope rows, twice the unrelated rows.
@@ -413,7 +425,7 @@ suite('E2E perf: the scoped event query does not pay for other workspaces', () =
         try {
             seedStore(largeService, NOISE_SESSIONS * 2);
             const large = await measurePhase('scoped-400-noise', () => {
-                scopedQuery(largeService);
+                for (let i = 0; i < SCOPED_QUERY_ITERATIONS; i++) { scopedQuery(largeService); }
             }, { profileDir: PROFILE_DIR, ownerOf });
 
             report(small);

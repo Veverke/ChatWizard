@@ -51,11 +51,12 @@ function fixture(): CpuProfile {
 suite('cpuProfileSummary — reading a V8 profile', () => {
     test('the first delta is dropped, so the window is the work, not the start latency', () => {
         const summary = summarizeCpuProfile(fixture());
-        assert.strictEqual(summary.windowMs, 9000, 'only samples from index 1 on count');
+        // `timeDeltas` are microseconds in a V8 profile: 1000 + 5000 + 3000 µs.
+        assert.strictEqual(summary.windowMs, 9, 'only samples from index 1 on count');
         assert.strictEqual(summary.sampleCount, 3);
 
         const all = summarizeCpuProfile(fixture(), { skipFirstSample: false });
-        assert.strictEqual(all.windowMs, 10000);
+        assert.strictEqual(all.windowMs, 10, 'all four deltas: 1000 + 1000 + 5000 + 3000 µs');
         assert.strictEqual(all.sampleCount, 4);
     });
 
