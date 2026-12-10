@@ -84,26 +84,47 @@ suite('logWorkspaceScope — SQL clause', () => {
         assert.match(scope.clause, /workspace_path = ''/);
     });
 
-    test('each root is matched exactly and as a prefix', () => {
+    test('each root is matched exactly and as a prefix, in both separator flavours', () => {
         const scope = workspaceScopeClause([root]);
         assert.ok(scope);
 
-        // The clause matches what `normalizeWorkspacePath` produces, in both
-        // separator flavours, so `c:\x`, `C:\x` and `c:/x` all resolve. The
-        // patterns are LIKE literals, so metacharacters are escaped.
+        // The clause matches both separator flavours of the normalised root, so
+        // `c:\x`, `C:\x` and `c:/x` all resolve *on any host*: the store keeps
+        // the spelling the agent tool wrote. The patterns are LIKE literals, so
+        // metacharacters are escaped.
         const escape = (literal: string): string => literal.replace(/[\\%_]/g, (m) => `\\${m}`);
         const normalized = normalizeWorkspacePath(root);
+        const backslashed = normalized.replace(/\//g, '\\');
+        const forwarded = normalized.replace(/\\/g, '/');
         const expected = [
-            escape(normalized),
-            `${escape(normalized)}${escape(path.sep)}%`,
+            escape(backslashed),
+            `${escape(backslashed)}\\\\%`,
+            escape(forwarded),
+            `${escape(forwarded)}/%`,
         ];
-        const forward = normalized.replace(/\\/g, '/');
-        if (forward !== normalized) {
-            expected.push(escape(forward), `${escape(forward)}/%`);
-        }
 
         assert.deepStrictEqual(scope.params, expected);
         assert.match(scope.clause, /LIKE \? ESCAPE '\\'/);
+    });
+
+    test('a Windows-spelled root is matched in both flavours on a POSIX host too', () => {
+        // `normalizeWorkspacePath` folds separators to the host's `path.sep`, so
+        // on macOS/Linux a Windows-spelled root reaches the clause as
+        // `c:/src/selling`. The rows it has to match keep the spelling the agent
+        // tool wrote (`c:\src\selling`), so the clause must carry *both*
+        // patterns: emitting only the host flavour hid every such row from the
+        // SQL pre-filter while `workspacePathSpellingInScope` kept it, and the
+        // Commands view came up empty on macOS/Linux (caught by
+        // `test/e2e/perfHotPaths.e2e.test.ts`, 5 CI jobs red).
+        const windowsRoot = 'c:\\src\\selling';
+        const scope = workspaceScopeClause([windowsRoot]);
+        assert.ok(scope);
+
+        const escape = (literal: string): string => literal.replace(/[\\%_]/g, (m) => `\\${m}`);
+        assert.ok(scope.params.includes(escape('c:\\src\\selling')), 'the row as the agent wrote it');
+        assert.ok(scope.params.includes(`${escape('c:\\src\\selling')}\\\\%`), '…and below it');
+        assert.ok(scope.params.includes(escape('c:/src/selling')), 'and the forward-slash spelling');
+        assert.ok(scope.params.includes(`${escape('c:/src/selling')}/%`), '…and below that');
     });
 
     test('duplicate roots collapse so the query does not grow', () => {

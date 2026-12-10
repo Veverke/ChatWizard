@@ -20,7 +20,10 @@
  *  1. **Scaling, not stopwatch times.** Absolute milliseconds differ per machine
  *     and per CI runner, so each phase runs the *same work* over a 2x corpus and
  *     the budget is the growth factor. That is machine-independent, and it is
- *     what an accidental O(n^2) breaks.
+ *     what an accidental O(n^2) breaks. A shared runner can still stretch the
+ *     wall time of one phase without the code doing more work (the windows
+ *     runner descheduled `parse-large` for ~180ms), so a phase also passes when
+ *     its *CPU* growth is inside the same budget — see `assertScaling`.
  *  2. **The workload actually ran our code.** A profile of an empty workload is
  *     green and worthless, so every phase asserts that frames attributed to
  *     `src/**` own a meaningful share of the sampled window.
@@ -263,20 +266,66 @@ function assertHealthy(sample: PerfProbeSample): void {
     );
 }
 
-/** Growth factor between the small and the doubled corpus, with the numbers in the message. */
+/**
+ * Slack added to the CPU-time budget, in ms.
+ *
+ * `process.cpuUsage` is a whole-process counter with ~1ms granularity
+ * (`cache-60` measured 0ms for an 11ms phase), so a short phase cannot say
+ * anything with it. Below this floor the CPU time is not consulted at all and
+ * the wall-time budget decides alone.
+ */
+const MEASURABLE_CPU_MS = 20;
+
+/**
+ * Growth factor between the small and the doubled corpus, with the numbers in
+ * the message.
+ *
+ * Two metrics, deliberately. Wall time is what a user feels, but it is also the
+ * one thing a CI runner inflates without the code doing more work: on the
+ * windows-latest runner the `parse-large` phase spent ~180ms descheduled / in
+ * page faults (wall 382ms, CPU 203ms) and read as a 3.29x "super-linear path"
+ * while the process had burned only 1.62x the CPU of the small phase. So a
+ * phase passes when *either* metric is inside the budget: a genuine regression
+ * — a quadratic parse is ~4x — shows up in both, while a stall on the runner
+ * shows up in wall time only.
+ */
 function assertScaling(label: string, small: PerfProbeSample, large: PerfProbeSample): number {
     const ratio = small.wallMs > 0 ? large.wallMs / small.wallMs : Number.POSITIVE_INFINITY;
     // A baseline of a few ms is dominated by timer granularity and a stray GC,
     // so the budget is "linear growth plus a fixed slack" rather than a bare
     // ratio — otherwise a 3ms hiccup on a 4ms phase reads as a regression.
     const allowed = small.wallMs * MAX_SCALING + SCALING_FLOOR_MS;
-    assert.ok(
-        large.wallMs <= allowed,
-        `${label}: doubling the corpus grew the work ${ratio.toFixed(2)}x ` +
+
+    const cpuRatio = small.cpuMs > 0 ? large.cpuMs / small.cpuMs : Number.POSITIVE_INFINITY;
+    const allowedCpu = small.cpuMs * MAX_SCALING + SCALING_FLOOR_MS;
+    const cpuMeasured = small.cpuMs >= MEASURABLE_CPU_MS && large.cpuMs >= MEASURABLE_CPU_MS;
+
+    const wallOk = large.wallMs <= allowed;
+    const cpuOk = cpuMeasured && large.cpuMs <= allowedCpu;
+
+    const wallStory = `wall time grew ${ratio.toFixed(2)}x ` +
         `(${small.wallMs.toFixed(0)}ms -> ${large.wallMs.toFixed(0)}ms, budget ` +
-        `${allowed.toFixed(0)}ms = ${MAX_SCALING}x + ${SCALING_FLOOR_MS}ms) — that is a ` +
-        'super-linear path, not a slow machine',
+        `${allowed.toFixed(0)}ms = ${MAX_SCALING}x + ${SCALING_FLOOR_MS}ms)`;
+    const cpuStory = cpuMeasured
+        ? `the process burned ${cpuRatio.toFixed(2)}x the CPU ` +
+          `(${small.cpuMs.toFixed(0)}ms -> ${large.cpuMs.toFixed(0)}ms, budget ${allowedCpu.toFixed(0)}ms)`
+        : `CPU time is below the ${MEASURABLE_CPU_MS}ms measurement floor ` +
+          `(${small.cpuMs.toFixed(0)}ms -> ${large.cpuMs.toFixed(0)}ms)`;
+
+    assert.ok(
+        wallOk || cpuOk,
+        `${label}: doubling the corpus grew the work — ${wallStory}, and ${cpuStory}. ` +
+        'That is a super-linear path, not a slow machine',
     );
+
+    if (!wallOk) {
+        // Say so: a green run whose log shows 3x wall time must explain itself,
+        // otherwise the next reader hunts a regression that is not there.
+        console.log(
+            `[perf] ${label}: ${wallStory} — over budget, but ${cpuStory}, so the runner ` +
+            'stalled the phase instead of the code doing more work',
+        );
+    }
     return ratio;
 }
 

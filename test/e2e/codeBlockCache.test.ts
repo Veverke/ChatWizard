@@ -156,18 +156,38 @@ suite('CodeBlock & Prompt Cache (S4)', () => {
     // Performance
     // ------------------------------------------------------------------
 
-    test('getAllCodeBlocks() with 500 sessions + 10 blocks each: second call < 1ms', () => {
+    test('getAllCodeBlocks() with 500 sessions + 10 blocks each: a cache hit does not rebuild', () => {
         const sessions = Array.from({ length: 500 }, (_, i) => makeSession(i, 10));
         index.batchUpsert(sessions);
 
-        // Cold build
-        index.getAllCodeBlocks();
+        // Cold build: what one `getAllCodeBlocks()` over 5 000 blocks costs.
+        const coldStart = performance.now();
+        const cold = index.getAllCodeBlocks();
+        const coldMs = performance.now() - coldStart;
 
-        // Warm cache hit
-        const t0 = performance.now();
-        index.getAllCodeBlocks();
-        const elapsed = performance.now() - t0;
+        // A hit returns the cached array by reference, so it must cost a
+        // fraction of a build. Best-of-N rather than a single sample: this ran
+        // on a macos-latest runner at 29.31ms for a property read — a stall
+        // elsewhere on the VM, not a cache miss — and a lone `performance.now()`
+        // delta of a sub-millisecond operation cannot be a gate on a shared
+        // machine. A rebuild would cost ~`coldMs` on *every* sample.
+        const attempts = 20;
+        let best = Number.POSITIVE_INFINITY;
+        for (let i = 0; i < attempts; i++) {
+            const t0 = performance.now();
+            const cached = index.getAllCodeBlocks();
+            const elapsed = performance.now() - t0;
+            assert.strictEqual(cached, cold, 'a warm call must return the cached array, not a rebuild');
+            best = Math.min(best, elapsed);
+        }
 
-        assert.ok(elapsed < 10, `Cache hit should be < 10ms but got ${elapsed.toFixed(2)}ms`);
+        // The absolute 10ms floor keeps the original intent ("a hit is cheap"),
+        // the cold build keeps a rebuild from sneaking in under that floor.
+        const budgetMs = Math.max(10, coldMs);
+        assert.ok(
+            best < budgetMs,
+            `Cache hit should stay under ${budgetMs.toFixed(2)}ms (best of ${attempts}) ` +
+            `but got ${best.toFixed(2)}ms — the cold build took ${coldMs.toFixed(2)}ms`,
+        );
     });
 });

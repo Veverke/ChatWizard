@@ -108,6 +108,26 @@ export function workspacePathSpellingInScope(
 }
 
 /**
+ * The same root in both separator flavours (`c:\src\x` and `c:/src/x`), with
+ * the separator each spelling needs for its "below this root" prefix test.
+ *
+ * Both are emitted unconditionally — see the note in `workspaceScopeClause`.
+ */
+function separatorVariants(root: string): Array<{ text: string; separator: string }> {
+    const variants: Array<{ text: string; separator: string }> = [];
+    const seen = new Set<string>();
+    for (const variant of [
+        { text: root.replace(/\//g, '\\'), separator: '\\' },
+        { text: root.replace(/\\/g, '/'), separator: '/' },
+    ]) {
+        if (variant.text.length === 0 || seen.has(variant.text)) { continue; }
+        seen.add(variant.text);
+        variants.push(variant);
+    }
+    return variants;
+}
+
+/**
  * SQL translation of `workspacePathInScope` for the `agent_events` table.
  *
  * Returns `undefined` when no scope is set (callers then skip the clause).
@@ -115,6 +135,14 @@ export function workspacePathSpellingInScope(
  * in both separator flavours, because the store keeps paths exactly as the
  * agent tool wrote them (`c:\src\selling`, `C:\src\selling`, `c:/src/selling`
  * are all in the wild).
+ *
+ * Emitting both flavours matters because `normalizeWorkspacePath` folds the
+ * separators to the *host's* `path.sep` first: on macOS/Linux a Windows-spelled
+ * root arrives here already as `c:/src/selling`, so an "add the other flavour
+ * only when it differs from the normalised one" rule never produced the
+ * backslash patterns. The clause then matched no row for a store written on
+ * Windows while the trimming predicate kept those rows — the SQLite store and
+ * the in-memory fallback disagreed, and the Commands view came up empty.
  */
 export function workspaceScopeClause(
     workspacePaths: readonly string[] | undefined,
@@ -137,13 +165,7 @@ export function workspaceScopeClause(
     const params: string[] = [];
 
     for (const root of roots) {
-        const variants: Array<{ text: string; separator: string }> = [
-            { text: root, separator: path.sep },
-        ];
-        const forward = root.replace(/\\/g, '/');
-        if (forward !== root) { variants.push({ text: forward, separator: '/' }); }
-
-        for (const variant of variants) {
+        for (const variant of separatorVariants(root)) {
             tests.push(`${column} LIKE ? ESCAPE '\\'`);
             params.push(escapeLike(variant.text));
             tests.push(`${column} LIKE ? ESCAPE '\\'`);
