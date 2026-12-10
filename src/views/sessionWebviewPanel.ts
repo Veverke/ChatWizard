@@ -526,7 +526,7 @@ export class SessionWebviewPanel {
             // "Load all messages" button available even when every message it
             // *has* is already on screen — pressing it re-reads the whole file.
             truncation:       session.truncated
-                ? describeTruncation(path.basename(session.filePath), session.truncated)
+                ? describeTruncation(SessionWebviewPanel._truncationFile(session), session.truncated)
                 : null,
             sourceNotes:      session.sourceNotes ?? [],
             filePath:         session.filePath,
@@ -774,12 +774,23 @@ export class SessionWebviewPanel {
         return true;
     }
 
+    /**
+     * Name of the file a cap refers to.
+     *
+     * `Session.truncated.fileName` wins when present: a Cline session's
+     * `filePath` is its *directory*, so the bare basename would describe the
+     * folder as being megabytes of transcript.
+     */
+    private static _truncationFile(session: Session): string {
+        return session.truncated?.fileName ?? path.basename(session.filePath);
+    }
+
     /** Tells the reader once that the whole transcript could not be read. */
     private static _postTruncationFailure(panelId: string, session: Session): void {
         const state = SessionWebviewPanel._panelState.get(panelId);
         if (!state) { return; }
         const reason = session.truncated
-            ? describeTruncation(path.basename(session.filePath), session.truncated)
+            ? describeTruncation(SessionWebviewPanel._truncationFile(session), session.truncated)
             : 'the transcript could not be re-read';
         void state.panel.webview.postMessage({
             type:    'truncationLoadFailed',
@@ -2713,7 +2724,7 @@ ${cwInteractiveJs()}
         cutBanner.id = 'truncation-banner';
         cutBanner.innerHTML =
           '&#9986; <strong>Partial transcript</strong> &mdash; ' + escH(_truncation) +
-          '. ChatWizard read only the beginning of this file.';
+          '. Press <em>Load the full transcript</em> to read all of it.';
         var cutBtn = document.createElement('button');
         cutBtn.type = 'button';
         cutBtn.textContent = 'Load the full transcript';

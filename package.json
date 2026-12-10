@@ -201,94 +201,10 @@
         "icon": "$(settings-gear)"
       },
       {
-        "command": "chatwizard.sortByDate",
-        "title": "Sort by Date",
+        "command": "chatwizard.sortSessions",
+        "title": "Sort Sessions…",
         "category": "Chat Wizard",
-        "icon": "$(calendar)"
-      },
-      {
-        "command": "chatwizard.sortByDate.asc",
-        "title": "Sort by Date ↑",
-        "category": "Chat Wizard",
-        "icon": "$(arrow-up)"
-      },
-      {
-        "command": "chatwizard.sortByDate.desc",
-        "title": "Sort by Date ↓",
-        "category": "Chat Wizard",
-        "icon": "$(arrow-down)"
-      },
-      {
-        "command": "chatwizard.sortByWorkspace",
-        "title": "Sort by Workspace",
-        "category": "Chat Wizard",
-        "icon": "$(folder)"
-      },
-      {
-        "command": "chatwizard.sortByWorkspace.asc",
-        "title": "Sort by Workspace ↑",
-        "category": "Chat Wizard",
-        "icon": "$(arrow-up)"
-      },
-      {
-        "command": "chatwizard.sortByWorkspace.desc",
-        "title": "Sort by Workspace ↓",
-        "category": "Chat Wizard",
-        "icon": "$(arrow-down)"
-      },
-      {
-        "command": "chatwizard.sortByLength",
-        "title": "Sort by Length",
-        "category": "Chat Wizard",
-        "icon": "$(list-ordered)"
-      },
-      {
-        "command": "chatwizard.sortByLength.asc",
-        "title": "Sort by Length ↑",
-        "category": "Chat Wizard",
-        "icon": "$(arrow-up)"
-      },
-      {
-        "command": "chatwizard.sortByLength.desc",
-        "title": "Sort by Length ↓",
-        "category": "Chat Wizard",
-        "icon": "$(arrow-down)"
-      },
-      {
-        "command": "chatwizard.sortByTitle",
-        "title": "Sort Alphabetically",
-        "category": "Chat Wizard",
-        "icon": "$(case-sensitive)"
-      },
-      {
-        "command": "chatwizard.sortByTitle.asc",
-        "title": "Sort Alphabetically ↑",
-        "category": "Chat Wizard",
-        "icon": "$(arrow-up)"
-      },
-      {
-        "command": "chatwizard.sortByTitle.desc",
-        "title": "Sort Alphabetically ↓",
-        "category": "Chat Wizard",
-        "icon": "$(arrow-down)"
-      },
-      {
-        "command": "chatwizard.sortByModel",
-        "title": "Sort by Model",
-        "category": "Chat Wizard",
-        "icon": "$(symbol-event)"
-      },
-      {
-        "command": "chatwizard.sortByModel.asc",
-        "title": "Sort by Model ↑",
-        "category": "Chat Wizard",
-        "icon": "$(arrow-up)"
-      },
-      {
-        "command": "chatwizard.sortByModel.desc",
-        "title": "Sort by Model ↓",
-        "category": "Chat Wizard",
-        "icon": "$(arrow-down)"
+        "icon": "$(sort-precedence)"
       },
       {
         "command": "chatwizard.pinSession",
@@ -1066,11 +982,6 @@
           "group": "navigation@0"
         },
         {
-          "command": "chatwizard.configureSortOrder",
-          "when": "view == chatwizardSessions",
-          "group": "navigation@0"
-        },
-        {
           "command": "chatwizard.groupSessions",
           "when": "view == chatwizardSessions",
           "group": "navigation@0"
@@ -1086,79 +997,9 @@
           "group": "navigation@1"
         },
         {
-          "command": "chatwizard.sortByDate",
-          "when": "view == chatwizardSessions && chatwizard.sortKey != 'date'",
+          "command": "chatwizard.sortSessions",
+          "when": "view == chatwizardSessions",
           "group": "navigation@1"
-        },
-        {
-          "command": "chatwizard.sortByDate.asc",
-          "when": "view == chatwizardSessions && chatwizard.sortKey == 'date' && chatwizard.sortDir == 'asc'",
-          "group": "navigation@1"
-        },
-        {
-          "command": "chatwizard.sortByDate.desc",
-          "when": "view == chatwizardSessions && chatwizard.sortKey == 'date' && chatwizard.sortDir == 'desc'",
-          "group": "navigation@1"
-        },
-        {
-          "command": "chatwizard.sortByWorkspace",
-          "when": "view == chatwizardSessions && chatwizard.sortKey != 'workspace'",
-          "group": "navigation@2"
-        },
-        {
-          "command": "chatwizard.sortByWorkspace.asc",
-          "when": "view == chatwizardSessions && chatwizard.sortKey == 'workspace' && chatwizard.sortDir == 'asc'",
-          "group": "navigation@2"
-        },
-        {
-          "command": "chatwizard.sortByWorkspace.desc",
-          "when": "view == chatwizardSessions && chatwizard.sortKey == 'workspace' && chatwizard.sortDir == 'desc'",
-          "group": "navigation@2"
-        },
-        {
-          "command": "chatwizard.sortByLength",
-          "when": "view == chatwizardSessions && chatwizard.sortKey != 'length'",
-          "group": "navigation@3"
-        },
-        {
-          "command": "chatwizard.sortByLength.asc",
-          "when": "view == chatwizardSessions && chatwizard.sortKey == 'length' && chatwizard.sortDir == 'asc'",
-          "group": "navigation@3"
-        },
-        {
-          "command": "chatwizard.sortByLength.desc",
-          "when": "view == chatwizardSessions && chatwizard.sortKey == 'length' && chatwizard.sortDir == 'desc'",
-          "group": "navigation@3"
-        },
-        {
-          "command": "chatwizard.sortByTitle",
-          "when": "view == chatwizardSessions && chatwizard.sortKey != 'title'",
-          "group": "navigation@4"
-        },
-        {
-          "command": "chatwizard.sortByTitle.asc",
-          "when": "view == chatwizardSessions && chatwizard.sortKey == 'title' && chatwizard.sortDir == 'asc'",
-          "group": "navigation@4"
-        },
-        {
-          "command": "chatwizard.sortByTitle.desc",
-          "when": "view == chatwizardSessions && chatwizard.sortKey == 'title' && chatwizard.sortDir == 'desc'",
-          "group": "navigation@4"
-        },
-        {
-          "command": "chatwizard.sortByModel",
-          "when": "view == chatwizardSessions && chatwizard.sortKey != 'model'",
-          "group": "navigation@5"
-        },
-        {
-          "command": "chatwizard.sortByModel.asc",
-          "when": "view == chatwizardSessions && chatwizard.sortKey == 'model' && chatwizard.sortDir == 'asc'",
-          "group": "navigation@5"
-        },
-        {
-          "command": "chatwizard.sortByModel.desc",
-          "when": "view == chatwizardSessions && chatwizard.sortKey == 'model' && chatwizard.sortDir == 'desc'",
-          "group": "navigation@5"
         },
         {
           "command": "chatwizard.exportAll",
@@ -1556,63 +1397,7 @@
           "when": "false"
         },
         {
-          "command": "chatwizard.sortByDate",
-          "when": "false"
-        },
-        {
-          "command": "chatwizard.sortByDate.asc",
-          "when": "false"
-        },
-        {
-          "command": "chatwizard.sortByDate.desc",
-          "when": "false"
-        },
-        {
-          "command": "chatwizard.sortByWorkspace",
-          "when": "false"
-        },
-        {
-          "command": "chatwizard.sortByWorkspace.asc",
-          "when": "false"
-        },
-        {
-          "command": "chatwizard.sortByWorkspace.desc",
-          "when": "false"
-        },
-        {
-          "command": "chatwizard.sortByLength",
-          "when": "false"
-        },
-        {
-          "command": "chatwizard.sortByLength.asc",
-          "when": "false"
-        },
-        {
-          "command": "chatwizard.sortByLength.desc",
-          "when": "false"
-        },
-        {
-          "command": "chatwizard.sortByTitle",
-          "when": "false"
-        },
-        {
-          "command": "chatwizard.sortByTitle.asc",
-          "when": "false"
-        },
-        {
-          "command": "chatwizard.sortByTitle.desc",
-          "when": "false"
-        },
-        {
-          "command": "chatwizard.sortByModel",
-          "when": "false"
-        },
-        {
-          "command": "chatwizard.sortByModel.asc",
-          "when": "false"
-        },
-        {
-          "command": "chatwizard.sortByModel.desc",
+          "command": "chatwizard.sortSessions",
           "when": "false"
         },
         {

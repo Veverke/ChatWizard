@@ -342,6 +342,14 @@ export interface SessionTruncation {
     kept: number;
     /** Size of the transcript on disk in bytes, when known. */
     totalBytes?: number;
+    /**
+     * The capped file's own name, when the session's `filePath` does not name it.
+     *
+     * A Cline 4.x session's `filePath` is the session *directory*, so a cap on
+     * `<id>.messages.json` has to name that file or every surface would talk
+     * about the directory being "too large".
+     */
+    fileName?: string;
 }
 
 /** Copilot Chronicle checkpoint summary attached to a Copilot session */

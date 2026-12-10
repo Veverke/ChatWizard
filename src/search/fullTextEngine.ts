@@ -69,6 +69,41 @@ function tokenize(text: string): string[] {
 }
 
 /**
+ * Letter-by-letter acronyms: `S.O.L.I.D`, `U.S.A`, `e.g.`.
+ * Dots (or any single separator) between single letters, optional trailing one.
+ */
+const DOTTED_ACRONYM = /^(?:\p{L}\.)+\p{L}\.?$/u;
+
+/**
+ * The literal forms a plain-text query should be tried in.
+ *
+ * The query itself, plus — for a letter-by-letter acronym — the form with the
+ * dots removed: someone who types `S.O.L.I.D` means the principle, and the chat
+ * may spell it either way (`SOLID`, `S.O.L.I.D`). The word index cannot help
+ * here at all: it splits on every non-word character and drops tokens shorter
+ * than two characters, so `S.O.L.I.D` tokenizes to nothing.
+ */
+export function literalQueryVariants(text: string): string[] {
+    if (!DOTTED_ACRONYM.test(text)) { return [text]; }
+    const joined = text.replace(/\./g, '');
+    return joined && joined !== text ? [text, joined] : [text];
+}
+
+/** The earliest match of any needle in `content`, if there is one. */
+function firstMatchOf(
+    content: string,
+    needles: readonly (string | RegExp)[]
+): { offset: number; length: number } | undefined {
+    let best: { offset: number; length: number } | undefined;
+    for (const needle of needles) {
+        const match = findFirstMatch(content, needle);
+        if (match === undefined) { continue; }
+        if (best === undefined || match.offset < best.offset) { best = match; }
+    }
+    return best;
+}
+
+/**
  * Tokenize a user-supplied query and remove stop words.
  * Used when we want the most topically-meaningful tokens for search
  * (e.g. keyword AND search and relaxed OR scoring).
@@ -259,8 +294,6 @@ export class FullTextSearchEngine {
         this._contentVersions.delete(sessionId);
     }
 
-
-
     search(query: SearchQuery): SearchResponse {
         if (query.text === '') {
             return { results: [], totalCount: 0 };
@@ -285,156 +318,33 @@ export class FullTextSearchEngine {
                 return { results: [], totalCount: 0 };
             }
 
-            const searchStartMs = Date.now();
-            for (const session of this.sessions.values()) {
-                // SEC-5: time-box per-session regex search to prevent worst-case backtracking
-                if (Date.now() - searchStartMs > REGEX_SEARCH_TIMEOUT_MS) { break; }
-                if (!this._sessionPassesFilter(session, filter)) {
-                    continue;
-                }
-
-                for (let msgIdx = 0; msgIdx < session.messages.length; msgIdx++) {
-                    const message = session.messages[msgIdx];
-                    // Feature 51 — removed turns are not searchable.
-                    if (message.removed) { continue; }
-                    if (!this._roleAllowed(message.role, searchPrompts, searchResponses)) {
-                        continue;
-                    }
-
-                    const match = findFirstMatch(message.content, regex);
-                    if (match === undefined) {
-                        continue;
-                    }
-
-                    const { snippet, matchStart, matchEnd } = extractSnippet(
-                        message.content,
-                        match.offset,
-                        match.length
-                    );
-
-                    results.push({
-                        sessionId:    session.id,
-                        messageIndex: msgIdx,
-                        messageRole:  message.role,
-                        snippet,
-                        matchStart,
-                        matchEnd,
-                        score: 1,
-                    });
-                }
-            }
+            this._linearScan([regex], filter, searchPrompts, searchResponses, results);
         } else {
-            // Plain-text mode: use the inverted index.
+            // Plain-text mode: the inverted index, with a literal scan as the
+            // fallback for a query the tokenizer cannot express.
             const queryTokens = tokenize(query.text);
+
             if (queryTokens.length === 0) {
-                return { results: [], totalCount: 0 };
-            }
-
-            // Find candidate entries that contain ALL query tokens.
-            let candidateSet: Set<string> | undefined;
-
-            for (const token of queryTokens) {
-                // Try exact token first; fall back to de-pluralized form (e.g. "BDDs" → "BDD").
-                let postings = this.invertedIndex.get(token);
-                if ((postings === undefined || postings.size === 0) && token.length >= 4 && token.endsWith('s')) {
-                    const stem = token.slice(0, -1);
-                    if (stem.length >= 3) { postings = this.invertedIndex.get(stem); }
-                }
-                if (postings === undefined || postings.size === 0) {
-                    // Token is absent from the main index (hapax, or a boundary fragment of a
-                    // longer word — e.g. querying "he thing" where the text contains "the thing").
-                    // Skip it: remaining tokens still narrow the candidate set, and findFirstMatch
-                    // below performs the definitive substring verification.
-                    continue;
-                }
-
-                if (candidateSet === undefined) {
-                    candidateSet = new Set(postings);
-                } else {
-                    // Intersect.
-                    for (const entry of candidateSet) {
-                        if (!postings.has(entry)) {
-                            candidateSet.delete(entry);
-                        }
-                    }
-                }
-
-                if (candidateSet.size === 0) {
+                // A query the word index cannot answer at all: `S.O.L.I.D`,
+                // `C++`, `?!`. Tokenizing splits on every non-word character and
+                // keeps only tokens of two or more characters, so this query
+                // became *empty* — and an empty query used to mean "no
+                // results", for a term that is sitting in a transcript. Search
+                // it literally instead (single characters are still refused:
+                // they match everywhere and would make a full scan per
+                // keystroke).
+                if (query.text.trim().length < 2) {
                     return { results: [], totalCount: 0 };
                 }
-            }
-
-            if (candidateSet === undefined || candidateSet.size === 0) {
-                return { results: [], totalCount: 0 };
-            }
-
-            for (const entry of candidateSet) {
-                const colonIdx = entry.indexOf(':');
-                const sessionId = entry.slice(0, colonIdx);
-                const msgIdx    = parseInt(entry.slice(colonIdx + 1), 10);
-
-                const session = this.sessions.get(sessionId);
-                if (session === undefined) {
-                    continue;
-                }
-
-                if (!this._sessionPassesFilter(session, filter)) {
-                    continue;
-                }
-
-                // Sentinel msgIdx -1 means this posting came from the session title.
-                if (msgIdx === -1) {
-                    const titleTokenSet = new Set(tokenize(session.title));
-                    const score = queryTokens.filter(t => titleTokenSet.has(t)).length;
-                    results.push({
-                        sessionId:    session.id,
-                        messageIndex: -1,
-                        messageRole:  'user',
-                        snippet:      session.title,
-                        matchStart:   0,
-                        matchEnd:     session.title.length,
-                        score,
-                    });
-                    continue;
-                }
-
-                const message = session.messages[msgIdx];
-                if (message === undefined) {
-                    continue;
-                }
-                // Feature 51 — removed turns are not searchable.
-                if (message.removed) {
-                    continue;
-                }
-
-                if (!this._roleAllowed(message.role, searchPrompts, searchResponses)) {
-                    continue;
-                }
-
-                const match = findFirstMatch(message.content, query.text);
-                if (match === undefined) {
-                    continue;
-                }
-
-                const { snippet, matchStart, matchEnd } = extractSnippet(
-                    message.content,
-                    match.offset,
-                    match.length
+                this._linearScan(
+                    literalQueryVariants(query.text),
+                    filter,
+                    searchPrompts,
+                    searchResponses,
+                    results
                 );
-
-                // Score = number of query tokens found in this message.
-                const messageTokenSet = new Set(tokenize(message.content));
-                const score = queryTokens.filter(t => messageTokenSet.has(t)).length;
-
-                results.push({
-                    sessionId:    session.id,
-                    messageIndex: msgIdx,
-                    messageRole:  message.role,
-                    snippet,
-                    matchStart,
-                    matchEnd,
-                    score,
-                });
+            } else {
+                this._searchByTokens(query.text, queryTokens, filter, searchPrompts, searchResponses, results);
             }
         }
 
@@ -466,6 +376,186 @@ export class FullTextSearchEngine {
     }
 
     // ── Private helpers ──────────────────────────────────────────────────────
+
+    /**
+     * Plain-text search over the inverted index: intersect the postings of every
+     * query token, then verify each candidate message with a literal substring
+     * match (the index is tokenized, so it can only narrow).
+     */
+    private _searchByTokens(
+        queryText: string,
+        queryTokens: string[],
+        filter: NonNullable<SearchQuery['filter']>,
+        searchPrompts: boolean,
+        searchResponses: boolean,
+        results: SearchResult[]
+    ): void {
+        // Find candidate entries that contain ALL query tokens.
+        let candidateSet: Set<string> | undefined;
+
+        for (const token of queryTokens) {
+            // Try exact token first; fall back to de-pluralized form (e.g. "BDDs" → "BDD").
+            let postings = this.invertedIndex.get(token);
+            if ((postings === undefined || postings.size === 0) && token.length >= 4 && token.endsWith('s')) {
+                const stem = token.slice(0, -1);
+                if (stem.length >= 3) { postings = this.invertedIndex.get(stem); }
+            }
+            if (postings === undefined || postings.size === 0) {
+                // Token is absent from the main index (hapax, or a boundary fragment of a
+                // longer word — e.g. querying "he thing" where the text contains "the thing").
+                // Skip it: remaining tokens still narrow the candidate set, and findFirstMatch
+                // below performs the definitive substring verification.
+                continue;
+            }
+
+            if (candidateSet === undefined) {
+                candidateSet = new Set(postings);
+            } else {
+                // Intersect.
+                for (const entry of candidateSet) {
+                    if (!postings.has(entry)) {
+                        candidateSet.delete(entry);
+                    }
+                }
+            }
+
+            if (candidateSet.size === 0) {
+                return;
+            }
+        }
+
+        if (candidateSet === undefined || candidateSet.size === 0) {
+            return;
+        }
+
+        for (const entry of candidateSet) {
+            const colonIdx = entry.indexOf(':');
+            const sessionId = entry.slice(0, colonIdx);
+            const msgIdx    = parseInt(entry.slice(colonIdx + 1), 10);
+
+            const session = this.sessions.get(sessionId);
+            if (session === undefined) {
+                continue;
+            }
+
+            if (!this._sessionPassesFilter(session, filter)) {
+                continue;
+            }
+
+            // Sentinel msgIdx -1 means this posting came from the session title.
+            if (msgIdx === -1) {
+                const titleTokenSet = new Set(tokenize(session.title));
+                const score = queryTokens.filter(t => titleTokenSet.has(t)).length;
+                results.push({
+                    sessionId:    session.id,
+                    messageIndex: -1,
+                    messageRole:  'user',
+                    snippet:      session.title,
+                    matchStart:   0,
+                    matchEnd:     session.title.length,
+                    score,
+                });
+                continue;
+            }
+
+            const message = session.messages[msgIdx];
+            if (message === undefined) {
+                continue;
+            }
+            // Feature 51 — removed turns are not searchable.
+            if (message.removed) {
+                continue;
+            }
+
+            if (!this._roleAllowed(message.role, searchPrompts, searchResponses)) {
+                continue;
+            }
+
+            const match = findFirstMatch(message.content, queryText);
+            if (match === undefined) {
+                continue;
+            }
+
+            const { snippet, matchStart, matchEnd } = extractSnippet(
+                message.content,
+                match.offset,
+                match.length
+            );
+
+            // Score = number of query tokens found in this message.
+            const messageTokenSet = new Set(tokenize(message.content));
+            const score = queryTokens.filter(t => messageTokenSet.has(t)).length;
+
+            results.push({
+                sessionId:    session.id,
+                messageIndex: msgIdx,
+                messageRole:  message.role,
+                snippet,
+                matchStart,
+                matchEnd,
+                score,
+            });
+        }
+    }
+
+    /**
+     * Linear scan over every indexed session, matching one of `needles` in each
+     * message.
+     *
+     * The path for a regex query — and for a literal query the word index cannot
+     * serve at all, because tokenizing it leaves no token of two or more
+     * characters (`S.O.L.I.D`, `C++`, `?!`). Such a query used to be answered
+     * with "no results" without reading a single message, which is how a chat
+     * that plainly contains `S.O.L.I.D` came back empty.
+     *
+     * SEC-5: time-boxed like the regex path, so a query that matches everywhere
+     * cannot hold the extension host.
+     */
+    private _linearScan(
+        needles: readonly (string | RegExp)[],
+        filter: NonNullable<SearchQuery['filter']>,
+        searchPrompts: boolean,
+        searchResponses: boolean,
+        results: SearchResult[]
+    ): void {
+        const searchStartMs = Date.now();
+        for (const session of this.sessions.values()) {
+            if (Date.now() - searchStartMs > REGEX_SEARCH_TIMEOUT_MS) { break; }
+            if (!this._sessionPassesFilter(session, filter)) {
+                continue;
+            }
+
+            for (let msgIdx = 0; msgIdx < session.messages.length; msgIdx++) {
+                const message = session.messages[msgIdx];
+                // Feature 51 — removed turns are not searchable.
+                if (message.removed) { continue; }
+                if (!this._roleAllowed(message.role, searchPrompts, searchResponses)) {
+                    continue;
+                }
+
+                const match = firstMatchOf(message.content, needles);
+                if (match === undefined) {
+                    continue;
+                }
+
+                const { snippet, matchStart, matchEnd } = extractSnippet(
+                    message.content,
+                    match.offset,
+                    match.length
+                );
+
+                results.push({
+                    sessionId:    session.id,
+                    messageIndex: msgIdx,
+                    messageRole:  message.role,
+                    snippet,
+                    matchStart,
+                    matchEnd,
+                    score: 1,
+                });
+            }
+        }
+    }
 
     private _removeFromInvertedIndex(sessionId: string): void {
         const prefix = `${sessionId}:`;

@@ -484,7 +484,8 @@ export interface SortCriterion {
 
 export type SortStack = SortCriterion[];
 
-const DEFAULT_DIRECTION: Record<SortKey, SortDirection> = {
+/** Direction each sort key starts with — also drives the order of the sort menu. */
+export const DEFAULT_DIRECTION: Record<SortKey, SortDirection> = {
     date: 'desc',
     workspace: 'asc',
     length: 'desc',

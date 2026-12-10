@@ -21,13 +21,7 @@ const EXPECTED_COMMANDS = [
     'chatwizard.filterSessions',
     'chatwizard.filterCodeBlocks',
     'chatwizard.configureSortOrder',
-    'chatwizard.sortByDate',
-    'chatwizard.sortByDate.asc',
-    'chatwizard.sortByDate.desc',
-    'chatwizard.sortByWorkspace',
-    'chatwizard.sortByLength',
-    'chatwizard.sortByTitle',
-    'chatwizard.sortByModel',
+    'chatwizard.sortSessions',
     'chatwizard.pinSession',
     'chatwizard.unpinSession',
     'chatwizard.loadMoreSessions',
@@ -197,9 +191,9 @@ suite('Extension Lifecycle', function () {
     // ── Test 3e: Create Folder lives in the Sessions title bar, left of the sort ──
     // Folders could only be created from the palette or a folder's context menu.
     // The title-bar button creates a root folder, so it must render to the left
-    // of the per-field sort buttons (same "navigation" group, lower order → left).
+    // of the sort button (same "navigation" group, lower order → left).
 
-    test('Sessions view title bar offers Create Folder left of the sort buttons', () => {
+    test('Sessions view title bar offers Create Folder left of the sort button', () => {
         const ext = vscode.extensions.getExtension(EXTENSION_ID);
         assert.ok(ext, 'extension must be present');
 
@@ -216,8 +210,8 @@ suite('Extension Lifecycle', function () {
         const createFolderIdx = titleItems.findIndex(i => i.command === 'chatwizard.createFolder');
         assert.notStrictEqual(createFolderIdx, -1, 'Create Folder is not contributed to the Sessions view/title toolbar');
 
-        const firstSortIdx = titleItems.findIndex(i => i.command.startsWith('chatwizard.sortBy'));
-        assert.notStrictEqual(firstSortIdx, -1, 'No sort buttons declared in the Sessions view/title toolbar');
+        const firstSortIdx = titleItems.findIndex(i => i.command === 'chatwizard.sortSessions');
+        assert.notStrictEqual(firstSortIdx, -1, 'No sort button declared in the Sessions view/title toolbar');
 
         // "navigation@N" → { name: 'navigation', order: N } — VS Code renders the
         // navigation group first and orders its items by N (ties: declaration order).
@@ -229,11 +223,11 @@ suite('Extension Lifecycle', function () {
         const firstSortGroup = groupOf(titleItems[firstSortIdx]);
 
         assert.strictEqual(createFolderGroup.name, 'navigation', 'Create Folder must sit in the toolbar\'s navigation group');
-        assert.strictEqual(firstSortGroup.name, 'navigation', 'Sort buttons must sit in the toolbar\'s navigation group');
+        assert.strictEqual(firstSortGroup.name, 'navigation', 'The sort button must sit in the toolbar\'s navigation group');
         assert.ok(
             createFolderGroup.order < firstSortGroup.order
             || (createFolderGroup.order === firstSortGroup.order && createFolderIdx < firstSortIdx),
-            'Create Folder must be ordered before the sort buttons so it renders to their left',
+            'Create Folder must be ordered before the sort button so it renders to its left',
         );
 
         // A view/title item only renders as an icon button when the command declares one.
@@ -299,4 +293,54 @@ suite('Extension Lifecycle', function () {
         assert.ok(command, 'chatwizard.selectFolderFilter is not declared in contributes.commands');
         assert.strictEqual(command?.icon, '$(checklist)', 'Select Folders to Filter needs an icon to render as a title-bar button');
     });
+
+    // ── Test 3h: the Sessions title bar carries a single sort button ──────────
+    // The per-field sort buttons (15 commands: field × { base, .asc, .desc },
+    // each shown by a `when` clause) were merged into one "Sort Sessions…"
+    // button whose quickPick offers every field × direction, in the spirit of
+    // "Configure Sort Order…". This guards against the buttons creeping back.
+
+    test('Sessions view title bar exposes a single sort button', () => {
+        const ext = vscode.extensions.getExtension(EXTENSION_ID);
+        assert.ok(ext, 'extension must be present');
+
+        const pkg = ext!.packageJSON as {
+            contributes?: {
+                commands?: Array<{ command: string; icon?: string }>;
+                menus?: Record<string, Array<{ command: string; when?: string; group?: string }>>;
+            };
+        };
+
+        const titleItems = (pkg.contributes?.menus?.['view/title'] ?? [])
+            .filter(item => (item.when ?? '').includes('view == chatwizardSessions'));
+
+        const sortItems = titleItems.filter(i => i.command === 'chatwizard.sortSessions');
+        assert.strictEqual(sortItems.length, 1, 'The Sessions toolbar must carry exactly one sort button');
+
+        const legacyTitleItems = titleItems.filter(i => i.command.startsWith('chatwizard.sortBy'));
+        assert.deepStrictEqual(
+            legacyTitleItems.map(i => i.command),
+            [],
+            'Per-field sort buttons must not be contributed anymore — they live inside the sort menu',
+        );
+
+        const declaredCommands = pkg.contributes?.commands ?? [];
+        const legacyCommands = declaredCommands
+            .filter(c => c.command.startsWith('chatwizard.sortBy'))
+            .map(c => c.command);
+        assert.deepStrictEqual(
+            legacyCommands,
+            [],
+            'Per-field sort commands must not be declared anymore — use chatwizard.sortSessions',
+        );
+
+        const sortCommand = declaredCommands.find(c => c.command === 'chatwizard.sortSessions');
+        assert.ok(sortCommand, 'chatwizard.sortSessions is not declared in contributes.commands');
+        assert.strictEqual(
+            sortCommand?.icon,
+            '$(sort-precedence)',
+            'The sort button needs an icon to render as a title-bar button',
+        );
+    });
+
 });

@@ -40,6 +40,7 @@ import {
     getClineV4SessionsRoot,
 } from '../readers/clineWorkspace';
 import { parseClineTask, parseClineV4Session } from '../parsers/cline';
+import { isIndexableSession } from '../parsers/sessionAcceptance';
 import { discoverCursorWorkspacesAsync, getCursorGlobalDbPath } from '../readers/cursorWorkspace';
 import { parseCursorWorkspace, parseCursorGlobalDb } from '../parsers/cursor';
 import { discoverWindsurfWorkspacesAsync } from '../readers/windsurfWorkspace';
@@ -1284,11 +1285,15 @@ this.index.remove(taskId);
                 const result = await parseClineTask(task.storageDir);
                 current++;
                 onProgress?.(current, total);
-                if (result.errors.length > 0) {
-                    this.channel.appendLine(`[warn] Cline parse errors in ${task.storageDir}: ${result.errors.join('; ')}`);
-                }
-                if (result.session.messages.length === 0 ||
-                    result.session.createdAt === new Date(0).toISOString()) {
+                this._logParseProblems({
+                    source: 'Cline',
+                    where: task.storageDir,
+                    errors: result.errors,
+                    truncation: result.session.truncated
+                        ? { truncation: result.session.truncated }
+                        : undefined,
+                });
+                if (!isIndexableSession(result.session)) {
                     return null;
                 }
                 return result.session;
@@ -1341,11 +1346,15 @@ this.index.remove(taskId);
                 const result = await parseClineV4Session(info.storageDir);
                 current++;
                 onProgress?.(current, total);
-                if (result.errors.length > 0) {
-                    this.channel.appendLine(`[warn] Cline 4.x parse errors in ${info.storageDir}: ${result.errors.join('; ')}`);
-                }
-                if (result.session.messages.length === 0 ||
-                    result.session.createdAt === new Date(0).toISOString()) {
+                this._logParseProblems({
+                    source: 'Cline 4.x',
+                    where: info.storageDir,
+                    errors: result.errors,
+                    truncation: result.session.truncated
+                        ? { truncation: result.session.truncated }
+                        : undefined,
+                });
+                if (!isIndexableSession(result.session)) {
                     return null;
                 }
                 return result.session;
@@ -1378,11 +1387,15 @@ this.index.remove(taskId);
                 const result = await parseClineTask(task.storageDir, undefined, 'roocode');
                 current++;
                 onProgress?.(current, total);
-                if (result.errors.length > 0) {
-                    this.channel.appendLine(`[warn] Roo Code parse errors in ${task.storageDir}: ${result.errors.join('; ')}`);
-                }
-                if (result.session.messages.length === 0 ||
-                    result.session.createdAt === new Date(0).toISOString()) {
+                this._logParseProblems({
+                    source: 'Roo Code',
+                    where: task.storageDir,
+                    errors: result.errors,
+                    truncation: result.session.truncated
+                        ? { truncation: result.session.truncated }
+                        : undefined,
+                });
+                if (!isIndexableSession(result.session)) {
                     return null;
                 }
                 return result.session;
@@ -2229,11 +2242,15 @@ this.index.remove(taskId);
         const taskDir = path.dirname(uri.fsPath);
         const taskId = path.basename(taskDir);
         const result = await parseClineTask(taskDir);
-        if (result.errors.length > 0) {
-            this.channel.appendLine(`[warn] Cline parse errors in ${taskDir}: ${result.errors.join('; ')}`);
-        }
-        if (result.session.messages.length === 0 ||
-            result.session.createdAt === new Date(0).toISOString()) {
+        this._logParseProblems({
+            source: 'Cline',
+            where: taskDir,
+            errors: result.errors,
+            truncation: result.session.truncated
+                ? { truncation: result.session.truncated }
+                : undefined,
+        });
+        if (!isIndexableSession(result.session)) {
             this.channel.appendLine(`[skip] empty/epoch cline session ${taskId}`);
             return;
         }
@@ -2334,11 +2351,15 @@ this.index.remove(taskId);
     private async onClineV4SessionDirChanged(sessionDir: string): Promise<void> {
         const sessionId = path.basename(sessionDir);
         const result = await parseClineV4Session(sessionDir);
-        if (result.errors.length > 0) {
-            this.channel.appendLine(`[warn] Cline 4.x parse errors in ${sessionDir}: ${result.errors.join('; ')}`);
-        }
-        if (result.session.messages.length === 0 ||
-            result.session.createdAt === new Date(0).toISOString()) {
+        this._logParseProblems({
+            source: 'Cline 4.x',
+            where: sessionDir,
+            errors: result.errors,
+            truncation: result.session.truncated
+                ? { truncation: result.session.truncated }
+                : undefined,
+        });
+        if (!isIndexableSession(result.session)) {
             this.channel.appendLine(`[skip] empty/epoch cline 4.x session ${sessionId}`);
             return;
         }
@@ -2357,11 +2378,15 @@ this.index.remove(taskId);
         const taskDir = path.dirname(uri.fsPath);
         const taskId = path.basename(taskDir);
         const result = await parseClineTask(taskDir, undefined, 'roocode');
-        if (result.errors.length > 0) {
-            this.channel.appendLine(`[warn] Roo Code parse errors in ${taskDir}: ${result.errors.join('; ')}`);
-        }
-        if (result.session.messages.length === 0 ||
-            result.session.createdAt === new Date(0).toISOString()) {
+        this._logParseProblems({
+            source: 'Roo Code',
+            where: taskDir,
+            errors: result.errors,
+            truncation: result.session.truncated
+                ? { truncation: result.session.truncated }
+                : undefined,
+        });
+        if (!isIndexableSession(result.session)) {
             this.channel.appendLine(`[skip] empty/epoch roocode session ${taskId}`);
             return;
         }

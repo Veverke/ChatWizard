@@ -293,8 +293,15 @@ Use the toolbar icons to toggle grouping and change sort order.
 - **Context (auto-classified)** — the [automatic topic tree](#automatic-classification-group-by-context)
 - **None** — a flat list
 
-**Sort by** (each click toggles ascending/descending):
-- Date, Title, Workspace, Length (message count), or Model
+**Sort by** (toolbar → **Sort Sessions…**): a single button opens a picker that lists every option — the applied one is ticked:
+
+- **Date ↓ / ↑** — newest / oldest first
+- **Workspace ↑ / ↓** — A → Z / Z → A
+- **Length ↓ / ↑** — most / fewest messages first
+- **Title ↑ / ↓** — A → Z / Z → A
+- **Model ↑ / ↓** — A → Z / Z → A
+
+The same picker ends with **Configure Sort Order…** (multi-key sorting) and **Reset to Default** (Date ↓).
 
 **Multi-key sorting** (e.g. "by workspace, then by date descending"):
 
@@ -391,7 +398,7 @@ Pin important sessions so they float to the top. Use the **📌 pin icon** on th
 
 Organize sessions into folders for project-level grouping:
 
-- **Create a folder:** the **new-folder** icon in the Sessions view title — just left of the sort buttons — or `Ctrl+Shift+P` → **Chat Wizard: Create Folder**; both create a folder at the root
+- **Create a folder:** the **new-folder** icon in the Sessions view title — just left of the **Sort Sessions…** button — or `Ctrl+Shift+P` → **Chat Wizard: Create Folder**; both create a folder at the root
 - **Subfolders:** right-click a folder → **Create Subfolder**
 - **Rename / delete:** right-click a folder → **Rename Folder** / **Delete Folder** (sessions inside are unlinked, not deleted)
 - **Move a session:** right-click a session → **Move Session to Folder…**, or drag-and-drop it onto a folder
@@ -516,7 +523,7 @@ Right-click any session for the full action menu:
 | Add Bookmark… / Remove Bookmark… | Bookmark the session (with an optional note) |
 | Move Session to Folder… | Organize into a session folder |
 
-Related title-bar actions: **Filter Sessions**, **Group Sessions**, **Configure Sort Order**, **Export All/Selected**, and the per-field sort buttons.
+Related title-bar actions: **Filter Sessions**, **Group Sessions**, **Sort Sessions…** (which also opens **Configure Sort Order…**), **Export All/Selected**.
 
 ---
 
@@ -577,6 +584,7 @@ A response arrives with its reasoning / tool-call text too, so an aborted run (n
 - The sticky toolbar carries a **Load all messages** button that streams the full transcript in 20-message batches, with a spinner and a *Loading all messages…* label.
 - The per-batch **Load more messages…** button stays for incremental reading; it is hidden while a full load runs (it would only append the same ranges).
 - The button disappears once everything is loaded.
+- **A chat whose transcript was too large to read** keeps the button, labelled **Load full transcript**. Copilot agent sessions (`events.jsonl`) and Cline / Roo Code tasks (`<id>.messages.json`, `api_conversation_history.json`) are parsed against a 50 MB / 50 000-turn budget so a huge chat cannot stall a startup; such a chat is badged ✂ in Sessions, opens with a *Partial transcript* banner naming the file, and pressing the button **re-reads that one file from disk with the budget lifted** — then streams every recovered turn. The ✂ badge, the banner and its ⚠ are gone afterwards, and search covers the whole conversation. If the file cannot produce anything, the reader says so in place instead of leaving a button that looks like it did nothing.
 
 ### Actions in the Turn
 
@@ -1545,7 +1553,7 @@ The Commands panel has no separate enable flag: it reuses the source toggles abo
 
 ## Commands Reference
 
-The palette stays deliberately short: **seven category commands** each open a QuickPick, plus the handful of standalone commands listed below. Everything else — per-field sort buttons, grouping toggles, paging, tag / folder / archive actions and the Commands-panel row actions — lives in the view toolbars and context menus, so the palette never grows into a wall of near-identical entries. Commands that need a session use the row currently selected in the Sessions panel when you run them from the palette.
+The palette stays deliberately short: **seven category commands** each open a QuickPick, plus the handful of standalone commands listed below. Everything else — the sort menu, grouping toggles, paging, tag / folder / archive actions and the Commands-panel row actions — lives in the view toolbars and context menus, so the palette never grows into a wall of near-identical entries. Commands that need a session use the row currently selected in the Sessions panel when you run them from the palette.
 
 ### Command-palette groups
 
@@ -1595,16 +1603,16 @@ These stay out of the palette because they act on the item you are pointing at:
 |------|---------|
 | Session context menu | Pin/Unpin · Export to Markdown · Export Selected… · Inject as Context… · Reveal in Explorer · Archive Session · Delete Archived Session · Add/Remove Tag · Regenerate Summary · Regenerate Title(s) · Set Session Status… · Add/Remove Bookmark… · Move Session to Folder… |
 | Folder context menu | Create Subfolder · Rename Folder · Delete Folder · Export Folder to Markdown… |
-| Session title bar | Filter Sessions · Select Folders to Filter… · Clear Folder Filter (only while a folder filter is on) · Group Sessions… · Configure Sort Order · Create Folder · Combine Chats · per-field sort buttons · Export All · Export Selected · Filter by Status |
+| Session title bar | Filter Sessions · Select Folders to Filter… · Clear Folder Filter (only while a folder filter is on) · Group Sessions… · Create Folder · Combine Chats · Sort Sessions… (every field × direction, plus Configure Sort Order… and Reset to Default) · Export All · Export Selected · Filter by Status |
 | Code Blocks title bar | Filter Code Blocks · Group/Ungroup · sort by Date / Workspace / Length / Session Title / Language |
 | Commands title bar | Refresh Commands · Filter Agent Logs… · Show Details for Selection |
 | Logs row menus | Copy · Open Session · Show Details · Run in Terminal · Open Visual Diff · Open Patch · Copy Change · Open File |
 
-### Sort variants
+### Sort commands
 
-Each sort button cycles `command` → `.asc` → `.desc`:
+The Sessions view exposes **one** sort command — `chatwizard.sortSessions` — which opens the options picker. It replaced the per-field `chatwizard.sortBy…` / `.asc` / `.desc` command variants, which no longer exist; the Code Blocks view still cycles its three variants:
 
-- Sessions: `chatwizard.sortByDate`, `sortByWorkspace`, `sortByLength`, `sortByTitle`, `sortByModel`
+- Sessions: `chatwizard.sortSessions` (all fields × directions, plus Configure Sort Order… and Reset to Default)
 - Code Blocks: `chatwizard.cbSortByDate`, `cbSortByWorkspace`, `cbSortByLength`, `cbSortByTitle`, `cbSortByLanguage`
 - Grouping toggles: `chatwizard.enableSessionGrouping` / `disableSessionGrouping`, `enableCbGrouping` / `disableCbGrouping`
 

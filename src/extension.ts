@@ -18,7 +18,6 @@ import {
     ContextGroupTreeItem,
     FolderGroupTreeItem,
     LoadMoreTreeItem,
-    SortMode,
     SortKey,
     SortCriterion,
     SortStack,
@@ -58,6 +57,7 @@ import { TelemetryRecorder } from './telemetry/telemetryRecorder';
 import { registerManageWorkspacesCommand } from './commands/manageWorkspaces';
 import { registerPaletteCommands } from './commands/paletteCommands';
 import { registerSessionLifecycleCommands } from './commands/sessionLifecycleCommands';
+import { buildSortMenuItems, DEFAULT_SORT, formatSortCriterion } from './commands/sortMenuData';
 import { SemanticIndexer, defaultVsCodeApi, SEMANTIC_CONSENT_KEY } from './search/semanticIndexer';
 import { EmbeddingEngine } from './search/embeddingEngine';
 import { SemanticIndex } from './search/semanticIndex';
@@ -598,13 +598,15 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     SessionWebviewPanel._onSessionMutated = (session: import('./types/index').Session) => {
         index.upsert(session);
     };
-    // A capped transcript (`Session.truncated`) holds only the head of the
-    // conversation: the parser stopped at its read budget (50 MB / 50 000 events
-    // for a Copilot agent session), and the sessions tree says so with a ✂ badge.
-    // The reader's "Load all messages" is the one place a user asks for the rest,
-    // so that is the one place the budget is lifted: re-read the source in full,
-    // then re-publish it — which drops the ✂, persists the full transcript and
-    // lets search cover the whole chat.
+    // A capped transcript (`Session.truncated`) holds only what the parser was
+    // willing to read: Copilot's agent host stops at 50 MB / 50 000 events of
+    // `events.jsonl`, and the Cline parsers skip a transcript file over 50 MB
+    // (a JSON array cannot be read from a prefix) or an array over 50 000 turns.
+    // The sessions tree says so with a ✂ badge. The reader's "Load all messages"
+    // is the one place a user asks for the rest, so that is the one place the
+    // budget is lifted: re-read the source in full, then re-publish it — which
+    // drops the ✂, persists the full transcript and lets search cover the whole
+    // chat.
     SessionWebviewPanel._reparseFull = async (session: import('./types/index').Session) => {
         if (!canReparseInFull(session)) { return undefined; }
         const complete = await vscode.window.withProgress(
@@ -619,7 +621,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
                 // for a moment, so a title that never rendered would look like a
                 // frozen button.
                 await new Promise<void>(resolve => setImmediate(resolve));
-                return reparseSessionInFull(session);
+                return await reparseSessionInFull(session);
             }
         );
         if (!complete) { return undefined; }
@@ -1344,11 +1346,10 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
         await autoFolderStore.moveSessionToFolder(sessionId, target);
     }
 
-    // Push current sort state to VS Code context (drives toolbar icon when clauses)
+    // Push current view state to VS Code context (drives the toolbar `when` clauses).
+    // The sort key/direction used to live here too, but nothing consumes them now
+    // that the per-field sort buttons are gone — the sort menu reads the provider.
     function syncContext(): void {
-        const primary = provider.getPrimary();
-        void vscode.commands.executeCommand('setContext', 'chatwizard.sortKey', primary.key);
-        void vscode.commands.executeCommand('setContext', 'chatwizard.sortDir', primary.direction);
         void vscode.commands.executeCommand('setContext', 'chatwizard.hasFilter', provider.hasActiveFilter());
         void vscode.commands.executeCommand('setContext', 'chatwizard.sessionGrouped', provider.isGrouped());
         void vscode.commands.executeCommand('setContext', 'chatwizard.sessionGroupMode', provider.getGroupMode());
@@ -1643,15 +1644,6 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     });
     context.subscriptions.push(codeBlockListener);
 
-    /** Apply a single-key primary sort (toolbar buttons). */
-    function applySort(mode: SortMode): void {
-        provider.setSortMode(mode);
-        syncTreeChrome();
-        provider.refresh();
-        syncContext();
-        saveUiStateNow();
-    }
-
     /** Apply a full sort stack (from the sort builder). */
     function applyStack(stack: SortStack): void {
         provider.setSortStack(stack);
@@ -1677,24 +1669,59 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     }
 
     // ------------------------------------------------------------------
-    // Register all sort commands (base + direction variants)
-    // Each toolbar mode has three command IDs; the package.json when-clauses
-    // show exactly one at a time based on chatwizard.sortKey/sortDir context.
+    // Sessions sort menu — the single toolbar button
+    //
+    // The view title used to carry one button per sort field, each with a
+    // `.asc` / `.desc` variant picked by `when` clauses. They are replaced by
+    // one button that lists every option, in the spirit of "Configure Sort
+    // Order…", so direction is chosen explicitly instead of by clicking twice.
     // ------------------------------------------------------------------
-    const sortModes: SortMode[] = ['date', 'workspace', 'length', 'title', 'model'];
-    for (const mode of sortModes) {
-        // Base command (shown when this mode is NOT the primary sort)
-        context.subscriptions.push(
-            vscode.commands.registerCommand(`chatwizard.sortBy${capitalise(mode)}`, () => applySort(mode))
-        );
-        // Direction variants (shown when this mode IS primary; clicking toggles)
-        context.subscriptions.push(
-            vscode.commands.registerCommand(`chatwizard.sortBy${capitalise(mode)}.asc`, () => applySort(mode))
-        );
-        context.subscriptions.push(
-            vscode.commands.registerCommand(`chatwizard.sortBy${capitalise(mode)}.desc`, () => applySort(mode))
-        );
-    }
+    context.subscriptions.push(
+        vscode.commands.registerCommand('chatwizard.sortSessions', async () => {
+            const current = provider.getPrimary();
+
+            type SortPickItem = vscode.QuickPickItem & {
+                criterion?: SortCriterion;
+                action?: 'configure' | 'reset';
+            };
+            const items: SortPickItem[] = buildSortMenuItems(current).map(item => ({
+                label: `${item.isCurrent ? '$(check)' : '$(blank)'}  ${item.label}`,
+                description: item.isCurrent ? `current — ${item.description}` : item.description,
+                criterion: { key: item.key, direction: item.direction },
+            }));
+            items.push(
+                { label: '', kind: vscode.QuickPickItemKind.Separator },
+                {
+                    label: '$(settings-gear)  Configure Sort Order…',
+                    description: 'combine up to 3 criteria',
+                    action: 'configure',
+                },
+                {
+                    label: '$(discard)  Reset to Default',
+                    description: formatSortCriterion(DEFAULT_SORT),
+                    action: 'reset',
+                },
+            );
+
+            const picked = await vscode.window.showQuickPick(items, {
+                title: 'Sort Sessions',
+                placeHolder: `Current sort: ${formatSortCriterion(current)}`,
+            });
+            if (!picked) { return; }
+
+            if (picked.action === 'configure') {
+                await vscode.commands.executeCommand('chatwizard.configureSortOrder');
+                return;
+            }
+            if (picked.action === 'reset') {
+                applyStack([{ ...DEFAULT_SORT }]);
+                return;
+            }
+            if (picked.criterion) {
+                applyStack([{ ...picked.criterion }]);
+            }
+        })
+    );
 
     // ------------------------------------------------------------------
     // Code Blocks sort commands (base + direction variants)

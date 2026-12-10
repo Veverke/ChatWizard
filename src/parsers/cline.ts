@@ -11,6 +11,7 @@ import {
     MessageFileEditOperation,
     ParseResult,
     Session,
+    SessionTruncation,
 } from '../types/index';
 import { extractCodeBlocks } from './claude';
 import {
@@ -38,6 +39,25 @@ const MAX_ARRAY_LENGTH = 50_000;
 
 /** Maximum characters to keep in a title derived from the first user message. */
 const MAX_TITLE_CHARS = 120;
+
+/**
+ * Options for one parse pass.
+ *
+ * Both parsers below read against budgets (`MAX_FILE_BYTES`, `MAX_ARRAY_LENGTH`)
+ * because a Cline transcript is rewritten on every turn and a single huge task
+ * would otherwise cost a full read on every startup. Hitting a budget is **not**
+ * an error: nothing failed to parse, the rest was never read. It travels as
+ * `Session.truncated` instead, so the chat is still listed (badged ✂ in
+ * Sessions) and the reader can offer to read the rest.
+ *
+ * `fullRead` lifts both budgets. It is set by exactly one caller — the reader's
+ * "Load all messages" on a capped chat (`src/parsers/fullReparse.ts`) — and only
+ * because the user asked for that one transcript, at that moment.
+ */
+export interface ClineParseOptions {
+    /** Read every byte of the transcript, ignoring the parser's read budgets. */
+    fullRead?: boolean;
+}
 
 // ─── Raw JSON shapes ───────────────────────────────────────────────────────
 
@@ -385,14 +405,24 @@ function extractV4Content(content: string | ClineV4ContentPart[] | undefined): s
  * @param sessionDir Absolute path to the session directory.
  * @param maxLineChars Not used for JSON files; kept for API symmetry with the
  *                     Claude/Copilot parsers.
+ * @param source Which extension wrote this layout (`roocode` shares it).
+ * @param options `fullRead` lifts the read budgets — see `ClineParseOptions`.
  */
 export async function parseClineV4Session(
     sessionDir: string,
     _maxLineChars?: number,
-    source: 'cline' | 'roocode' = 'cline'
+    source: 'cline' | 'roocode' = 'cline',
+    options: ClineParseOptions = {}
 ): Promise<ParseResult> {
+    const fullRead = options.fullRead === true;
     const sessionId = path.basename(sessionDir);
     const errors: string[] = [];
+    /**
+     * Set when a read budget stopped the parse. Not an error: the remaining
+     * bytes were never read, and the user can ask for them (✂ in Sessions →
+     * "Load all messages").
+     */
+    let truncation: SessionTruncation | undefined;
 
     const emptySession: Session = {
         id: sessionId,
@@ -411,15 +441,18 @@ export async function parseClineV4Session(
     let meta: ClineV4Meta = {};
     try {
         const stat = await fs.promises.stat(metaFile);
-        if (stat.size > MAX_FILE_BYTES) {
-            errors.push(`${sessionId}.json exceeds 50 MB size limit (${stat.size} bytes) — skipped`);
-            return { session: emptySession, errors };
-        }
-        const parsed = JSON.parse(await fs.promises.readFile(metaFile, 'utf-8')) as ClineV4Meta;
-        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-            meta = parsed;
+        if (stat.size > MAX_FILE_BYTES && !fullRead) {
+            // Metadata, not turns — but it is still the only file that carries
+            // the title and the timestamps, so the session is reported as capped
+            // (and re-readable) rather than skipped as unreadable.
+            truncation = { limit: 'bytes', kept: 0, totalBytes: stat.size, fileName: `${sessionId}.json` };
         } else {
-            errors.push(`${sessionId}.json root value is not an object`);
+            const parsed = JSON.parse(await fs.promises.readFile(metaFile, 'utf-8')) as ClineV4Meta;
+            if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+                meta = parsed;
+            } else {
+                errors.push(`${sessionId}.json root value is not an object`);
+            }
         }
     } catch (err: unknown) {
         const msg = err instanceof Error ? err.message : String(err);
@@ -434,8 +467,16 @@ export async function parseClineV4Session(
     try {
         const stat = await fs.promises.stat(messagesFile);
         transcriptSize = stat.size;
-        if (stat.size > MAX_FILE_BYTES) {
-            errors.push(`${sessionId}.messages.json exceeds 50 MB size limit (${stat.size} bytes) — skipped`);
+        if (stat.size > MAX_FILE_BYTES && !fullRead) {
+            // Past the read budget. The chat still exists (title, workspace and
+            // timestamps come from the metadata file) — it is simply listed as a
+            // partial transcript whose tail has not been read.
+            truncation ??= {
+                limit: 'bytes',
+                kept: 0,
+                totalBytes: stat.size,
+                fileName: `${sessionId}.messages.json`,
+            };
         } else {
             const parsed = JSON.parse(await fs.promises.readFile(messagesFile, 'utf-8')) as ClineV4Transcript;
             if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
@@ -449,10 +490,11 @@ export async function parseClineV4Session(
     }
 
     const rawMessages = Array.isArray(transcript.messages) ? transcript.messages : [];
-    if (rawMessages.length > MAX_ARRAY_LENGTH) {
-        errors.push(`${sessionId}.messages.json has ${rawMessages.length} messages — truncating to ${MAX_ARRAY_LENGTH}`);
+    let v4Messages = rawMessages;
+    if (rawMessages.length > MAX_ARRAY_LENGTH && !fullRead) {
+        truncation ??= { limit: 'events', kept: MAX_ARRAY_LENGTH, totalBytes: transcriptSize };
+        v4Messages = rawMessages.slice(0, MAX_ARRAY_LENGTH);
     }
-    const v4Messages = rawMessages.slice(0, MAX_ARRAY_LENGTH);
 
     // ── Map transcript messages to ChatWizard Messages ───────────────────────
     const messages: Message[] = [];
@@ -594,6 +636,9 @@ export async function parseClineV4Session(
             // Surfaced by the Sessions view (⚠ badge + banner) and persisted by
             // the cache, so a partially readable chat is never silently short.
             ...(errors.length > 0 ? { parseErrors: errors } : {}),
+            // A read budget, not a failure: the chat is listed with ✂ and the
+            // reader's "Load all messages" re-reads it without the budget.
+            ...(truncation ? { truncated: truncation } : {}),
         },
         errors,
     };
@@ -833,14 +878,20 @@ export function extractClineCodeBlocks(
  * @param taskDir      Absolute path to the Cline task directory.
  * @param maxLineChars Not used for JSON files; kept for API symmetry with
  *                     the Claude/Copilot parsers.
+ * @param source       Which extension wrote this layout (`roocode` shares it).
+ * @param options      `fullRead` lifts the read budgets — see `ClineParseOptions`.
  */
 export async function parseClineTask(
     taskDir: string,
     _maxLineChars?: number,
-    source: 'cline' | 'roocode' = 'cline'
+    source: 'cline' | 'roocode' = 'cline',
+    options: ClineParseOptions = {}
 ): Promise<ParseResult> {
+    const fullRead = options.fullRead === true;
     const taskId = path.basename(taskDir);
     const errors: string[] = [];
+    /** A read budget stopped the parse — not an error (see `ClineParseOptions`). */
+    let truncation: SessionTruncation | undefined;
 
     const emptySession: Session = {
         id: taskId,
@@ -860,21 +911,30 @@ export async function parseClineTask(
 
     try {
         const stat = await fs.promises.stat(conversationFile);
-        if (stat.size > MAX_FILE_BYTES) {
-            errors.push(`api_conversation_history.json exceeds 50 MB size limit (${stat.size} bytes) — skipped`);
-            return { session: emptySession, errors };
-        }
-        const raw = await fs.promises.readFile(conversationFile, 'utf-8');
-        const parsed = JSON.parse(raw);
-        if (!Array.isArray(parsed)) {
-            errors.push('api_conversation_history.json root value is not an array');
-            return { session: emptySession, errors };
-        }
-        if (parsed.length > MAX_ARRAY_LENGTH) {
-            errors.push(`api_conversation_history.json has ${parsed.length} entries — truncating to ${MAX_ARRAY_LENGTH}`);
-            apiEntries = (parsed as ApiEntry[]).slice(0, MAX_ARRAY_LENGTH);
+        if (stat.size > MAX_FILE_BYTES && !fullRead) {
+            // Past the read budget: the turns are unread, but the task still
+            // exists. Its title and timestamps live in `ui_messages.json`, which
+            // is read below, so this does not return an "empty" session — it
+            // returns a capped one the user can open and ask to read in full.
+            truncation = {
+                limit: 'bytes',
+                kept: 0,
+                totalBytes: stat.size,
+                fileName: 'api_conversation_history.json',
+            };
         } else {
-            apiEntries = parsed as ApiEntry[];
+            const raw = await fs.promises.readFile(conversationFile, 'utf-8');
+            const parsed = JSON.parse(raw);
+            if (!Array.isArray(parsed)) {
+                errors.push('api_conversation_history.json root value is not an array');
+                return { session: emptySession, errors };
+            }
+            if (parsed.length > MAX_ARRAY_LENGTH && !fullRead) {
+                truncation ??= { limit: 'events', kept: MAX_ARRAY_LENGTH, totalBytes: stat.size };
+                apiEntries = (parsed as ApiEntry[]).slice(0, MAX_ARRAY_LENGTH);
+            } else {
+                apiEntries = parsed as ApiEntry[];
+            }
         }
     } catch (err: unknown) {
         const msg = err instanceof Error ? err.message : String(err);
@@ -887,7 +947,7 @@ export async function parseClineTask(
     const uiFile = path.join(taskDir, 'ui_messages.json');
     try {
         const stat = await fs.promises.stat(uiFile);
-        if (stat.size <= MAX_FILE_BYTES) {
+        if (fullRead || stat.size <= MAX_FILE_BYTES) {
             const raw = await fs.promises.readFile(uiFile, 'utf-8');
             const parsed = JSON.parse(raw);
             if (Array.isArray(parsed)) {
@@ -1071,6 +1131,8 @@ export async function parseClineTask(
             // Same rule as the Cline 4.x parser above: non-fatal read errors are
             // part of the session, not just a line in the output channel.
             ...(errors.length > 0 ? { parseErrors: errors } : {}),
+            // Same rule for a read budget: capped, not broken — and re-readable.
+            ...(truncation ? { truncated: truncation } : {}),
         },
         errors,
     };

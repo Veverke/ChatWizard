@@ -1300,6 +1300,12 @@ export class CacheManager implements ICacheManager {
                 limit,
                 kept: parsed.kept,
                 ...(typeof parsed.totalBytes === 'number' ? { totalBytes: parsed.totalBytes } : {}),
+                // The capped file's own name (a Cline session's `filePath` is its
+                // directory), so the ✂ tooltip and the reader banner still name
+                // the right file after a restart.
+                ...(typeof parsed.fileName === 'string' && parsed.fileName
+                    ? { fileName: parsed.fileName }
+                    : {}),
             };
         } catch {
             return undefined;

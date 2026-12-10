@@ -56,7 +56,16 @@
  *       by `_migrateColumns()`; the version bump re-parses each row once through
  *       `parse_version`, which is what fills the column for chats already in the
  *       cache.
+ *   9 — The same cap, for the sources it used to *skip*. A Cline transcript over
+ *       50 MB used to be reported as the parse error "`… exceeds 50 MB size
+ *       limit … — skipped`" and dropped (a 0-message session was not indexed at
+ *       all, so the chat was invisible and there was nothing to press "Load all
+ *       messages" on). It is now `sessions.truncated` like any other cap, and
+ *       carries the capped file's own name (`truncated.fileName`) because a
+ *       Cline session's `filePath` is its *directory*. `parse_version` is
+ *       stamped again so rows holding the old error string are re-parsed once
+ *       and come back as capped, re-readable chats.
  * */
 
 /** Current schema version. */
-export const CACHE_SCHEMA_VERSION = 8;
+export const CACHE_SCHEMA_VERSION = 9;
