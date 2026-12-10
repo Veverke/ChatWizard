@@ -31,6 +31,22 @@
  * Every phase prints its summary and writes `<label>.cpuprofile` to
  * `CW_PERF_PROFILE_DIR` (default: `<tmp>/chatwizard-perf-profiles`).
  *
+ * Why these phases are skipped by `npm run test:coverage`
+ * ------------------------------------------------------
+ * `vscode-test --coverage` runs the host under `NODE_V8_COVERAGE`, i.e. V8 block
+ * coverage, and the CLI writes one Istanbul report from every process of the
+ * run. Attaching an inspector `Profiler` to that same isolate degrades the
+ * block-level ranges V8 reports: the neighbouring suites' coverage came back
+ * partial or wholly absent (branches fell 91.1% -> 89.8% and most `test/e2e`
+ * files vanished from the report), which is why CI's gate failed on a commit
+ * that only added these tests. The numbers here are also meaningless under
+ * coverage: the instrumentation is charged to every phase, so the probes
+ * reported `loop p50 0.0ms`.
+ *
+ * So `perfSuite` below is `suite.skip` whenever coverage is being collected,
+ * and CI runs these phases in their own `npm run test:perf` step, where the
+ * profiler is the only thing measuring the isolate.
+ *
  * The hot paths, and where they came from (field profile of 2026-12-09):
  *   - `parseCopilotAgentSession` + `blocksFromInvocation` + `buildSearchReplaceDiff`
  *     — the live watcher re-parses the whole transcript per burst;
@@ -53,6 +69,21 @@ import type { Message, MessageBlock, Session } from '../../src/types/index';
 import { removeTempDir } from '../helpers/fsCleanup';
 import { formatSummary, ownerFromModulePath } from '../helpers/cpuProfileSummary';
 import { formatSample, measurePhase, measureProbeOverhead, type PerfProbeSample } from '../helpers/perfProbe';
+
+// ── Coverage guard ─────────────────────────────────────────────────────────
+
+/**
+ * True when the CLI is collecting V8 coverage for this run
+ * (`vscode-test --coverage` exports `NODE_V8_COVERAGE` into the host).
+ *
+ * The profiler and coverage cannot share an isolate — see the note at the top
+ * of this file — so the phases below are skipped instead of corrupting the
+ * report the CI gate is measured from.
+ */
+const COVERAGE_RUN = Boolean(process.env['NODE_V8_COVERAGE']);
+
+/** `suite`, or `suite.skip` under a coverage run. */
+const perfSuite = COVERAGE_RUN ? suite.skip : suite;
 
 // ── Budgets ────────────────────────────────────────────────────────────────
 
@@ -265,7 +296,7 @@ const TURNS_SMALL = 800;
  */
 const PARSE_ITERATIONS = 2;
 
-suite('E2E perf: parsing a Copilot agent transcript stays linear', () => {
+perfSuite('E2E perf: parsing a Copilot agent transcript stays linear', () => {
     let dir = '';
 
     suiteSetup(function (): void {
@@ -360,7 +391,7 @@ function scopedQuery(service: LogService): { returned: number; capped: boolean }
     return { returned: result.events.length, capped: result.capped };
 }
 
-suite('E2E perf: the scoped event query does not pay for other workspaces', () => {
+perfSuite('E2E perf: the scoped event query does not pay for other workspaces', () => {
     let dir = '';
     let service: LogService | undefined;
 
@@ -474,7 +505,7 @@ async function measureCacheUpsert(label: string, sessionCount: number): Promise<
     }
 }
 
-suite('E2E perf: caching a batch of chats stays linear', () => {
+perfSuite('E2E perf: caching a batch of chats stays linear', () => {
     test('doubling the batch does not more than double the write', async function () {
         this.timeout(240_000);
 
@@ -520,7 +551,7 @@ async function measureSearch(label: string, count: number): Promise<PerfProbeSam
     return sample;
 }
 
-suite('E2E perf: searching chats by content stays linear', () => {
+perfSuite('E2E perf: searching chats by content stays linear', () => {
     test('doubling the corpus does not more than double the search', async function () {
         this.timeout(240_000);
 

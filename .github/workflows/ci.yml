@@ -85,6 +85,21 @@ jobs:
           files: ./coverage/lcov.info
           fail_ci_if_error: true
 
+      # The hot-path perf phases record a CPU profile through `node:inspector`,
+      # and an inspector `Profiler` in the isolate that V8 is collecting block
+      # coverage for corrupts that report (branches fell 91.1% -> 89.8%, most
+      # `test/e2e` files dropped out of it). They are therefore skipped inside
+      # `test:coverage` and run here instead — without `--coverage`, which is
+      # also the only way their timing budgets mean anything.
+      - name: Perf hot paths (no coverage)
+        shell: bash
+        run: |
+          if [ "$RUNNER_OS" == "Linux" ]; then
+            xvfb-run -a npm run test:perf
+          else
+            npm run test:perf
+          fi
+
       - name: Smoke tests (MCP)
         shell: bash
         run: npx tsx scripts/smoke-test-mcp-server.ts && npx tsx scripts/smoke-test-phase4.ts
