@@ -195,10 +195,15 @@ export class SessionTreeItem extends vscode.TreeItem {
             // codicon fallbacks like $(edit) are misleading for product identity.
             this.iconPath = sourceBrandIcon(summary.source, extensionUri);
         } else if (summary.isTruncated) {
-            // ✂ — a capped transcript. Deliberately *not* the ⚠ used for parse
-            // errors: this chat parsed perfectly, it simply is not all here.
+            // ✂ — a capped transcript. The scissors are the **badge** (see the
+            // resourceUri below), never the row icon: using the `cut` codicon
+            // here replaced the chat's source, so every capped Copilot / Claude
+            // / Continue chat lost the icon saying which tool it came from.
+            // The icon stays the source codicon, tinted so the row still reads
+            // as a warning. Deliberately *not* the ⚠ meaning of parse errors:
+            // this chat parsed perfectly, it simply is not all here.
             const yellow = new vscode.ThemeColor('list.warningForeground');
-            this.iconPath = new vscode.ThemeIcon('cut', yellow);
+            this.iconPath = new vscode.ThemeIcon(sourceCodiconId(summary.source), yellow);
         } else if (summary.interrupted) {
             const red = new vscode.ThemeColor('list.errorForeground');
             this.iconPath = new vscode.ThemeIcon(sourceCodiconId(summary.source), red);
@@ -1518,7 +1523,7 @@ export class SessionTreeProvider implements vscode.TreeDataProvider<SessionTreeN
         return item;
     }
 
-    /** Child items of an auto-classified folder: subfolders, then sessions (newest first). */
+    /** Child items of an auto-classified folder: subfolders, then sessions in the view's sort order. */
     private _getAutoFolderChildren(element: FolderGroupTreeItem): SessionTreeNode[] {
         const folders = this._autoFolderStore?.getCached();
         if (!folders) { return []; }
@@ -1536,9 +1541,10 @@ export class SessionTreeProvider implements vscode.TreeDataProvider<SessionTreeN
 
         const all = this._buildOrderedSummaries();
         const sessionIdsInFolder = new Set(element.folder.sessionIds);
-        const sessions = all
-            .filter(s => sessionIdsInFolder.has(s.id))
-            .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+        // The group's chats follow the sort button (pins on top) — see
+        // `_inViewOrder`; this used to re-sort by `updatedAt` alone.
+        const sessions = this._inViewOrder(
+            all.filter(s => sessionIdsInFolder.has(s.id)), pinnedSet);
         for (const s of sessions) {
             result.push(new SessionTreeItem(s, pinnedSet.has(s.id), this.extensionUri,
                 this.index.getSidecarMeta(s.id)?.tags,
@@ -1592,6 +1598,30 @@ export class SessionTreeProvider implements vscode.TreeDataProvider<SessionTreeN
 
         this._sortedCache = [...pinned, ...unpinned];
         return this._sortedCache;
+    }
+
+    /**
+     * Orders one group's chats the way the view draws them: pinned first (in
+     * pin order), then the order `candidates` arrived in.
+     *
+     * Every caller passes a **filter of `_buildOrderedSummaries()`**, so that
+     * arrival order is already the view's own: pins, the sort stack, and a
+     * manual drag order when the user has one. Group rows used to re-sort their
+     * children by `updatedAt` alone, which made the toolbar's sort button look
+     * dead in every grouping mode except the flat list — sorting by title,
+     * model, length or workspace changed nothing inside a date bucket, a
+     * folder, or the `(uncategorized)` / `(unclassified)` buckets. Pins keep
+     * floating to the top of their group, exactly as in the flat list.
+     */
+    private _inViewOrder(
+        candidates: SessionSummary[],
+        pinnedSet: Set<string> = new Set(this._pinnedIds),
+    ): SessionSummary[] {
+        if (pinnedSet.size === 0) { return candidates; }
+        return [
+            ...candidates.filter(s => pinnedSet.has(s.id)),
+            ...candidates.filter(s => !pinnedSet.has(s.id)),
+        ];
     }
 
     /** Groups a sorted list of summaries into date buckets. */
@@ -1847,11 +1877,11 @@ export class SessionTreeProvider implements vscode.TreeDataProvider<SessionTreeN
             result.push(new FolderGroupTreeItem(sub, stats, this.index, all, 'user', this._checkboxStateFor(sub.id)));
         }
 
-        // Add session items directly in this folder, sorted by date descending
+        // Add session items directly in this folder, in the view's own order
+        // (sort stack + pins), not a second "newest first" opinion.
         const sessionIdsInFolder = new Set(element.folder.sessionIds);
-        const sessions = all
-            .filter(s => sessionIdsInFolder.has(s.id))
-            .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+        const sessions = this._inViewOrder(
+            all.filter(s => sessionIdsInFolder.has(s.id)), pinnedSet);
         for (const s of sessions) {
             result.push(new SessionTreeItem(s, pinnedSet.has(s.id), this.extensionUri,
                 this.index.getSidecarMeta(s.id)?.tags,
@@ -1867,17 +1897,17 @@ export class SessionTreeProvider implements vscode.TreeDataProvider<SessionTreeN
             return [new LoadingTreeItem()];
         }
 
-        // When a DateGroupTreeItem is expanded, return its session children
-        // sorted by updatedAt descending (most recent first)
+        // When a DateGroupTreeItem is expanded, return its session children in
+        // the view's own order: the sort button applies inside a bucket too
+        // (date ↓ is only the default), and pins stay on top of the bucket.
         if (element instanceof DateGroupTreeItem) {
             const all = this._buildOrderedSummaries();
             const pinnedSet = new Set(this._pinnedIds);
-            const bucketItems = all
-                .filter(s => getDateBucket(s.updatedAt) === element.bucketLabel)
-                .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
-            const pinnedInBucket   = bucketItems.filter(s =>  pinnedSet.has(s.id));
-            const unpinnedInBucket = bucketItems.filter(s => !pinnedSet.has(s.id));
-            return [...pinnedInBucket, ...unpinnedInBucket]
+            const bucketItems = this._inViewOrder(
+                all.filter(s => getDateBucket(s.updatedAt) === element.bucketLabel),
+                pinnedSet,
+            );
+            return bucketItems
                 .map(s => new SessionTreeItem(s, pinnedSet.has(s.id), this.extensionUri, this.index.getSidecarMeta(s.id)?.tags, this.index.getSidecarMeta(s.id)?.summary, this.index.getSidecarMeta(s.id)?.status));
         }
 
@@ -1905,7 +1935,8 @@ export class SessionTreeProvider implements vscode.TreeDataProvider<SessionTreeN
                         : keys.includes(element.groupKey);
                 }
             });
-            return matched.map(s => new SessionTreeItem(s, pinnedSet.has(s.id), this.extensionUri, this.index.getSidecarMeta(s.id)?.tags, this.index.getSidecarMeta(s.id)?.summary, this.index.getSidecarMeta(s.id)?.status));
+            return this._inViewOrder(matched, pinnedSet)
+                .map(s => new SessionTreeItem(s, pinnedSet.has(s.id), this.extensionUri, this.index.getSidecarMeta(s.id)?.tags, this.index.getSidecarMeta(s.id)?.summary, this.index.getSidecarMeta(s.id)?.status));
         }
 
         // When a FolderGroupTreeItem is expanded, return subfolder items + session children
@@ -1927,9 +1958,8 @@ export class SessionTreeProvider implements vscode.TreeDataProvider<SessionTreeN
                     assignedIds.add(sid);
                 }
             }
-            const uncategorized = all
-                .filter(s => !assignedIds.has(s.id))
-                .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+            const uncategorized = this._inViewOrder(
+                all.filter(s => !assignedIds.has(s.id)), pinnedSet);
             return uncategorized.map(s => new SessionTreeItem(s, pinnedSet.has(s.id), this.extensionUri,
                 this.index.getSidecarMeta(s.id)?.tags,
                 this.index.getSidecarMeta(s.id)?.summary,
@@ -1945,9 +1975,11 @@ export class SessionTreeProvider implements vscode.TreeDataProvider<SessionTreeN
             if (!folders) { return []; }
             const pinnedSet = new Set(this._pinnedIds);
             const userFolders = this._folderStore?.getCached();
-            const unclassified = this._autoUnclassifiedSummaries(this._buildOrderedSummaries(), folders)
-                .filter(s => !this._isInUserFolder(s.id, userFolders))
-                .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+            const unclassified = this._inViewOrder(
+                this._autoUnclassifiedSummaries(this._buildOrderedSummaries(), folders)
+                    .filter(s => !this._isInUserFolder(s.id, userFolders)),
+                pinnedSet,
+            );
             return unclassified.map(s => new SessionTreeItem(s, pinnedSet.has(s.id), this.extensionUri,
                 this.index.getSidecarMeta(s.id)?.tags,
                 this.index.getSidecarMeta(s.id)?.summary,

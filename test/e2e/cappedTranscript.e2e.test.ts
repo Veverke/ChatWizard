@@ -137,7 +137,8 @@ suite('Capped Copilot agent transcript — end to end', () => {
         assert.strictEqual(summary!.hasParseErrors, undefined);
 
         const item = new SessionTreeItem(summary!);
-        assert.strictEqual((item.iconPath as vscode.ThemeIcon).id, 'cut');
+        // The ✂ is the decoration badge; the row icon stays the chat's source.
+        assert.strictEqual((item.iconPath as vscode.ThemeIcon).id, 'github');
         assert.strictEqual(item.resourceUri?.scheme, TRUNCATED_SESSION_SCHEME);
 
         const decoration = new SessionParseWarningDecorationProvider()

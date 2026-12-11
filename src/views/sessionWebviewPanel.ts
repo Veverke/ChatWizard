@@ -1801,9 +1801,12 @@ ${cwInteractiveJs()}
     loadAllBtn.disabled = _loadingAll;
     loadAllBtn.classList.toggle('cw-loading', _loadingAll);
     if (loadAllLbl) {
+      // One name for one action: the button is "Load all messages" on every
+      // chat. A capped transcript keeps the *same* label (its data may still be
+      // on disk) and explains the re-read in the tooltip instead.
       loadAllLbl.textContent = _loadingAll
         ? 'Loading all messages\\u2026'
-        : (_truncation ? 'Load full transcript' : 'Load all messages');
+        : 'Load all messages';
     }
     if (_truncation) {
       loadAllBtn.title = 'This chat was too large to index in full. ' +
@@ -2724,10 +2727,10 @@ ${cwInteractiveJs()}
         cutBanner.id = 'truncation-banner';
         cutBanner.innerHTML =
           '&#9986; <strong>Partial transcript</strong> &mdash; ' + escH(_truncation) +
-          '. Press <em>Load the full transcript</em> to read all of it.';
+          '. Press <em>Load all messages</em> to read all of it.';
         var cutBtn = document.createElement('button');
         cutBtn.type = 'button';
-        cutBtn.textContent = 'Load the full transcript';
+        cutBtn.textContent = 'Load all messages';
         cutBtn.title = 'Reads the entire transcript from disk, then loads every message';
         cutBtn.addEventListener('click', function() { startLoadAll(); });
         cutBanner.appendChild(cutBtn);
