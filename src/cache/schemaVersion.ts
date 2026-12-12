@@ -65,7 +65,17 @@
  *       Cline session's `filePath` is its *directory*. `parse_version` is
  *       stamped again so rows holding the old error string are re-parsed once
  *       and come back as capped, re-readable chats.
+ *  10 — Copilot agent-host reasoning. `events.jsonl` logs the model's reasoning
+ *       twice — a flat `reasoningText` summary and the provider's
+ *       `reasoningBlocks` — and the parser read neither, so every agent chat
+ *       saved as an answer with its "brain work" missing (the very content the
+ *       Copilot UI shows under its "Thinking" chip, including the text a
+ *       resumed conversation needs: what the model had already worked out).
+ *       `assistant.message` now emits a `thinking` block ahead of its prose and
+ *       tool chips, dated from `assistant.turn_start`. `parse_version` is
+ *       stamped again so cached chats are re-parsed once and get their chips;
+ *       block ids are positional and stable, so the re-projection upserts.
  * */
 
 /** Current schema version. */
-export const CACHE_SCHEMA_VERSION = 9;
+export const CACHE_SCHEMA_VERSION = 10;

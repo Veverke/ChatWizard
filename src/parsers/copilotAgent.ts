@@ -11,13 +11,28 @@
  *     events.jsonl      ← the transcript (one JSON event per line)
  *
  * `events.jsonl` event kinds this parser renders:
- *   - `session.start`     → model (`data.selectedModel`) + cwd/git context
- *   - `user.message`      → user turn (`data.content`)
- *   - `assistant.message` → assistant turn (`data.content`; tool-only turns are
- *                           skipped, matching the other parsers)
+ *   - `session.start`         → model (`data.selectedModel`) + cwd/git context
+ *   - `user.message`          → user turn (`data.content`)
+ *   - `assistant.turn_start`  → timing only: the turn's start, which dates the
+ *                               reasoning chip (`Thought for Ns`)
+ *   - `assistant.message`     → the assistant turn: its reasoning
+ *                               (`data.reasoningText` / `data.reasoningBlocks`)
+ *                               as a `thinking` chip, then `data.content` as
+ *                               prose, then one chip per `data.toolRequests`
+ *                               entry. A turn with neither prose nor a tool call
+ *                               — an interrupted model — still surfaces through
+ *                               its reasoning chip.
+ *   - `tool.execution_start` / `tool.execution_complete` → the tool chips and
+ *                               their outcome (exit code, output, error)
  *
- * Tool executions (`tool.execution_start` / `tool.execution_complete`) are
- * agent-execution data, not chat turns, so they are not rendered here.
+ * The model's own "brain work" is the `thinking` chip: without it an agent chat
+ * reads as a bare answer ("I'll start by checking prior context and the existing
+ * docs.") with no trace of *why* the next command was chosen — the exact part of
+ * an aborted conversation that is worth resuming from.
+ *
+ * `model.*` / `session.usage*` events are host telemetry (token counts, the
+ * hidden classifier calls, timing) and carry no chat content, so they are not
+ * rendered.
  */
 
 import * as fs from 'fs';
@@ -28,6 +43,7 @@ import {
     MessageBlock,
     MessageCommandBlock,
     MessageFileEditBlock,
+    MessageThinkingBlock,
     ParseResult,
     Session,
     SessionTruncation,
@@ -376,6 +392,69 @@ function contentToText(value: unknown): string {
 }
 
 /**
+ * Reasoning of one `assistant.message` — the text the Copilot chat shows when
+ * its "Thinking" / "Finished" chip is expanded.
+ *
+ * Two carriers, in priority order:
+ *
+ *   1. `reasoningText` — the flattened summary Copilot renders verbatim (measured
+ *      on a real transcript: *"I'm treating this as a diagram request, and since
+ *      the instructions call for ChatWizard MCP tools on architecture questions…"*).
+ *   2. `reasoningBlocks.blocks[].thinking` — the same reasoning in provider shape
+ *      (`{ provider: 'anthropic-messages', blocks: [{ type: 'thinking', thinking,
+ *      signature }] }`), used when a provider logs blocks with no flat summary.
+ *
+ * `reasoningOpaque` is deliberately ignored: it is the encrypted/signature blob,
+ * not readable text.
+ *
+ * Returns `''` when the turn logged no reasoning — a plain continuation turn has
+ * none, and an empty chip must not be invented.
+ */
+export function extractCopilotAgentReasoning(data: Record<string, unknown>): string {
+    const summary = contentToText(data['reasoningText']).trim();
+    if (summary.length > 0) { return summary; }
+
+    const payload = data['reasoningBlocks'];
+    if (!payload || typeof payload !== 'object') { return ''; }
+    const blocks = (payload as { blocks?: unknown }).blocks;
+    if (!Array.isArray(blocks)) { return ''; }
+
+    return blocks
+        .filter((block): block is { type?: string; thinking?: string } => !!block && typeof block === 'object')
+        .filter((block) => block.type === 'thinking' && typeof block.thinking === 'string')
+        .map((block) => (block.thinking as string).trim())
+        .filter((text) => text.length > 0)
+        .join('\n\n');
+}
+
+/**
+ * The `thinking` chip for one assistant turn's reasoning.
+ *
+ * `durationMs` spans the turn's `assistant.turn_start` → the `assistant.message`
+ * that carries the reasoning, which is the model's time-to-first-token: measured
+ * on an agent-host transcript, 4 253 ms against the usage record's
+ * `timeToFirstTokenMs` of 4 056 ms. That is the same span VS Code labels
+ * "Thought for Ns", so the chip shows a duration instead of a bare "Thought"
+ * whenever both events are present (a `fullRead` of a transcript whose head was
+ * cut may have the message without its turn start — then it stays undated).
+ */
+function thinkingBlockFromReasoning(
+    reasoning: string,
+    turnStartedAt: string | undefined,
+    timestamp: string | undefined
+): MessageThinkingBlock {
+    const block: MessageThinkingBlock = { kind: 'thinking', text: reasoning };
+    if (!turnStartedAt) { return block; }
+
+    block.startedAt = turnStartedAt;
+    if (timestamp) {
+        const elapsed = Date.parse(timestamp) - Date.parse(turnStartedAt);
+        if (Number.isFinite(elapsed) && elapsed > 0) { block.durationMs = elapsed; }
+    }
+    return block;
+}
+
+/**
  * Blocks for one agent-host tool invocation.
  *
  * `events.jsonl` names tools the same way Cline 4.x does (`run_in_terminal`,
@@ -571,6 +650,8 @@ export function parseCopilotAgentSession(
     const blocksByCallId = new Map<string, MessageBlock[]>();
     /** The assistant message currently receiving tool activity. */
     let currentAssistant: Message | undefined;
+    /** ISO timestamp of the current turn's `assistant.turn_start` (reasoning timing). */
+    let turnStartedAt: string | undefined;
 
     const ensureAssistant = (timestamp: string | undefined): Message => {
         if (currentAssistant) { return currentAssistant; }
@@ -632,6 +713,14 @@ export function parseCopilotAgentSession(
                 }
                 break;
             }
+            case 'assistant.turn_start': {
+                // A turn boundary is not a chat turn: only its timing is kept, so
+                // the reasoning chip of the message that follows can be dated.
+                if (typeof event.timestamp === 'string' && event.timestamp.length > 0) {
+                    turnStartedAt = event.timestamp;
+                }
+                break;
+            }
             case 'user.message': {
                 const content = stripCopilotAgentPreamble(contentToText(data['content']));
                 if (!content) { break; }
@@ -655,6 +744,15 @@ export function parseCopilotAgentSession(
                     : [];
 
                 const blocks: MessageBlock[] = [];
+                // Reasoning is the first thing the model produced in this turn, so
+                // its chip leads: before the prose it introduces and before the
+                // tool calls it decided on. It stays out of `content` — reasoning
+                // is never part of a message's text (the renderer, the Markdown
+                // serializer and the Commands projection all rely on that).
+                const reasoning = extractCopilotAgentReasoning(data);
+                if (reasoning) {
+                    blocks.push(thinkingBlockFromReasoning(reasoning, turnStartedAt, event.timestamp));
+                }
                 if (content) { blocks.push({ kind: 'text', text: content }); }
                 for (const request of requests) {
                     const toolName = typeof request['name'] === 'string' ? request['name'] : '';
@@ -665,8 +763,10 @@ export function parseCopilotAgentSession(
                     if (callId) { blocksByCallId.set(callId, produced); }
                 }
 
-                // Tool-only turns carry no text, but they exist and the Commands
-                // view numbers messages by this array — so they are kept.
+                // Tool-only and reasoning-only turns carry no prose, but they exist
+                // and the Commands view numbers messages by this array — so they are
+                // kept. The reasoning-only case is the aborted model: its chip is
+                // the only record of what it had worked out before it stopped.
                 if (blocks.length === 0) { break; }
                 const messageIndex = messages.length;
                 const message: Message = {

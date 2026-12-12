@@ -23,6 +23,7 @@ import {
     stripCopilotAgentPreamble,
     readCopilotAgentWorkspaceMeta,
     copilotAgentTitleFromMeta,
+    extractCopilotAgentReasoning,
     COPILOT_AGENT_MAX_EVENTS,
     COPILOT_AGENT_MAX_FILE_BYTES,
 } from '../../src/parsers/copilotAgent';
@@ -303,6 +304,44 @@ suite('Copilot agent-host — workspace.yaml + preamble helpers', () => {
 });
 
 
+/**
+ * The reasoning an agent-host transcript logs, plus the turn timing that dates
+ * it — measured on a real chat: `assistant.turn_start` at `49.612`, the message
+ * that carries the reasoning at `53.865` (4 253 ms, against the usage record's
+ * 4 056 ms `timeToFirstTokenMs`).
+ */
+const REASONING_TEXT = "I'm treating this as a diagram request, so I'll load the ChatWizard tools first.";
+
+const EVENTS_WITH_REASONING = [
+    {
+        type: 'user.message',
+        data: { content: 'draw the NCR deployment topology' },
+        id: 'r1',
+        timestamp: '2026-11-12T23:23:49.070Z',
+    },
+    {
+        type: 'assistant.turn_start',
+        data: { turnId: '0', interactionId: 'i1' },
+        id: 'r2',
+        timestamp: '2026-11-12T23:23:49.612Z',
+    },
+    {
+        type: 'assistant.message',
+        data: {
+            content: 'Reading the retail-architecture docs.',
+            reasoningText: REASONING_TEXT,
+            reasoningBlocks: {
+                provider: 'anthropic-messages',
+                blocks: [{ type: 'thinking', thinking: REASONING_TEXT, signature: 'CAQS2gYKEAgUGAI4AUIIdGhpbmtpbmc' }],
+            },
+            reasoningOpaque: 'CAQS2gYKEAgUGAI4AUIIdGhpbmtpbmc',
+            toolRequests: [{ toolCallId: 'rc1', name: 'view', arguments: { path: 'docs/README.md' } }],
+        },
+        id: 'r3',
+        timestamp: '2026-11-12T23:23:53.865Z',
+    },
+];
+
 suite('Copilot agent-host — parseCopilotAgentSession', () => {
     let root: string;
 
@@ -429,6 +468,137 @@ suite('Copilot agent-host — parseCopilotAgentSession', () => {
         assert.deepStrictEqual(
             events.filter(e => e.type === 'fileOperation').map(e => (e as { filePath: string }).filePath),
             ['docs/new.md', 'docs/metrics.md', 'src/a.ts']
+        );
+    });
+
+    test('model reasoning becomes a thinking chip ahead of prose and tool calls', () => {
+        // An agent chat used to be saved as its answers only: the model's own
+        // reasoning — what Copilot shows under its "Thinking" chip — was dropped
+        // even though `events.jsonl` logs it twice (`reasoningText` and
+        // `reasoningBlocks`).
+        const dir = writeSession(root, SESSION_ID, EVENTS_WITH_REASONING);
+
+        const { session } = parseCopilotAgentSession(dir);
+
+        const assistant = session.messages.find(m => m.role === 'assistant');
+        assert.ok(assistant, 'expected an assistant turn');
+        const blocks = assistant.blocks ?? [];
+        assert.deepStrictEqual(
+            blocks.map(b => b.kind),
+            ['thinking', 'text', 'tool'],
+            'reasoning leads the turn: before the prose it introduces and the tools it chose'
+        );
+
+        const thinking = blocks[0] as { text: string; startedAt?: string; durationMs?: number };
+        assert.strictEqual(thinking.text, REASONING_TEXT);
+        assert.strictEqual(thinking.startedAt, '2026-11-12T23:23:49.612Z', 'dated from assistant.turn_start');
+        assert.strictEqual(thinking.durationMs, 4_253, 'turn start → message is the model\'s thinking span');
+        assert.ok(
+            !assistant.content.includes('diagram request'),
+            'reasoning never leaks into the message text'
+        );
+        assert.strictEqual(assistant.content, 'Reading the retail-architecture docs.');
+    });
+
+    test('reasoningBlocks is the fallback when the flat reasoningText is empty', () => {
+        const events = [
+            {
+                type: 'assistant.message',
+                data: {
+                    content: 'Done.',
+                    reasoningText: '',
+                    reasoningBlocks: {
+                        provider: 'anthropic-messages',
+                        blocks: [
+                            { type: 'thinking', thinking: 'First I check the docs.' },
+                            { type: 'redacted_thinking', data: 'opaque' },
+                            { type: 'thinking', thinking: 'Then I write the diagram.' },
+                        ],
+                    },
+                },
+                id: 'f1',
+                timestamp: '2026-11-12T23:23:53.865Z',
+            },
+        ];
+        const dir = writeSession(root, SESSION_ID, events);
+
+        const { session } = parseCopilotAgentSession(dir);
+
+        const thinking = (session.messages[0].blocks ?? [])[0] as
+            { kind: string; text: string; startedAt?: string; durationMs?: number };
+        assert.strictEqual(thinking.kind, 'thinking');
+        assert.strictEqual(thinking.text, 'First I check the docs.\n\nThen I write the diagram.');
+        assert.strictEqual(thinking.startedAt, undefined);
+        assert.strictEqual(thinking.durationMs, undefined, 'no turn start, no invented duration');
+    });
+
+    test('a reasoning-only turn (the model was interrupted) still surfaces its chip', () => {
+        // The aborted-model case: no prose, no tool call, only what it had worked
+        // out — which is exactly the part of a cut-off chat worth resuming from.
+        const events = [
+            {
+                type: 'assistant.turn_start',
+                data: { turnId: '0' },
+                id: 'a1',
+                timestamp: '2026-11-12T23:23:49.000Z',
+            },
+            {
+                type: 'assistant.message',
+                data: { content: '', reasoningText: 'I need the deployment doc before I draw anything.' },
+                id: 'a2',
+                timestamp: '2026-11-12T23:23:51.500Z',
+            },
+            { type: 'abort', data: { reason: 'user_cancelled' }, id: 'a3', timestamp: '2026-11-12T23:23:52.000Z' },
+        ];
+        const dir = writeSession(root, SESSION_ID, events);
+
+        const { session } = parseCopilotAgentSession(dir);
+
+        assert.strictEqual(session.messages.length, 1, 'the interrupted turn is kept');
+        const message = session.messages[0];
+        assert.strictEqual(message.role, 'assistant');
+        assert.strictEqual(message.content, '', 'no prose was produced');
+        assert.deepStrictEqual((message.blocks ?? []).map(b => b.kind), ['thinking']);
+        assert.strictEqual((message.blocks?.[0] as { durationMs?: number }).durationMs, 2_500);
+    });
+
+    test('reasoning is not projected into the Commands view', () => {
+        const dir = writeSession(root, SESSION_ID, EVENTS_WITH_REASONING);
+
+        const { session } = parseCopilotAgentSession(dir);
+
+        const events = projectSessionToEvents(session);
+        assert.ok(events.length > 0, 'the turn still produces agent events');
+        assert.strictEqual(
+            events.some(e => JSON.stringify(e).includes('diagram request')),
+            false,
+            'reasoning is not an agent event (design D1)'
+        );
+    });
+
+    test('extractCopilotAgentReasoning tolerates the shapes a transcript may carry', () => {
+        assert.strictEqual(extractCopilotAgentReasoning({}), '');
+        assert.strictEqual(extractCopilotAgentReasoning({ reasoningText: '   ' }), '');
+        assert.strictEqual(
+            extractCopilotAgentReasoning({ reasoningText: 'from the summary' }),
+            'from the summary'
+        );
+        assert.strictEqual(
+            extractCopilotAgentReasoning({
+                reasoningText: 'summary wins',
+                reasoningBlocks: { blocks: [{ type: 'thinking', thinking: 'block' }] },
+            }),
+            'summary wins'
+        );
+        assert.strictEqual(
+            extractCopilotAgentReasoning({ reasoningBlocks: 'not-an-object' }),
+            '',
+            'a malformed payload yields no chip rather than a throw'
+        );
+        assert.strictEqual(
+            extractCopilotAgentReasoning({ reasoningBlocks: { blocks: [{ type: 'tool_use' }, {}] } }),
+            '',
+            'non-thinking blocks are not reasoning'
         );
     });
 

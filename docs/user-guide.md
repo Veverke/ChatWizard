@@ -163,7 +163,12 @@ replacement text only (additions-only patches), while Cline and Aider patches ca
 > chat title/cwd/git info + `events.jsonl` transcript), overridable with the
 > `COPILOT_HOME` environment variable. ChatWizard indexes both layouts, including
 > live updates while a chat runs, and replays `tool.execution_start` /
-> `tool.execution_complete` into command / diff / error rows.
+> `tool.execution_complete` into command / diff / error rows. The model's
+> **reasoning** is captured too: `events.jsonl` logs it as `reasoningText` (plus
+> the provider's `reasoningBlocks`) on each `assistant.message`, and it becomes a
+> **Thought for Ns** chip above that turn's prose — dated from the turn's
+> `assistant.turn_start`, which is the same span Copilot shows under its
+> *Thinking* / *Finished* label.
 >
 > Because `session-state` is machine-global, agent-host chats are **scoped by
 > their `cwd`** (`workspace.yaml`): only chats opened under the VS Code folder(s)
