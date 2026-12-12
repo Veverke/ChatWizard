@@ -260,7 +260,8 @@ export class ChatWizardWatcher implements vscode.Disposable {
                     this._watchDirFast(projDir, '.jsonl', (fullPath) => {
                         if (!fs.existsSync(fullPath)) { return; }
                         if (!ChatWizardWatcher._isSafeFilePath(claudeBaseDir, fullPath)) { return; }
-                        void this.indexFile(fullPath, 'claude');
+                        this.indexFile(fullPath, 'claude')
+                            .catch((err) => this._warnBackground(`claude re-index of ${fullPath}`, err));
                     });
                 }
             } catch { /* directory unreadable — skip */ }
@@ -308,7 +309,8 @@ export class ChatWizardWatcher implements vscode.Disposable {
                 const wsPath = workspace.workspacePath;
                 this._watchDirFast(chatSessionsDir, '.jsonl', (fullPath) => {
                     if (!fs.existsSync(fullPath)) { return; }
-                    void this.indexFile(fullPath, 'copilot', wsId, wsPath);
+                    this.indexFile(fullPath, 'copilot', wsId, wsPath)
+                        .catch((err) => this._warnBackground(`copilot re-index of ${fullPath}`, err));
                 });
             }
 
@@ -602,7 +604,7 @@ this.index.remove(taskId);
                 if (prev) { clearTimeout(prev); }
                 this._nodeDebounceMap.set(fullPath, setTimeout(() => {
                     this._nodeDebounceMap.delete(fullPath);
-                    handler(fullPath);
+                    this._runBackground(`live parse of ${fullPath}`, () => handler(fullPath));
                 }, 300));
             });
             w.on('error', () => { /* swallow — e.g. remote/network filesystem */ });
@@ -631,7 +633,10 @@ this.index.remove(taskId);
                 if (prev) { clearTimeout(prev); }
                 this._nodeDebounceMap.set(sessionDir, setTimeout(() => {
                     this._nodeDebounceMap.delete(sessionDir);
-                    this.onCopilotAgentSessionDirChanged(sessionDir);
+                    this._runBackground(
+                        `copilot agent refresh of ${sessionDir}`,
+                        () => this.onCopilotAgentSessionDirChanged(sessionDir)
+                    );
                 }, 300));
             });
             w.on('error', () => { /* swallow — e.g. remote/network filesystem */ });
@@ -670,7 +675,8 @@ this.index.remove(taskId);
                         this._agentHostDbTimer = undefined;
                         // `refreshSessionTitlesAsync` primes the title cache from
                         // the database first, so this picks up the new title.
-                        void this.refreshSessionTitlesAsync();
+                        this.refreshSessionTitlesAsync()
+                            .catch((err) => this._warnBackground('copilot title refresh', err));
                     }, 500);
                 });
                 w.on('error', () => { /* swallow — watcher unavailable here */ });
@@ -2112,6 +2118,34 @@ this.index.remove(taskId);
         }
     }
 
+    /**
+     * Runs a background callback without letting a transient failure reach the
+     * extension host as an *uncaught error*.
+     *
+     * Every live handler below runs from a debounce `setTimeout` or a `void`ed
+     * promise, so there is no caller left to catch a throw: a cache DB locked by
+     * another window, a file that vanished mid-parse, an unreadable transcript.
+     * VS Code reports those as extension-host uncaught errors (the counter in
+     * *Show Running Extensions*) with nothing but a stack trace. These handlers
+     * are background refreshes — the transcripts stay the source of truth — so
+     * the failure goes to our own channel and the watcher keeps running.
+     */
+    private _runBackground(what: string, fn: () => void): void {
+        try {
+            fn();
+        } catch (err) {
+            this._warnBackground(what, err);
+        }
+    }
+
+    /** Reports a background task failure on the Chat Wizard channel (never throws). */
+    private _warnBackground(what: string, err: unknown): void {
+        const detail = err instanceof Error ? (err.stack ?? err.message) : String(err);
+        this.channel.appendLine(
+            `[warn] ${what} failed (non-fatal — retried on the next change): ${detail}`
+        );
+    }
+
     /** Wires in a live session tracker that gets notified on every non-batch upsert. */
     public setLiveTracker(tracker: LiveSessionTracker): void {
         this._liveTracker = tracker;
@@ -2165,7 +2199,8 @@ this.index.remove(taskId);
     public refreshSessionById(sessionId: string): void {
         const session = this.index.get(sessionId);
         if (!session?.filePath) { return; }
-        void this.indexFile(session.filePath, session.source, session.workspaceId, session.workspacePath);
+        this.indexFile(session.filePath, session.source, session.workspaceId, session.workspacePath)
+            .catch((err) => this._warnBackground(`re-index of ${session.filePath}`, err));
     }
 
     /**
@@ -2277,7 +2312,10 @@ this.index.remove(taskId);
         if (prev) { clearTimeout(prev); }
         this._nodeDebounceMap.set(sessionDir, setTimeout(() => {
             this._nodeDebounceMap.delete(sessionDir);
-            this.onCopilotAgentSessionDirChanged(sessionDir);
+            this._runBackground(
+                `copilot agent refresh of ${sessionDir}`,
+                () => this.onCopilotAgentSessionDirChanged(sessionDir)
+            );
         }, 500));
     }
 
@@ -2344,7 +2382,8 @@ this.index.remove(taskId);
         if (prev) { clearTimeout(prev); }
         this._nodeDebounceMap.set(sessionDir, setTimeout(() => {
             this._nodeDebounceMap.delete(sessionDir);
-            void this.onClineV4SessionDirChanged(sessionDir);
+            this.onClineV4SessionDirChanged(sessionDir)
+                .catch((err) => this._warnBackground(`cline 4.x refresh of ${sessionDir}`, err));
         }, 500));
     }
 

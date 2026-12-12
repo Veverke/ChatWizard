@@ -743,7 +743,12 @@ export class CacheManager implements ICacheManager {
             this._upsertSessionRaw(s);
         });
 
-        transaction(session);
+        // `immediate` (BEGIN IMMEDIATE) takes the write lock up front. A deferred
+        // BEGIN acquires it on the first write instead, and in WAL mode a lock
+        // *upgrade* can fail with SQLITE_BUSY_SNAPSHOT, which `busy_timeout` does
+        // not retry. See the class comment on `_dbPath`/`open()` for the
+        // multi-window contention this is defending against.
+        transaction.immediate(session);
     }
 
     /**
@@ -761,7 +766,10 @@ export class CacheManager implements ICacheManager {
             }
         });
 
-        transaction(sessions);
+        // See `upsertSession` — the caller (the live watcher) shares this DB with
+        // every other Chat Wizard window, so take the write lock before doing any
+        // work inside the transaction.
+        transaction.immediate(sessions);
     }
 
     /**
@@ -781,7 +789,7 @@ export class CacheManager implements ICacheManager {
             this.stmt!.deleteSession.run(id);
         });
 
-        transaction(sessionId);
+        transaction.immediate(sessionId);
     }
 
     // ── Feature 51 — removed turns ───────────────────────────────────────────
@@ -815,7 +823,7 @@ export class CacheManager implements ICacheManager {
             this.stmt!.deleteFtsForMessage.run(sessionId, message.id);
             this.stmt!.deleteCodeBlocksForMessage.run(sessionId, message.id);
         });
-        transaction();
+        transaction.immediate();
 
         return {
             messageId: message.id,
@@ -1173,11 +1181,20 @@ export class CacheManager implements ICacheManager {
 
     /**
      * Close the database connection.
+     *
+     * The WAL is flushed into the main file so the cache stays portable (a copied
+     * `chatwizard-cache.db` is complete on its own). `TRUNCATE` waits for every
+     * reader to drain **while holding the write lock**, and this file is shared
+     * with every other Chat Wizard window and IDE — an unbounded wait here is
+     * what starved the other writers. The wait is therefore capped: past the
+     * budget the checkpoint reports busy and the remaining frames are recovered
+     * on the next open.
      */
     close(): void {
         if (this.db) {
             try {
                 // Flush WAL to main file for portability
+                this.db.pragma('busy_timeout = 250');
                 this.db.pragma('wal_checkpoint(TRUNCATE)');
             } catch { /* ignore */ }
             this.db.close();

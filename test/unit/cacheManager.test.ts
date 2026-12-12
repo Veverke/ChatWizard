@@ -11,6 +11,7 @@ import * as path from 'path';
 import * as os from 'os';
 import BetterSqlite3 from 'better-sqlite3';
 import { CacheManager } from '../../src/cache/cacheManager';
+import { isSqliteBusyError } from '../../src/cache/persistRetryQueue';
 import { SessionIndex } from '../../src/index/sessionIndex';
 import { Session, SessionSource } from '../../src/types/index';
 
@@ -768,6 +769,70 @@ suite('CacheManager – loadAll scoping and write-path variants', () => {
     test('notes and tags for an unknown session stay empty', () => {
         assert.deepStrictEqual(cache.getNotes('missing-session'), []);
         assert.deepStrictEqual(cache.getTagsForSession('missing-session'), []);
+    });
+
+    test('write transactions take the SQLite write lock up front (BEGIN IMMEDIATE)', () => {
+        // A deferred BEGIN takes the lock on the first write; in WAL mode that
+        // upgrade can fail with SQLITE_BUSY_SNAPSHOT, which `busy_timeout` does
+        // *not* retry. The DB is shared with every other Chat Wizard window, so
+        // the transaction mode is part of the contract, not an implementation
+        // detail. (The 2026-12 incident: five windows on one cache file produced
+        // 58 `database is locked` throws, 17 of them in one window.)
+        const modes: string[] = [];
+        const db = (cache as unknown as { db: Record<string, unknown> }).db;
+        const original = (db['transaction'] as (...a: unknown[]) => Record<string, unknown>).bind(db);
+        // better-sqlite3 hands back a function whose `immediate`/`deferred`/
+        // `exclusive` variants are read-only own properties, so the wrapper is a
+        // plain function rather than a Proxy (a Proxy would violate the
+        // invariants). Only the variant that actually runs is recorded.
+        db['transaction'] = (fn: unknown) => {
+            const tx = original(fn) as Record<string, (...a: unknown[]) => unknown>;
+            const wrapper = ((...args: unknown[]): unknown => {
+                modes.push('default');
+                return tx['default'](...args);
+            }) as ((...a: unknown[]) => unknown) & Record<string, unknown>;
+            for (const mode of ['deferred', 'immediate', 'exclusive'] as const) {
+                wrapper[mode] = (...args: unknown[]): unknown => {
+                    modes.push(mode);
+                    return tx[mode](...args);
+                };
+            }
+            return wrapper;
+        };
+
+        cache.upsertSession(makeSession({ id: 'imm-1' }));
+        cache.upsertSessions([makeSession({ id: 'imm-2' })]);
+        cache.removeSession('imm-2');
+
+        assert.deepStrictEqual(modes, ['immediate', 'immediate', 'immediate']);
+    });
+
+    test('a write blocked by another connection raises SQLITE_BUSY, and succeeds once it is gone', () => {
+        // Two windows, one cache file: the loser must see the lock as a *busy*
+        // error (which `PersistRetryQueue` recognises and retries) and the same
+        // call must work as soon as the other writer is gone.
+        const db = (cache as unknown as { db: { pragma(sql: string): unknown } }).db;
+        db.pragma('busy_timeout = 1'); // fail fast: the error, not the wait, is under test
+
+        const other = new BetterSqlite3(cache.dbPath);
+        other.pragma('busy_timeout = 1');
+        other.exec('BEGIN IMMEDIATE'); // another window mid-write
+
+        let busy: unknown;
+        try {
+            cache.upsertSessions([makeSession({ id: 'locked' })]);
+        } catch (err) {
+            busy = err;
+        } finally {
+            other.exec('ROLLBACK');
+            other.close();
+        }
+
+        assert.ok(isSqliteBusyError(busy), `expected SQLITE_BUSY, got ${String(busy)}`);
+        assert.strictEqual(cache.getSessionCount(), 0, 'the failed write leaves no partial row');
+
+        cache.upsertSessions([makeSession({ id: 'locked' })]);
+        assert.strictEqual(cache.getSessionCount(), 1);
     });
 });
 

@@ -105,6 +105,7 @@ import { LiveSessionTracker } from './utils/liveSessionTracker';
 import { PromptAnalyzer } from './analytics/promptAnalyzer';
 import { readChronicleCheckpoints, readChronicleSessions } from './parsers/chronicle';
 import { CacheIntegration } from './cache/cacheIntegration';
+import { PersistRetryQueue, isSqliteBusyError } from './cache/persistRetryQueue';
 import { resolveSharedCacheDir } from './utils/sharedCachePath';
 import { recordHostRuntimeInfo } from './utils/hostRuntimeInfo';
 import {
@@ -1150,22 +1151,59 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     context.subscriptions.push(archiveListener);
 
     // ── Feature 24: Cache listener — persist sessions to SQLite ──────────────
+    //
+    // This listener is reached from the watcher's debounce `setTimeout`, where no
+    // caller can catch a throw, and the cache DB is shared with every other Chat
+    // Wizard window and IDE (`sharedCachePath.ts`) — so it is the one place that
+    // reliably meets a SQLite write lock. An unguarded `SQLITE_BUSY` used to
+    // surface as an extension-host *uncaught error* (the counter in *Show Running
+    // Extensions*); a busy DB is a cache-write problem, never a chat problem, so
+    // feature 24d defers the write and retries it in the background.
     if (cacheIntegration) {
+        const cache = cacheIntegration;
+        const persistRetries = new PersistRetryQueue({
+            resolve: (sessionId) => index.get(sessionId),
+            persist: (sessions) => cache.ingestSessions(index, sessions),
+            log: (line) => channel.appendLine(line),
+        });
+
         const cacheListener = index.addTypedChangeListener((event) => {
-            if (event.type === 'batch') {
-                cacheIntegration.ingestSessions(index, event.sessions);
-            } else if (event.type === 'upsert') {
-                cacheIntegration.ingestSessions(index, [event.session]);
-            } else if (event.type === 'remove') {
-                cacheIntegration.removeSession(event.sessionId);
-            } else if (event.type === 'clear') {
-                channel.appendLine('[Chat Wizard] Cache cleared due to index clear.');
+            try {
+                if (event.type === 'batch') {
+                    cache.ingestSessions(index, event.sessions);
+                } else if (event.type === 'upsert') {
+                    cache.ingestSessions(index, [event.session]);
+                } else if (event.type === 'remove') {
+                    cache.removeSession(event.sessionId);
+                } else if (event.type === 'clear') {
+                    channel.appendLine('[Chat Wizard] Cache cleared due to index clear.');
+                }
+            } catch (err) {
+                const sessions = event.type === 'batch'
+                    ? event.sessions
+                    : event.type === 'upsert' ? [event.session] : [];
+                if (sessions.length > 0 && isSqliteBusyError(err)) {
+                    persistRetries.defer(sessions);
+                    return;
+                }
+                // Anything else (a deletion, a corrupt DB) cannot be replayed from
+                // the index: report it instead of letting it escape as uncaught.
+                const detail = err instanceof Error ? err.message : String(err);
+                channel.appendLine(
+                    `[warn] Chat Wizard cache ${event.type} write failed (non-fatal): ${detail}`
+                );
             }
         });
         context.subscriptions.push(cacheListener);
 
-        // Register dispose for cache on deactivation
-        context.subscriptions.push({ dispose: () => cacheIntegration.dispose() });
+        // One disposable for both, in this order: a queued retry must never run
+        // against a DB that `dispose()` has already closed (it would reopen it).
+        context.subscriptions.push({
+            dispose: () => {
+                persistRetries.dispose();
+                cache.dispose();
+            },
+        });
     }
 
     // ── Watch-logs Phase 1: dispose the log event store on deactivation ─────
