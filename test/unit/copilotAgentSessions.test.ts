@@ -558,8 +558,14 @@ suite('Copilot agent-host — parseCopilotAgentSession', () => {
         const message = session.messages[0];
         assert.strictEqual(message.role, 'assistant');
         assert.strictEqual(message.content, '', 'no prose was produced');
-        assert.deepStrictEqual((message.blocks ?? []).map(b => b.kind), ['thinking']);
-        assert.strictEqual((message.blocks?.[0] as { durationMs?: number }).durationMs, 2_500);
+        assert.deepStrictEqual(
+            (message.blocks ?? []).map(b => b.kind),
+            ['thinking', 'notice'],
+            'reasoning plus the stop breadcrumb, in that order'
+        );
+        const thinking = message.blocks?.[0] as { durationMs?: number };
+        assert.strictEqual(thinking.durationMs, 2_500);
+        assert.strictEqual((message.blocks?.[1] as { title?: string }).title, 'Stopped');
     });
 
     test('reasoning is not projected into the Commands view', () => {
@@ -599,6 +605,219 @@ suite('Copilot agent-host — parseCopilotAgentSession', () => {
             extractCopilotAgentReasoning({ reasoningBlocks: { blocks: [{ type: 'tool_use' }, {}] } }),
             '',
             'non-thinking blocks are not reasoning'
+        );
+    });
+
+    test("tool chips are titled with the model's own wording", () => {
+        // `events.jsonl` logs `toolTitle` (the verb the UI showed while the call
+        // ran) and `intentionSummary` (why the model made it) on 696 of 702 calls;
+        // the parser used to keep neither, so every chip read `⚙ view`.
+        const events = [
+            {
+                type: 'assistant.message',
+                data: {
+                    content: 'Listing the repos and reading the doc.',
+                    toolRequests: [
+                        {
+                            toolCallId: 't1',
+                            name: 'powershell',
+                            arguments: { command: 'Get-ChildItem C:\\src\\devops' },
+                            toolTitle: 'Running command',
+                            intentionSummary: 'List devops repos',
+                        },
+                        {
+                            toolCallId: 't2',
+                            name: 'view',
+                            arguments: { path: 'docs/README.md' },
+                            toolTitle: 'Viewing file',
+                            intentionSummary: 'view the file at docs/README.md.',
+                        },
+                        { toolCallId: 't3', name: 'grep', arguments: { query: 'x' } },
+                    ],
+                },
+                id: 'w1',
+                timestamp: '2026-11-12T23:23:50.000Z',
+            },
+        ];
+        const dir = writeSession(root, SESSION_ID, events);
+
+        const { session } = parseCopilotAgentSession(dir);
+
+        const blocks = session.messages[0].blocks ?? [];
+        assert.deepStrictEqual(
+            blocks.map(b => b.kind),
+            ['text', 'command', 'tool', 'tool'],
+            'a shell call stays a command — its own text is the chip title'
+        );
+
+        const view = blocks[2] as { toolId: string; label: string; invocationLabel?: string };
+        assert.strictEqual(view.label, 'view the file at docs/README.md.', 'the intention wins');
+        assert.strictEqual(view.invocationLabel, 'Viewing file', 'the running label is kept too');
+
+        const grep = blocks[3] as { label: string; invocationLabel?: string };
+        assert.strictEqual(grep.label, 'grep', 'falls back to the tool id when the model logged no wording');
+        assert.strictEqual(grep.invocationLabel, undefined);
+    });
+
+    test('a context compaction surfaces the summary the model wrote', () => {
+        const events = [
+            {
+                type: 'assistant.message',
+                data: { content: 'Continuing.' },
+                id: 'c0',
+                timestamp: '2026-11-12T23:23:50.000Z',
+            },
+            {
+                type: 'session.compaction_start',
+                data: {
+                    model: 'claude-sonnet-5.5',
+                    systemTokens: 11_747,
+                    conversationTokens: 675_160,
+                    toolDefinitionsTokens: 11_203,
+                    currentTokens: 698_110,
+                    tokenLimit: 872_000,
+                    trigger: 'threshold',
+                },
+                id: 'c1',
+                timestamp: '2026-11-12T23:23:51.000Z',
+            },
+            {
+                type: 'session.compaction_complete',
+                data: {
+                    success: true,
+                    outcome: 'applied',
+                    preCompactionMessagesLength: 792,
+                    messagesRemoved: 780,
+                    preCompactionTokens: 703_695,
+                    postCompactionTokens: 36_002,
+                    tokensRemoved: 667_693,
+                    summarizerProgress: { durationMs: 56_710 },
+                    summaryContent: '<overview>\nThe user wants an evidence-based picture of the deployment.\n</overview>',
+                },
+                id: 'c2',
+                timestamp: '2026-11-12T23:24:47.000Z',
+            },
+        ];
+        const dir = writeSession(root, SESSION_ID, events);
+
+        const { session } = parseCopilotAgentSession(dir);
+
+        const notices = (session.messages[0].blocks ?? [])
+            .filter(b => b.kind === 'notice') as Array<{ variant: string; title?: string; text: string }>;
+        assert.strictEqual(notices.length, 2);
+        assert.strictEqual(notices[0].variant, 'limit');
+        assert.strictEqual(notices[0].title, 'Context compaction started');
+        assert.ok(notices[0].text.includes('698,110 of 872,000 tokens'), notices[0].text);
+        assert.ok(notices[0].text.includes('tool definitions 11,203'), notices[0].text);
+
+        assert.strictEqual(notices[1].title, 'Context compacted');
+        assert.ok(
+            notices[1].text.startsWith('703,695 → 36,002 tokens (667,693 removed) · 780 of 792 messages summarized · in 57s'),
+            notices[1].text
+        );
+        assert.ok(notices[1].text.includes('<overview>'), 'the model-written summary is the chip body');
+    });
+
+    test('a stop, a shed-image warning, a model switch and a subagent are noticed', () => {
+        const events = [
+            {
+                type: 'assistant.message',
+                data: { content: 'Working.' },
+                id: 'b0',
+                timestamp: '2026-11-12T23:23:50.000Z',
+            },
+            { type: 'abort', data: { reason: 'user_initiated' }, id: 'b1', timestamp: '2026-11-12T23:23:51.000Z' },
+            {
+                type: 'session.warning',
+                data: {
+                    warningType: 'image_limit',
+                    message: 'Removed 25 images from the model request to stay within the 50-image request limit.',
+                },
+                id: 'b2',
+                timestamp: '2026-11-12T23:23:52.000Z',
+            },
+            // A no-op restatement of the current model — 24 of them in the measured
+            // chat — must not produce a chip.
+            {
+                type: 'session.model_change',
+                data: {
+                    previousModel: 'claude-sonnet-5.5',
+                    newModel: 'claude-sonnet-5.5',
+                    previousReasoningEffort: 'high',
+                    reasoningEffort: 'high',
+                },
+                id: 'b3',
+                timestamp: '2026-11-12T23:23:53.000Z',
+            },
+            {
+                type: 'session.model_change',
+                data: {
+                    previousModel: 'claude-sonnet-5.5',
+                    newModel: 'gpt-5.2',
+                    previousReasoningEffort: 'high',
+                    reasoningEffort: 'medium',
+                },
+                id: 'b4',
+                timestamp: '2026-11-12T23:23:54.000Z',
+            },
+            {
+                type: 'subagent.started',
+                data: {
+                    agentName: 'general-purpose',
+                    agentDisplayName: 'cloud-repos-check',
+                    agentDescription: 'Verify Selling cloud facts via gh api',
+                    model: 'claude-sonnet-5.5',
+                    agentType: 'general-purpose',
+                    executionMode: 'background',
+                },
+                id: 'b5',
+                timestamp: '2026-11-12T23:23:55.000Z',
+            },
+            {
+                type: 'subagent.completed',
+                data: {
+                    agentDisplayName: 'cloud-repos-check',
+                    totalToolCalls: 80,
+                    totalTokens: 7_228_063,
+                    durationMs: 1_051_574,
+                },
+                id: 'b6',
+                timestamp: '2026-11-12T23:24:05.000Z',
+            },
+        ];
+        const dir = writeSession(root, SESSION_ID, events);
+
+        const { session } = parseCopilotAgentSession(dir);
+
+        const notices = (session.messages[0].blocks ?? [])
+            .filter(b => b.kind === 'notice') as Array<{ variant: string; title?: string; text: string }>;
+        assert.deepStrictEqual(
+            notices.map(n => n.title),
+            [
+                'Stopped',
+                'Warning — image limit',
+                'Model changed',
+                'Subagent started — cloud-repos-check',
+                'Subagent finished — cloud-repos-check',
+            ],
+            'the no-op model restatement is filtered out'
+        );
+        assert.strictEqual(notices[0].text, 'The run was stopped (user initiated).');
+        assert.strictEqual(
+            notices[2].text,
+            'claude-sonnet-5.5 → gpt-5.2\nreasoning effort high → medium'
+        );
+        assert.strictEqual(
+            notices[3].text,
+            'Verify Selling cloud facts via gh api\n\nclaude-sonnet-5.5 · general-purpose · background'
+        );
+        assert.strictEqual(notices[4].text, '80 tool calls · 7,228,063 tokens · in 17m 32s');
+
+        // …and none of them is an agent event: the Commands view stays a view of
+        // tool calls, not of session history (design D1).
+        assert.strictEqual(
+            projectSessionToEvents(session).some(e => JSON.stringify(e).includes('cloud-repos-check')),
+            false
         );
     });
 

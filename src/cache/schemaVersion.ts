@@ -75,7 +75,17 @@
  *       tool chips, dated from `assistant.turn_start`. `parse_version` is
  *       stamped again so cached chats are re-parsed once and get their chips;
  *       block ids are positional and stable, so the re-projection upserts.
+ *  11 — The reasoning chip's companions, one bump later: tool chips are titled
+ *       with the model's own wording (`intentionSummary` / `toolTitle`, logged on
+ *       696 of 702 calls) instead of the raw tool id, and the session
+ *       breadcrumbs become notices — `abort`, `session.warning`,
+ *       `session.compaction_start` / `compaction_complete` (whose body is the
+ *       summary the model wrote about the conversation), `session.model_change`
+ *       and `subagent.started` / `subagent.completed`. A chat cached by version
+ *       10 holds the reasoning but neither the labels nor the notices, and a
+ *       finished transcript never changes on disk — so `parse_version` is
+ *       stamped again and every cached agent chat is re-parsed once.
  * */
 
 /** Current schema version. */
-export const CACHE_SCHEMA_VERSION = 10;
+export const CACHE_SCHEMA_VERSION = 11;

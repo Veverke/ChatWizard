@@ -168,7 +168,13 @@ replacement text only (additions-only patches), while Cline and Aider patches ca
 > the provider's `reasoningBlocks`) on each `assistant.message`, and it becomes a
 > **Thought for Ns** chip above that turn's prose — dated from the turn's
 > `assistant.turn_start`, which is the same span Copilot shows under its
-> *Thinking* / *Finished* label.
+> *Thinking* / *Finished* label. Tool chips carry the model's own wording
+> (`intentionSummary` as the title, `toolTitle` as the running verb), and the
+> session breadcrumbs arrive as their own chips where they happened: **Stopped**,
+> **Warning** (e.g. images dropped from a request), **Model changed**,
+> **Subagent started / finished**, and **Context compaction started / compacted**
+> — the last one carrying the summary the model wrote about the conversation
+> before its context was replaced.
 >
 > Because `session-state` is machine-global, agent-host chats are **scoped by
 > their `cwd`** (`workspace.yaml`): only chats opened under the VS Code folder(s)
