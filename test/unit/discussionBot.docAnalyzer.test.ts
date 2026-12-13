@@ -836,9 +836,19 @@ suite('discussionBot docAnalyzer — the real repository', () => {
         for (const id of ['search', 'knowledge-base', 'mcp-server-ai-integrations', 'rest-api', 'prompt-library']) {
             assert.ok(featureById(inventory.features, id), id);
         }
+
+        // The anchor's line numbers move with every edit above it, so the expected
+        // ref is derived from the document instead of pinned: what this suite guards
+        // is that the feature cites its own section, not where that section sits.
+        const userGuide = read.files.find((file) => file.path === 'docs/user-guide.md');
+        assert.ok(userGuide, 'docs/user-guide.md should be a configured source');
+        const searchSection = sliceSections(scanHeadings(userGuide.content), userGuide.content)
+            .find((section) => section.level === 2 && section.heading === 'Search');
+        assert.ok(searchSection, 'the user guide should carry a "## Search" section');
+
         assert.ok(
             featureById(inventory.features, 'search').sectionRefs
-                .some((ref) => ref.startsWith('docs/user-guide.md#L691-')),
+                .includes(sectionRef('docs/user-guide.md', searchSection)),
             'Search should cite its user-guide section',
         );
     });

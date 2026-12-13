@@ -65,6 +65,25 @@ suite('CacheManager – SQLite persistent cache', () => {
         cache.upsertSession(s);
         assert.strictEqual(cache.getSessionCount(), 1);
     });
+    test('has_action_block round-trips and never demotes an admitted chat (schema v12)', () => {
+        const withAction = makeSession({ id: 'action' });
+        withAction.messages[1].blocks = [{ kind: 'tool', toolId: 'run_in_terminal', label: 'Ran npm test' }];
+        cache.upsertSession(withAction);
+
+        const textOnly = makeSession({ id: 'text-only' });
+        cache.upsertSession(textOnly);
+
+        assert.strictEqual(cache.getSession('action')?.hasActionBlock, true, 'a tool call is action evidence');
+        assert.strictEqual(cache.getSession('text-only')?.hasActionBlock, undefined, 'prose alone is not');
+
+        // §3.7 monotonic: a later re-parse that lost its blocks must not demote it.
+        const reParsed = makeSession({ id: 'action' });
+        reParsed.hasActionBlock = true;
+        cache.upsertSession(reParsed);
+        assert.strictEqual(cache.getSession('action')?.hasActionBlock, true, 'the verdict survives a poorer parse');
+    });
+
+
 
     test('multiple upsertSessions increases count', () => {
         cache.upsertSessions([

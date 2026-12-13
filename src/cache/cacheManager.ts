@@ -22,6 +22,7 @@ import BetterSqlite3 from 'better-sqlite3';
 import * as path from 'path';
 import * as fs from 'fs';
 import { Session, Message, SessionSource, RemovedTurn, MessageBlock, SessionTruncation } from '../types/index';
+import { mergeActionEvidence, messagesHaveActionEvidence } from '../agents/agentAdmission';
 import type { SessionIndex } from '../index/sessionIndex';
 import { CACHE_SCHEMA_VERSION } from './schemaVersion';
 import { GLOBAL_WORKSPACE_IDS, PATH_SCOPED_SOURCES, filterSessionsByWorkspaceScope } from '../watcher/sessionScopeFilter';
@@ -86,6 +87,11 @@ export interface DbSessionRow {
      * complete transcript and for every row written before v8.
      */
     truncated: string | null;
+    /**
+     * 1 when the chat performed at least one action (schema v12). `NULL` for
+     * rows written before v12 — the `parse_version` bump re-parses them once.
+     */
+    has_action_block: number | null;
 }
 
 export interface DbMessageRow {
@@ -438,6 +444,17 @@ export class CacheManager implements ICacheManager {
                 // Column already added by a concurrent IDE sharing the cache — safe to ignore.
             }
         }
+
+        // Schema v12 — the Agent Observatory's admission evidence (§3.7). A
+        // pre-v12 row keeps `NULL`, which reads as "no evidence" until the
+        // `parse_version` bump re-parses the chat once and fills it.
+        if (!sessionColumns.some((column) => column.name === 'has_action_block')) {
+            try {
+                this.db.exec('ALTER TABLE sessions ADD COLUMN has_action_block INTEGER');
+            } catch {
+                // Column already added by a concurrent IDE sharing the cache — safe to ignore.
+            }
+        }
     }
 
     private _prepareStatements(): void {
@@ -448,11 +465,11 @@ export class CacheManager implements ICacheManager {
                 INSERT INTO sessions (id, source, workspace_id, workspace_path, title, model,
                     file_path, file_size_bytes, created_at, updated_at, parse_errors, source_notes,
                     is_compacted, compaction_summary, sub_source, archived, user_archived, parse_version,
-                    truncated)
+                    truncated, has_action_block)
                 VALUES (@id, @source, @workspaceId, @workspacePath, @title, @model,
                     @filePath, @fileSizeBytes, @createdAt, @updatedAt, @parseErrors, @sourceNotes,
                     @isCompacted, @compactionSummary, @subSource, @archived, @userArchived, @parseVersion,
-                    @truncated)
+                    @truncated, @hasActionBlock)
                 ON CONFLICT(id) DO UPDATE SET
                     source = excluded.source,
                     workspace_id = excluded.workspace_id,
@@ -471,7 +488,8 @@ export class CacheManager implements ICacheManager {
                     archived = excluded.archived,
                     user_archived = excluded.user_archived,
                     parse_version = excluded.parse_version,
-                    truncated = excluded.truncated
+                    truncated = excluded.truncated,
+                    has_action_block = excluded.has_action_block
             `),
 
             upsertMessage: this.db.prepare(`
@@ -1296,6 +1314,12 @@ export class CacheManager implements ICacheManager {
             // A capped transcript survives a restart as a capped transcript
             // (schema v8): the ✂ badge and the reader banner are driven by it.
             truncated: session.truncated ? JSON.stringify(session.truncated) : null,
+            // Admission evidence (schema v12). Monotonic: a row that was already
+            // stamped 1 is never demoted by a re-parse that lost its blocks.
+            hasActionBlock: mergeActionEvidence(
+                session.hasActionBlock,
+                messagesHaveActionEvidence(session.messages)
+            ) ? 1 : 0,
         };
     }
 
@@ -1406,6 +1430,7 @@ export class CacheManager implements ICacheManager {
             archived: row.archived === 1 || undefined,
             userArchived: row.user_archived === 1 || undefined,
             truncated: this._parseTruncation(row.truncated ?? null),
+            hasActionBlock: row.has_action_block === 1 || undefined,
         };
     }
 }
@@ -1435,7 +1460,10 @@ CREATE TABLE IF NOT EXISTS sessions (
     parse_version INTEGER,
     -- Schema v8 — set when the parser stopped at its read budget, so the chat
     -- holds only the head of the transcript (JSON SessionTruncation).
-    truncated     TEXT
+    truncated     TEXT,
+    -- Schema v12 — 1 when the chat performed at least one action (tool call,
+    -- command, file edit, planner step). Agent admission evidence (§3.7).
+    has_action_block INTEGER
 );
 
 CREATE TABLE IF NOT EXISTS messages (

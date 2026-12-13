@@ -85,7 +85,13 @@
  *       10 holds the reasoning but neither the labels nor the notices, and a
  *       finished transcript never changes on disk — so `parse_version` is
  *       stamped again and every cached agent chat is re-parsed once.
+ *  12 — Agent admission evidence: `sessions.has_action_block` records that a chat
+ *       performed at least one action (tool call, command, file edit, planner
+ *       step), which is what the Agent Observatory's admission rule (§3.7) reads
+ *       instead of re-scanning a capped event store. Added in place by
+ *       `_migrateColumns()`; the version bump re-parses each row once, which fills
+ *       the column for chats already in the cache.
  * */
 
 /** Current schema version. */
-export const CACHE_SCHEMA_VERSION = 11;
+export const CACHE_SCHEMA_VERSION = 12;

@@ -2,6 +2,7 @@
 
 import { Session, SessionSummary, Prompt, SessionSource, IndexedCodeBlock, ChronicleData, SessionMetadata } from '../types/index';
 import { candidateFileKeys, queryFileKeys } from '../utils/pathNormaliser';
+import { mergeActionEvidence, messagesHaveActionEvidence } from '../agents/agentAdmission';
 import type { SidecarMetadataStore } from './sidecarMetadataStore';
 
 export type SessionIndexEvent =
@@ -47,6 +48,13 @@ export function toSummary(session: Session): SessionSummary {
     const lastMsg = session.messages[session.messages.length - 1];
     const interrupted = lastMsg?.role === 'user' ? true : undefined;
 
+    // Admission evidence (§3.7): one pass over the blocks that are already in
+    // hand. A value restored from the cache ORs in, so the verdict is monotonic.
+    const hasActionBlock = mergeActionEvidence(
+        session.hasActionBlock,
+        messagesHaveActionEvidence(session.messages)
+    );
+
     return {
         id: session.id,
         title: session.title,
@@ -68,6 +76,7 @@ export function toSummary(session: Session): SessionSummary {
         userArchived: session.userArchived || undefined,
         userTokens,
         assistantTokens,
+        hasActionBlock,
         branch: session.gitContext?.branch ?? session.chronicleData?.branch ?? undefined,
     };
 }

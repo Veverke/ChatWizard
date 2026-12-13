@@ -325,6 +325,15 @@ export interface Session {
      * Populated by readGitContextAsync() during file indexing.
      */
     gitContext?: GitContext;
+    /**
+     * Persisted action evidence (cache schema v12): the chat has at least one
+     * tool call, command, file edit or planner step.
+     *
+     * `toSummary()` ORs it into `SessionSummary.hasActionBlock`, so admission is
+     * monotonic — a re-parse that loses blocks cannot demote a chat that was
+     * already recognised as an agent run (§3.7).
+     */
+    hasActionBlock?: boolean;
 }
 
 /**
@@ -442,6 +451,18 @@ export interface SessionSummary {
     userTokens?: number;
     /** Pre-computed token estimate for all assistant messages (word-count / 4). Populated by toSummary(). */
     assistantTokens?: number;
+    /**
+     * True when at least one assistant message carries an action block (a tool
+     * call, a command, a file edit, or a planner step). Computed once by
+     * `toSummary()` from the blocks already in hand and persisted with the
+     * cached summary — the Agent Observatory's admission rule (§3.7) reads this
+     * flag instead of re-scanning a capped event store, which would make old,
+     * busy chats look non-agentic.
+     *
+     * **Monotonic:** once true it stays true; a later re-parse that loses blocks
+     * never demotes an admitted chat (`mergeActionEvidence`).
+     */
+    hasActionBlock?: boolean;
     /** Git branch active at index time (from gitContext or chronicleData). Populated by toSummary(). */
     branch?: string;
 }
