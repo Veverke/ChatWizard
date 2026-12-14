@@ -5,7 +5,7 @@
  */
 
 import * as assert from 'assert';
-import { buildSessionText } from '../../src/analytics/kbEmbeddingClassifier.js';
+import { buildSessionText, clearCategoryEmbeddingCache } from '../../src/analytics/kbEmbeddingClassifier.js';
 import type { Session, Message } from '../../src/types/index.js';
 
 function msg(role: 'user' | 'assistant', content: string): Message {
@@ -66,6 +66,11 @@ suite('kbEmbeddingClassifier', () => {
     });
 
     suite('classifySessionWithEmbedding', () => {
+        // The category-embedding cache is module state shared with every other
+        // suite in this extension host; a stale vector from one of them would
+        // decide the outcome here. Start each case from an empty cache.
+        setup(() => { clearCategoryEmbeddingCache(); });
+
         test('returns null when engine is null', async () => {
             const { classifySessionWithEmbedding } = await import('../../src/analytics/kbEmbeddingClassifier.js');
             const session = makeSession({ id: 's1', messages: [msg('user', 'hello')] });

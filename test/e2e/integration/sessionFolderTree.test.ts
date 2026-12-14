@@ -277,20 +277,29 @@ suite('SessionTreeProvider — folder group mode', function () {
     // ------------------------------------------------------------------
 
     test('folders support pagination via LoadMoreTreeItem', async () => {
-        const f = await folderStore.createFolder('Large');
-        for (let i = 0; i < 55; i++) {
-            const sid = `s${i}`;
-            await folderStore.moveSessionToFolder(sid, f.id);
-            index.upsert(makeSession({ id: sid, title: `Session ${i}` }));
+        // The Sessions view renders one 200-row page; a folder that holds more
+        // must end with a LoadMore row, exactly like the flat list does.
+        const sessionCount = 205;
+        const sessionIds = Array.from({ length: sessionCount }, (_, i) => `s${i}`);
+        // One write for the whole folder: 205 sequential moveSessionToFolder
+        // calls rewrite the folder file each time and blow the test timeout.
+        const tree = await folderStore.replaceTree([{ name: 'Large', sessionIds }], 'user');
+        const largeFolder = (await collectFolderItems(provider))
+            .find(ff => ff.folder.name === 'Large');
+        assert.ok(largeFolder, 'Large folder should be present');
+        assert.ok(tree.size >= 1, 'the folder tree should hold the new folder');
+
+        for (const sid of sessionIds) {
+            index.upsert(makeSession({ id: sid, title: `Session ${sid}` }));
         }
 
-        const folders = await collectFolderItems(provider);
-        const largeFolder = folders.find(ff => ff.folder.id === f.id);
-        assert.ok(largeFolder, 'Large folder should be present');
-
         const children = await provider.getChildren(largeFolder!);
-        const loadMore = children.find(c => c instanceof LoadMoreTreeItem);
+        const loadMore = children.find(c => c instanceof LoadMoreTreeItem) as LoadMoreTreeItem | undefined;
         assert.ok(loadMore, 'LoadMore item should appear when there are many sessions');
+        assert.strictEqual(
+            loadMore!.remaining, sessionCount - 200,
+            'LoadMore must report the sessions beyond the first page',
+        );
     });
 
     // ------------------------------------------------------------------

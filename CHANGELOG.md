@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+### Sessions view — a folder with more chats than fit on a page, and a folder tree that no longer waits for the index
+
+- **A folder now paginates like the flat list.** Group by Folders rendered every chat a folder held, however many there were — the one row count the 200-row page cap did not cover, so a folder with a thousand chats built a thousand tree items on each expand. A folder now renders its first 200 chats and ends with **Load More (N remaining)**, and `chatwizard.loadMoreSessions` extends the page, exactly as it does for the ungrouped list.
+- **Folders render while the first index batch is still arriving.** The "loading" spinner keyed off the session index, so an empty (or not-yet-scanned) history hid a perfectly renderable folder tree behind it until the 30 s safety timeout — even though the tree comes from the folder store, not from the index. With **Group by Folders** and a non-empty folder store the tree is now rendered immediately; the spinner still covers the modes that genuinely have nothing to show.
+- Both are guarded by `test/e2e/integration/sessionFolderTree.test.ts` (a 205-chat folder ends with a Load More row reporting the 5 beyond the page; `getParent` resolves a subfolder while the index is empty).
+
 ### Reader — the rest of the agent's brain work: it was all in the transcript too
 
 *Following the reasoning chip, the same audit of `events.jsonl` found five more things the parser read and dropped. The rule used to pick them: it must answer a question the visible chat raises and cannot answer.*

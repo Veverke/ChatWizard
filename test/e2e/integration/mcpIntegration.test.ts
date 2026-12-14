@@ -204,10 +204,12 @@ suite('MCP Server Integration', function () {
         const result = await searchTool.execute({ query: 'css', limit: 1 });
 
         const text = result.content[0]?.text ?? '';
-        // A limit of 1 means at most 1 session block in the text
-        // We check by counting occurrences of the separator pattern in the result
-        const sessionBlocks = text.split(/Session:\s*/).filter(Boolean);
-        assert.ok(sessionBlocks.length <= 1, `expected ≤1 session block with limit:1, got ${sessionBlocks.length}`);
+        // A limit of 1 means at most 1 session block in the text.
+        // Every block ends with its `ID: <sessionId>` line, so count those: the
+        // `[Session: <title>]` header also contains "Session:", and splitting on
+        // it counts one extra fragment per block (a limit of 1 measured 2).
+        const sessionBlocks = (text.match(/^ID: /gm) ?? []).length;
+        assert.ok(sessionBlocks <= 1, `expected ≤1 session block with limit:1, got ${sessionBlocks}`);
     });
 
     // ── Test 46: get_session tool ─────────────────────────────────────────
@@ -468,14 +470,18 @@ suite('GetContextTool and GetSessionFullTool (1.4.0)', function () {
 // Bugs these tests would catch:
 //   Bug: Old removed prompts (answerFromHistory, debugWithHistory) re-added by accident.
 //   Bug: A refactor renames 'queryHistory' → something else, breaking the chat participant.
-//   Bug: PROMPT_DEFS count drifts from the README (claims exactly 2 MCP prompts).
+//   Bug: PROMPT_DEFS drifts from the four prompt commands contributed in package.json.
 
 suite('PROMPT_DEFS contract (1.4.0)', () => {
 
-    test('exactly 2 prompt definitions exist', () => {
-        assert.strictEqual(
-            PROMPT_DEFS.length, 2,
-            `Expected 2 prompt defs, got ${PROMPT_DEFS.length}: ${PROMPT_DEFS.map(d => d.command).join(', ')}`,
+    test('exactly 4 prompt definitions exist', () => {
+        // The prompt-definition set — /tag and /removeTags are handled as
+        // meta-commands, not prompt builders, so they are not part of this list.
+        const expected = ['queryHistory', 'continueFromHistory', 'getPrompts', 'referMessage'];
+        assert.deepStrictEqual(
+            PROMPT_DEFS.map(d => d.command).sort(),
+            [...expected].sort(),
+            `Expected ${expected.length} prompt defs, got ${PROMPT_DEFS.length}: ${PROMPT_DEFS.map(d => d.command).join(', ')}`,
         );
     });
 
