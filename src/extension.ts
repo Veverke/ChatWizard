@@ -81,7 +81,8 @@ import { QueryHistoryPrompt, ContinueFromHistoryPrompt, GetPromptsPrompt } from 
 import { isNewerVersion } from './utils/semver';
 import { createLogger, getSharedChannel, type BoundLogger } from './utils/logger';
 import { configureVSCodeLogging } from './utils/vscodeLogger';
-import { loadUiState, saveUiState } from './utils/persistedUiState';
+import { loadUiState, saveUiState, loadWorkspaceState, saveWorkspaceState } from './utils/persistedUiState';
+import { ChatWizardWorkspacePanel, ChatWizardWorkspaceDeps, WORKSPACE_VIEW_TYPE } from './workspace/chatWizardWorkspacePanel';
 import { registerChatParticipant } from './mcp/chatParticipant';
 import { NullSemanticIndexer, ISemanticIndexer } from './search/semanticContracts';
 import { SidecarMetadataStore } from './index/sidecarMetadataStore';
@@ -1380,6 +1381,50 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
                 agentRegistry.requestRefresh('configuration');
             }
         })
+    );
+
+    // ── Agent Observatory Phase 4: unified editor workspace (§5.2, R29–R31) ──
+    // The workspace is the single Webview the product is reached through; the
+    // sidebar stays as a bounded fallback until Phase 10 reaches Chats parity.
+    // `isSupported` is the feasibility gate (R32): a host where editor Webviews
+    // cannot be created gets an honest message, never a command that pretends to
+    // have opened a window.
+    const workspaceDeps: ChatWizardWorkspaceDeps = {
+        defaultSection: () => vscode.workspace
+            .getConfiguration('chatwizard')
+            .get<string>('workspace.defaultSection', 'agents'),
+        isAgentsEnabled: () => readAgentSourceConfig().enabled,
+        loadPersistedState: () => loadWorkspaceState(context),
+        savePersistedState: (state) => saveWorkspaceState(context, state),
+        executeCommand: (command, ...args) => vscode.commands.executeCommand(command, ...args),
+        log: (line) => channel.appendLine(line),
+        onUnsupported: (reason) => {
+            void vscode.window.showWarningMessage(`Chat Wizard: ${reason}.`);
+        },
+    };
+    const openWorkspace = (target?: { section?: string; sub?: string }): void => {
+        try {
+            ChatWizardWorkspacePanel.show(workspaceDeps, target);
+        } catch (error) {
+            // A command handler must never surface an exception to VS Code.
+            channel.appendLine(`[workspace] failed to open: ${String(error)}`);
+            void vscode.window.showErrorMessage('Chat Wizard: the workspace could not be opened.');
+        }
+    };
+    context.subscriptions.push(
+        vscode.commands.registerCommand('chatwizard.openWorkspace', (target?: { section?: string; sub?: string }) => {
+            openWorkspace(target);
+        }),
+        // Thin deep-link kept for muscle memory and the Phase 5 dashboard tests.
+        vscode.commands.registerCommand('chatwizard.showAgentDashboard', () => {
+            openWorkspace({ section: 'agents', sub: 'live' });
+        }),
+        vscode.window.registerWebviewPanelSerializer(WORKSPACE_VIEW_TYPE, {
+            async deserializeWebviewPanel(panel: vscode.WebviewPanel) {
+                ChatWizardWorkspacePanel.restore(panel, workspaceDeps);
+            },
+        }),
+        { dispose: () => ChatWizardWorkspacePanel.close() },
     );
 
     const provider = new SessionTreeProvider(index, context.extensionUri);

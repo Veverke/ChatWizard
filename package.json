@@ -348,6 +348,18 @@
         "icon": "$(history)"
       },
       {
+        "command": "chatwizard.openWorkspace",
+        "title": "Open Workspace",
+        "category": "Chat Wizard",
+        "icon": "$(layout)"
+      },
+      {
+        "command": "chatwizard.showAgentDashboard",
+        "title": "Show Agent Dashboard",
+        "category": "Chat Wizard",
+        "icon": "$(window)"
+      },
+      {
         "command": "chatwizard.focusSessionTree",
         "title": "Open Chat Sessions Panel",
         "category": "Chat Wizard",
@@ -951,6 +963,11 @@
         }
       ],
       "view/title": [
+        {
+          "command": "chatwizard.openWorkspace",
+          "when": "view == chatwizardSessions",
+          "group": "navigation@0"
+        },
         {
           "command": "chatwizard.logs.refreshAll",
           "when": "view == chatwizardCommands",
@@ -2306,6 +2323,24 @@
             "default": 0,
             "minimum": 0,
             "description": "Optional age cap for completed agent executions, in days. Rows that ended longer ago than this are pruned on startup and whenever the execution cap is enforced. 0 disables the age cap."
+          }
+        }
+      },
+      {
+        "title": "Chat Wizard: Workspace",
+        "properties": {
+          "chatwizard.workspace.defaultSection": {
+            "type": "string",
+            "enum": [
+              "agents",
+              "chats"
+            ],
+            "enumDescriptions": [
+              "Open the workspace on the Agents section (Live by default).",
+              "Open the workspace on the Chats section (Sessions by default)."
+            ],
+            "default": "agents",
+            "description": "Top-level section the Chat Wizard workspace opens on when no saved route exists. Also the fallback when a stored route is no longer valid."
           }
         }
       }
