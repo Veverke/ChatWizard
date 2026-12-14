@@ -2255,6 +2255,23 @@
             "description": "Show a CodeLens at the top of files that were referenced in ChatWizard sessions (Feature 10: File History)."
           }
         }
+      },
+      {
+        "title": "Chat Wizard: Agent Observatory",
+        "properties": {
+          "chatwizard.agents.history.maxExecutions": {
+            "type": "integer",
+            "default": 5000,
+            "minimum": 0,
+            "description": "Maximum number of completed agent executions kept in the durable execution history. When the cap is exceeded the oldest rows (by end time) are pruned first. 0 keeps no history; the Live view is unaffected."
+          },
+          "chatwizard.agents.history.retentionDays": {
+            "type": "integer",
+            "default": 0,
+            "minimum": 0,
+            "description": "Optional age cap for completed agent executions, in days. Rows that ended longer ago than this are pruned on startup and whenever the execution cap is enforced. 0 disables the age cap."
+          }
+        }
       }
     ]
   },
@@ -2268,8 +2285,15 @@
     "pretest": "npm run lint && npm run build",
     "lint": "eslint \"src/**/*.ts\"",
     "test": "vscode-test",
+    "pretest:fast": "npm run compile && node test/copy-fixtures.mjs && npm run rebuild:native",
+    "test:fast": "node scripts/fast-tests.mjs",
+    "test:changed": "node scripts/fast-tests.mjs --changed",
+    "test:fast:list": "node scripts/fast-tests.mjs --list",
+    "pretest:host": "npm run build",
+    "test:host": "node scripts/host-tests.mjs",
+    "test:all": "npm run test:fast && npm run test:host",
     "pretest:integration": "npm run build",
-    "test:integration": "vscode-test --files \"out/test/e2e/integration/**/*.test.js\"",
+    "test:integration": "vscode-test --label host",
     "rebuild:native": "node scripts/rebuild-native.js",
     "bundle": "esbuild src/extension.ts --bundle --platform=node --external:vscode --external:better-sqlite3 --external:sql.js --external:@xenova/transformers --outfile=dist/extension.js && esbuild src/search/embeddingWorker.ts --bundle --platform=node --external:@xenova/transformers --outfile=dist/embeddingWorker.js",
     "bundle:watch": "esbuild src/extension.ts --bundle --platform=node --external:vscode --external:better-sqlite3 --external:sql.js --external:@xenova/transformers --outfile=dist/extension.js --sourcemap --watch & esbuild src/search/embeddingWorker.ts --bundle --platform=node --external:@xenova/transformers --outfile=dist/embeddingWorker.js --sourcemap --watch",

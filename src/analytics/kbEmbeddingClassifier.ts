@@ -67,6 +67,21 @@ function getCategoryEmbeddingText(category: string): string {
  */
 const categoryEmbeddingCache = new Map<string, Float32Array>();
 
+/**
+ * Drops every cached category embedding.
+ *
+ * The cache is keyed by category name only, so its vectors are valid for
+ * exactly one embedding model: clear it whenever the model behind the vectors
+ * changes, or similarities from the old model keep answering.
+ *
+ * Tests clear it before each case as well — this module is loaded once per
+ * extension host, so a vector cached by another test file would otherwise
+ * decide the classification in this one.
+ */
+export function clearCategoryEmbeddingCache(): void {
+    categoryEmbeddingCache.clear();
+}
+
 // ── Cosine similarity ──────────────────────────────────────────────────────
 
 function cosineSimilarity(a: Float32Array, b: Float32Array): number {

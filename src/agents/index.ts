@@ -19,3 +19,6 @@ export * from './agentTokenMeter';
 export * from './agentExecutionBuilder';
 export * from './agentFilterEngine';
 export * from './agentSummaryModel';
+export * from './agentExecutionHistoryStore';
+export * from './agentAcknowledgementStore';
+export * from './agentHistoryIngest';

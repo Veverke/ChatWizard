@@ -1,7 +1,11 @@
 {
     "extends": "./tsconfig.json",
     "compilerOptions": {
-        "noEmit": true
+        "noEmit": true,
+        // Separate buildinfo: this program shares no files with `npm run compile`,
+        // and making both write `out/tsconfig.tsbuildinfo` would invalidate the
+        // other's incremental state on every alternation.
+        "tsBuildInfoFile": "./out/tsconfig.scripts.tsbuildinfo"
     },
     "include": ["scripts"]
 }

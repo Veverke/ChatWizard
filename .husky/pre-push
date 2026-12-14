@@ -1,7 +1,19 @@
 echo "-------------------- git husky pre-push hook starting ----------------"
-npm run test:coverage
+# The hook used to run `npm run test:coverage`: the whole suite, inside one
+# extension host, with V8 coverage — minutes of waiting at the moment you want to
+# push. The coverage gate now runs in CI (from a clean machine, which is where a
+# number like that belongs) and the hook runs the tier that catches most
+# regressions in ~40 seconds:
+#
+#   npm run test:fast   — every test whose require graph never reaches `vscode`
+#
+# The host tier (`npm run test:host`) is available on demand and runs on every CI
+# leg; run `npm run test:all` before pushing a change that touches views, webviews
+# or the command registry.
+npm run test:fast
 EXIT_CODE=$?
 if [ $EXIT_CODE -ne 0 ]; then
-  echo "--------------pre-push hook failed: test:coverage exited with code $EXIT_CODE-------------------"
+  echo "--------------pre-push hook failed: test:fast exited with code $EXIT_CODE-------------------"
   exit $EXIT_CODE
 fi
+echo "pre-push: node tier green. Host tier + coverage run in CI; use 'npm run test:all' locally if this change touched vscode wiring."

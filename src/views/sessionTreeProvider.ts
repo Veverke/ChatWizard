@@ -1882,11 +1882,19 @@ export class SessionTreeProvider implements vscode.TreeDataProvider<SessionTreeN
         const sessionIdsInFolder = new Set(element.folder.sessionIds);
         const sessions = this._inViewOrder(
             all.filter(s => sessionIdsInFolder.has(s.id)), pinnedSet);
-        for (const s of sessions) {
+        // Paginate a folder's chats exactly like the flat view: one folder can
+        // hold thousands of sessions, and rendering them all is what the 200-row
+        // page cap exists to prevent.
+        const visible = sessions.slice(0, this._visibleCount);
+        for (const s of visible) {
             result.push(new SessionTreeItem(s, pinnedSet.has(s.id), this.extensionUri,
                 this.index.getSidecarMeta(s.id)?.tags,
                 this.index.getSidecarMeta(s.id)?.summary,
                 this.index.getSidecarMeta(s.id)?.status));
+        }
+        const remaining = sessions.length - visible.length;
+        if (remaining > 0) {
+            result.push(new LoadMoreTreeItem(remaining));
         }
 
         return result;
@@ -1894,7 +1902,14 @@ export class SessionTreeProvider implements vscode.TreeDataProvider<SessionTreeN
 
     getChildren(element?: SessionTreeNode): SessionTreeNode[] {
         if (this._loading) {
-            return [new LoadingTreeItem()];
+            // The spinner means "the first index batch is still arriving". A
+            // folder tree does not come from the index: when the user already
+            // has folders there is a structure to render, so show it instead of
+            // hiding it behind a spinner that lasts until the safety timeout.
+            const hasFolders = (this._folderStore?.getCached()?.size ?? 0) > 0;
+            if (!(this._groupMode === 'folder' && hasFolders)) {
+                return [new LoadingTreeItem()];
+            }
         }
 
         // When a DateGroupTreeItem is expanded, return its session children in

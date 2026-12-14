@@ -1,5 +1,5 @@
 import * as vscode from 'vscode';
-import { SessionIndex } from './index/sessionIndex';
+import { SessionIndex, toSummary } from './index/sessionIndex';
 import { Session, ScopedWorkspace, SessionSource, ChronicleData } from './types/index';
 import { ChatWizardWatcher, startWatcher } from './watcher/fileWatcher';
 import { WorkspaceScopeManager, workspacePathsForIds } from './watcher/workspaceScope';
@@ -105,6 +105,13 @@ import { LiveSessionTracker } from './utils/liveSessionTracker';
 import { PromptAnalyzer } from './analytics/promptAnalyzer';
 import { readChronicleCheckpoints, readChronicleSessions } from './parsers/chronicle';
 import { CacheIntegration } from './cache/cacheIntegration';
+import { AgentAcknowledgementStore } from './agents/agentAcknowledgementStore';
+import {
+    DEFAULT_HISTORY_MAX_EXECUTIONS,
+    IAgentExecutionHistoryStore,
+    SqliteAgentExecutionHistoryStore,
+} from './agents/agentExecutionHistoryStore';
+import { AgentHistoryIngest } from './agents/agentHistoryIngest';
 import { PersistRetryQueue, isSqliteBusyError } from './cache/persistRetryQueue';
 import { resolveSharedCacheDir } from './utils/sharedCachePath';
 import { recordHostRuntimeInfo } from './utils/hostRuntimeInfo';
@@ -1209,6 +1216,87 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     // ── Watch-logs Phase 1: dispose the log event store on deactivation ─────
     if (logService) {
         context.subscriptions.push({ dispose: () => logService.dispose() });
+    }
+
+    // ── Agent Observatory Phase 2: durable execution history (§5.2, R19) ────
+    // History is written at **ingest time**, from the index's typed change
+    // events — never by the dashboard. The panel may never be opened, and a
+    // chat indexed once stays in history even if its source tool prunes the
+    // file later. Live executions are never persisted: a `running` row that
+    // outlives a crash would be a lie in the Completed view.
+    const agentAcknowledgements = new AgentAcknowledgementStore({
+        storageDir: context.globalStorageUri.fsPath,
+        log: (line) => channel.appendLine(line),
+    });
+    context.subscriptions.push({ dispose: () => agentAcknowledgements.dispose() });
+
+    let agentHistory: IAgentExecutionHistoryStore | undefined;
+    if (cacheIntegration) {
+        const cache = cacheIntegration;
+        // The store shares the cache's open connection (no second SQLite handle
+        // on the same file); acknowledgements are joined at read time because
+        // that sidecar store owns them.
+        agentHistory = new SqliteAgentExecutionHistoryStore({
+            database: () => cache.cacheManager.database,
+            isAcknowledged: (executionId) => agentAcknowledgements.isAcknowledged(executionId),
+            limits: () => {
+                const agentsCfg = vscode.workspace.getConfiguration('chatwizard');
+                return {
+                    maxExecutions: agentsCfg.get<number>('agents.history.maxExecutions', DEFAULT_HISTORY_MAX_EXECUTIONS),
+                    retentionDays: agentsCfg.get<number>('agents.history.retentionDays', 0),
+                };
+            },
+            log: (line) => channel.appendLine(line),
+        });
+
+        const agentHistoryIngest = new AgentHistoryIngest({
+            store: agentHistory,
+            summarise: toSummary,
+            maxExecutions: () => vscode.workspace
+                .getConfiguration('chatwizard')
+                .get<number>('agents.history.maxExecutions', DEFAULT_HISTORY_MAX_EXECUTIONS),
+            log: (line) => channel.appendLine(line),
+        });
+
+        context.subscriptions.push(
+            index.addTypedChangeListener((event) => {
+                if (event.type === 'batch') {
+                    agentHistoryIngest.submit(event.sessions);
+                } else if (event.type === 'upsert') {
+                    agentHistoryIngest.submit([event.session]);
+                }
+                // `remove` is deliberately ignored: the source file being pruned
+                // is exactly when history must survive (R19).
+            }),
+            { dispose: () => agentHistoryIngest.dispose() },
+        );
+
+        // Startup retention/cap enforcement (the ingest hook enforces the cap
+        // again after any batch that writes, §3.6).
+        try {
+            const pruned = agentHistory.prune();
+            if (pruned > 0) { channel.appendLine(`[agents] history: pruned ${pruned} execution(s) on startup`); }
+            // Acknowledgements only make sense for executions that still exist,
+            // so the sidecar is bounded by history instead of growing forever
+            // (§5.2 "Acknowledgement pruning").
+            const validIds = new Set(agentHistory.list().map((execution) => execution.executionId));
+            const staleAcks = agentAcknowledgements.pruneTo(validIds);
+            if (staleAcks > 0) {
+                channel.appendLine(`[agents] history: dropped ${staleAcks} acknowledgement(s) with no execution.`);
+            }
+            channel.appendLine(`[agents] execution history ready — ${agentHistory.count()} terminal execution(s).`);
+        } catch (err) {
+            channel.appendLine(`[agents] history startup prune failed (non-fatal): ${err}`);
+        }
+
+        // Pushed after the cache's own disposable, so it runs before the
+        // connection is closed (subscriptions are disposed last-in-first-out).
+        context.subscriptions.push({ dispose: () => agentHistory?.dispose() });
+    } else {
+        channel.appendLine(
+            '[agents] execution history is unavailable (SQLite cache disabled or unsupported here) — ' +
+            'the Completed view starts empty; nothing is faked.'
+        );
     }
 
     const provider = new SessionTreeProvider(index, context.extensionUri);
