@@ -1,7 +1,7 @@
-/**
+﻿/**
  * test/unit/agents.historyIngest.test.ts
  *
- * Phase 2 — the ingest hook: coalescing, terminal-only persistence, the
+ * Phase 2 â€” the ingest hook: coalescing, terminal-only persistence, the
  * "resumed execution" removal rule and failure isolation.
  */
 
@@ -61,6 +61,7 @@ class RecordingStore implements IAgentExecutionHistoryStore {
     readonly removed: string[][] = [];
     readonly rows = new Map<string, AgentExecution>();
     pruneCalls = 0;
+    pruneResult = 0;
     countOverride: number | undefined;
     failOnUpsert = false;
 
@@ -85,7 +86,7 @@ class RecordingStore implements IAgentExecutionHistoryStore {
 
     prune(): number {
         this.pruneCalls++;
-        return 0;
+        return this.pruneResult;
     }
 
     remove(ids: readonly string[]): number {
@@ -110,7 +111,7 @@ function ingestFor(store: IAgentExecutionHistoryStore, logs: string[] = []): Age
     });
 }
 
-suite('AgentHistoryIngest — terminal-only persistence', () => {
+suite('AgentHistoryIngest â€” terminal-only persistence', () => {
     test('a finished session is written, a running one is not', () => {
         const store = new RecordingStore();
         const ingest = ingestFor(store);
@@ -248,6 +249,36 @@ suite('AgentHistoryIngest — terminal-only persistence', () => {
         assert.strictEqual(store.upserts.length, 0);
     });
 
+    test('the master switch stops history writes and drops queued batches', () => {
+        const store = new RecordingStore();
+        let enabled = false;
+        const ingest = new AgentHistoryIngest({
+            store,
+            summarise: toSummary,
+            now: () => new Date(NOW),
+            enabled: () => enabled,
+            coalesceMs: 0,
+        });
+        try {
+            ingest.submit([finishedSession('disabled')]);
+            assert.strictEqual(ingest.pendingCount, 0, 'nothing is queued while disabled');
+            assert.strictEqual(ingest.flush(), 0);
+            assert.strictEqual(store.upserts.length, 0);
+
+            enabled = true;
+            ingest.submit([finishedSession('enabled')]);
+            assert.strictEqual(ingest.flush(), 1);
+
+            // A batch queued while enabled must not be written after a disable.
+            ingest.submit([finishedSession('flip')]);
+            enabled = false;
+            assert.strictEqual(ingest.flush(), 0);
+            assert.strictEqual(store.rows.has('flip'), false, 'the switch wins over a queued batch');
+        } finally {
+            ingest.dispose();
+        }
+    });
+
     test('the coalescing window is honoured (nothing is written before the timer)', async () => {
         const store = new RecordingStore();
         const ingest = new AgentHistoryIngest({
@@ -266,5 +297,47 @@ suite('AgentHistoryIngest — terminal-only persistence', () => {
             ingest.dispose();
         }
     });
+
+    test('a throwing master-switch getter fails open (a broken setting never stops history)', () => {
+        const store = new RecordingStore();
+        const ingest = new AgentHistoryIngest({
+            store,
+            summarise: toSummary,
+            now: () => new Date(NOW),
+            enabled: () => { throw new Error('settings broken'); },
+            coalesceMs: 0,
+        });
+        try {
+            ingest.submit([finishedSession('fail-open')]);
+            assert.strictEqual(ingest.flush(), 1);
+        } finally {
+            ingest.dispose();
+        }
+    });
+
+    test('a prune that removed rows is reported once', () => {
+        const logs: string[] = [];
+        const store = new RecordingStore();
+        store.countOverride = 10;
+        store.pruneResult = 4;
+        const ingest = new AgentHistoryIngest({
+            store,
+            summarise: toSummary,
+            now: () => new Date(NOW),
+            maxExecutions: () => 3,
+            log: (line) => logs.push(line),
+            coalesceMs: 0,
+        });
+        try {
+            ingest.submit([finishedSession('prune-log')]);
+            ingest.flush();
+            assert.strictEqual(store.pruneCalls, 1);
+            assert.strictEqual(logs.filter((line) => line.includes('pruned 4 execution')).length, 1);
+        } finally {
+            ingest.dispose();
+        }
+    });
+
+
 });
 

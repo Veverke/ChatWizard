@@ -4,12 +4,20 @@ import { defineConfig } from '@vscode/test-cli';
 // Locally it defaults to 'stable'.
 const version = process.env['VSCODE_VERSION'] ?? 'stable';
 
+// `host-tests.mjs --shards N` gives every concurrent run its own profile; the
+// runner refuses to start while another instance claims the same user-data dir.
+// `@vscode/test-electron` only adds its default `--user-data-dir` when the args
+// do not already contain one, so this is the supported override point.
+const userDataDir = process.env['CW_TEST_USER_DATA_DIR'];
+const launchArgs = userDataDir ? [`--user-data-dir=${userDataDir}`] : undefined;
+
 export default defineConfig({
     tests: [
         {
             label: 'e2e',
             version,
             files: ['out/test/e2e/*.test.js', 'out/test/e2e/mcp/**/*.test.js'],
+            launchArgs,
             mocha: {
                 ui: 'tdd',
                 color: true,
@@ -20,6 +28,7 @@ export default defineConfig({
             label: 'unit',
             version,
             files: ['out/test/unit/*.test.js'],
+            launchArgs,
             mocha: {
                 ui: 'tdd',
                 color: true,
@@ -35,6 +44,7 @@ export default defineConfig({
             label: 'host',
             version,
             files: ['out/test/e2e/integration/**/*.test.js'],
+            launchArgs,
             mocha: {
                 ui: 'tdd',
                 color: true,

@@ -1,17 +1,35 @@
 /**
  * test/e2e/agentObservatory.e2e.test.ts
  *
- * Phase 1 workflows, driven through the same path the dashboard will use:
- * parsed session → `projectSessionToEvents` → `buildExecutions` → mode scope /
- * filters / aggregates. Each scenario is a user story, not a field matrix
+ * Phase 1 workflows (engine), Phase 3 workflows (live sources + registry), and
+ * the regression guards. Each scenario is a user story, not a field matrix
  * (those live in `test/unit/agents.*.test.ts`).
+ *
+ * Phase 3 runs the real pipeline: parsed sessions → `SessionIndex` typed
+ * events → `AgentHistoryIngest` → SQLite history on the shared cache
+ * connection → `SessionAgentSource` → `AgentRegistry` snapshot.
  */
 
 import * as assert from 'assert';
+import * as fs from 'fs';
+import * as os from 'os';
+import * as path from 'path';
 import { performance } from 'perf_hooks';
+import { AgentAcknowledgementStore } from '../../src/agents/agentAcknowledgementStore';
 import { buildExecutions } from '../../src/agents/agentExecutionBuilder';
+import { SqliteAgentExecutionHistoryStore } from '../../src/agents/agentExecutionHistoryStore';
 import { applyFilter, countByMode } from '../../src/agents/agentFilterEngine';
+import { AgentHistoryIngest } from '../../src/agents/agentHistoryIngest';
+import { AgentRegistry } from '../../src/agents/agentRegistry';
+import { mergeAgentScopes } from '../../src/agents/sources/agentSource';
+import { DemoAgentSource } from '../../src/agents/sources/demoAgentSource';
+import { SessionAgentSource } from '../../src/agents/sources/sessionAgentSource';
 import { summarise } from '../../src/agents/agentSummaryModel';
+import { CacheManager } from '../../src/cache/cacheManager';
+import { SessionIndex, toSummary } from '../../src/index/sessionIndex';
+import { projectSessionToEvents } from '../../src/logs/projectSessionToEvents';
+import { LogEvent } from '../../src/logs/types';
+import { Session } from '../../src/types/index';
 import {
     NOW,
     assistantMessage,
@@ -23,6 +41,7 @@ import {
     makeSummary,
     minutesAgo,
     minutesFrom,
+    noticeBlock,
     perfSet,
     textBlock,
     thinkingBlock,
@@ -81,6 +100,7 @@ suite('Agent Observatory — Phase 1 workflows', () => {
         assert.strictEqual(elapsedMinutes, 32, 'elapsed comes from real timestamps');
         assert.strictEqual(execution.endedAt, undefined, 'stuck is not finished');
     });
+});
 
 suite('Agent Observatory — finished work', () => {
     test('two finished executions, one succeeded and one failed', () => {
@@ -177,6 +197,27 @@ suite('Agent Observatory — admission is a gate, not a heuristic', () => {
     test('a mentioned delegation is not a card', () => {
         // The Copilot agent host records `subagent.started/completed` notices; the
         // parser drops the `agentId`, so the delegation is `inferred` and stays a
+        // mention in the parent's details (§3.7).
+        const summary = makeSummary({ id: 'agent-host', title: 'Delegate the refactor', source: 'copilot' });
+        const session = makeSession(summary, [
+            userMessage('refactor it', minutesAgo(20)),
+            assistantMessage([
+                toolBlock({ toolId: 'view', label: 'Reading the module', status: 'ok', startedAt: minutesAgo(19), completedAt: minutesAgo(18) }),
+                { kind: 'notice' as const, variant: 'other' as const, title: 'subagent.started', text: 'Sub-agent explorer started' },
+                { kind: 'notice' as const, variant: 'other' as const, title: 'subagent.completed', text: 'Sub-agent explorer finished' },
+            ], minutesAgo(10)),
+        ]);
+        const executions = buildExecutions([
+            { summary, messages: session.messages, events: eventsOf(session) },
+        ], context);
+
+        assert.strictEqual(executions.length, 1, 'exactly one card');
+        assert.strictEqual(executions[0].agentKind, 'primary');
+        assert.strictEqual(executions[0].parentExecutionId, undefined);
+        assert.ok(!executions.some((execution) => execution.agentKind === 'delegated'));
+    });
+});
+
 
 suite('Agent Observatory — the canonical data set', () => {
     test('27 live + 12 completed = 39 in All', () => {
@@ -261,25 +302,328 @@ suite('Agent Observatory — guards', () => {
     });
 });
 
-        // mention in the parent's details (§3.7).
-        const summary = makeSummary({ id: 'agent-host', title: 'Delegate the refactor', source: 'copilot' });
-        const session = makeSession(summary, [
-            userMessage('refactor it', minutesAgo(20)),
-            assistantMessage([
-                toolBlock({ toolId: 'view', label: 'Reading the module', status: 'ok', startedAt: minutesAgo(19), completedAt: minutesAgo(18) }),
-                { kind: 'notice' as const, variant: 'other' as const, title: 'subagent.started', text: 'Sub-agent explorer started' },
-                { kind: 'notice' as const, variant: 'other' as const, title: 'subagent.completed', text: 'Sub-agent explorer finished' },
-            ], minutesAgo(10)),
-        ]);
-        const executions = buildExecutions([
-            { summary, messages: session.messages, events: eventsOf(session) },
-        ], context);
 
-        assert.strictEqual(executions.length, 1, 'exactly one card');
-        assert.strictEqual(executions[0].agentKind, 'primary');
-        assert.strictEqual(executions[0].parentExecutionId, undefined);
-        assert.ok(!executions.some((execution) => execution.agentKind === 'delegated'));
+/* ── Phase 3: live sources wiring + the read-model ────────────────────────── */
+
+function tmpDir(): string {
+    const dir = path.join(os.tmpdir(), `cw-agent-sources-e2e-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`);
+    fs.mkdirSync(dir, { recursive: true });
+    return dir;
+}
+
+function cleanup(dir: string): void {
+    try {
+        fs.rmSync(dir, { recursive: true, force: true });
+    } catch {
+        // A temp directory left behind is not a test failure.
+    }
+}
+
+/** A chat whose last turn concluded cleanly (terminal). */
+function finishedSession(dir: string, id: string, endedAgo = 60): Session {
+    const summary = makeSummary({
+        id,
+        title: `Finished ${id}`,
+        createdAt: minutesAgo(endedAgo + 30),
+        updatedAt: minutesAgo(endedAgo),
+        filePath: path.join(dir, 'sessions', `${id}.jsonl`),
+    });
+    return makeSession(summary, [
+        userMessage('run the tests', minutesAgo(endedAgo + 30)),
+        assistantMessage([textBlock('all green')], minutesAgo(endedAgo), 'all green'),
+    ]);
+}
+
+/** A chat whose newest record is an error notice (failed, terminal). */
+function failedSession(dir: string, id: string, endedAgo = 30): Session {
+    const summary = makeSummary({
+        id,
+        title: `Broken ${id}`,
+        createdAt: minutesAgo(endedAgo + 30),
+        updatedAt: minutesAgo(endedAgo),
+        filePath: path.join(dir, 'sessions', `${id}.jsonl`),
+    });
+    return makeSession(summary, [
+        userMessage('fix the build', minutesAgo(endedAgo + 30)),
+        assistantMessage([noticeBlock('error', 'The command failed')], minutesAgo(endedAgo)),
+    ]);
+}
+
+/** A chat with an open tool call (still running). */
+function runningSession(dir: string, id: string): Session {
+    const summary = makeSummary({
+        id,
+        title: `Running ${id}`,
+        createdAt: minutesAgo(10),
+        updatedAt: minutesAgo(2),
+        filePath: path.join(dir, 'sessions', `${id}.jsonl`),
+    });
+    return makeSession(summary, [
+        userMessage('refactor it', minutesAgo(10)),
+        assistantMessage([
+            toolBlock({ toolId: 'view', label: 'Reading', status: 'running', startedAt: minutesAgo(2) }),
+        ], minutesAgo(2)),
+    ]);
+}
+
+/** A text-only chat: a conversation, never an execution (§3.7). */
+function conversationSession(dir: string, id: string): Session {
+    const summary = makeSummary({
+        id,
+        title: `Just chatting ${id}`,
+        createdAt: minutesAgo(15),
+        updatedAt: minutesAgo(4),
+        filePath: path.join(dir, 'sessions', `${id}.jsonl`),
+        hasActionBlock: false,
+    });
+    return makeSession(summary, [
+        userMessage('what does this do?', minutesAgo(15)),
+        assistantMessage([textBlock('It reads chats.')], minutesAgo(4), 'It reads chats.'),
+    ]);
+}
+
+interface SourcesPipeline {
+    readonly index: SessionIndex;
+    readonly store: SqliteAgentExecutionHistoryStore;
+    readonly ingest: AgentHistoryIngest;
+    readonly source: SessionAgentSource;
+    readonly eventQueries: () => number;
+    add(sessions: readonly Session[]): void;
+    dispose(): void;
+}
+
+/** The extension's Phase 3 wiring, minus VS Code: index → ingest → source. */
+function createSourcesPipeline(dir: string): SourcesPipeline {
+    const index = new SessionIndex();
+    const cache = new CacheManager(dir);
+    cache.open();
+    const acks = new AgentAcknowledgementStore({ storageDir: dir });
+    const store = new SqliteAgentExecutionHistoryStore({
+        database: () => cache.database,
+        isAcknowledged: (executionId) => acks.isAcknowledged(executionId),
+    });
+    const ingest = new AgentHistoryIngest({
+        store,
+        summarise: toSummary,
+        now: () => new Date(NOW),
+        coalesceMs: 0,
+    });
+    const events = new Map<string, LogEvent[]>();
+    let eventQueries = 0;
+    const listener = index.addTypedChangeListener((event) => {
+        if (event.type === 'batch') {
+            ingest.submit(event.sessions);
+        } else if (event.type === 'upsert') {
+            ingest.submit([event.session]);
+        }
+    });
+    const source = new SessionAgentSource({
+        getSummaries: () => index.getAllSummaries(),
+        getEvents: (filter) => {
+            eventQueries++;
+            const from = filter?.from ? Date.parse(filter.from) : undefined;
+            const all = [...events.values()].flat();
+            const inWindow = all.filter((event) => from === undefined || (Date.parse(event.timestamp) || 0) >= from);
+            return inWindow.slice(0, filter?.limit ?? inWindow.length);
+        },
+        getActiveLiveSessions: () => [],
+        history: store,
+        acknowledgements: acks,
+        getConfig: () => ({
+            enabled: true,
+            activityWindowMinutes: 120,
+            stuckAfterMinutes: 10,
+            completedLimit: 200,
+        }),
+    });
+
+    return {
+        index,
+        store,
+        ingest,
+        source,
+        eventQueries: () => eventQueries,
+        add(sessions: readonly Session[]): void {
+            for (const session of sessions) {
+                events.set(session.id, projectSessionToEvents(session));
+            }
+            index.batchUpsert([...sessions]);
+            ingest.flush();
+        },
+        dispose(): void {
+            listener.dispose();
+            ingest.dispose();
+            store.dispose();
+            acks.dispose();
+            cache.close();
+        },
+    };
+}
+
+const collectContext = { now: new Date(NOW), thresholds: { activityWindowMinutes: 120, stuckAfterMinutes: 10 } };
+
+
+async function sleep(ms: number): Promise<void> {
+    await new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+suite('Agent Observatory — Phase 3: real sessions in, both scopes out', () => {
+    test('live and completed come from their own paths, and a changed session updates once', () => {
+        const dir = tmpDir();
+        const pipeline = createSourcesPipeline(dir);
+        try {
+            pipeline.add([
+                finishedSession(dir, 'done-a', 60),
+                failedSession(dir, 'failed-a', 30),
+                runningSession(dir, 'running-a'),
+            ]);
+
+            const result = pipeline.source.collect(collectContext);
+            assert.deepStrictEqual(
+                result.live.filter((execution) => execution.endedAt === undefined).map((execution) => execution.executionId),
+                ['running-a'],
+                'only the open session is a live execution'
+            );
+            assert.deepStrictEqual(
+                result.completed.map((execution) => execution.executionId).sort(),
+                ['done-a', 'failed-a'],
+                'Completed comes from history'
+            );
+            assert.strictEqual(pipeline.eventQueries(), 1, 'exactly one log query for the whole live scope');
+
+            // The running chat finishes: the same id becomes exactly one history row.
+            pipeline.add([finishedSession(dir, 'running-a', 1)]);
+            const next = pipeline.source.collect(collectContext);
+            assert.deepStrictEqual(
+                next.completed.map((execution) => execution.executionId).sort(),
+                ['done-a', 'failed-a', 'running-a']
+            );
+            assert.strictEqual(
+                next.completed.filter((execution) => execution.executionId === 'running-a').length,
+                1,
+                're-indexing updates the row instead of duplicating it'
+            );
+
+            const merged = mergeAgentScopes([next]);
+            assert.deepStrictEqual(
+                merged.all.map((execution) => execution.executionId).sort(),
+                ['done-a', 'failed-a', 'running-a'],
+                'the union holds one card per execution'
+            );
+        } finally {
+            pipeline.dispose();
+            cleanup(dir);
+        }
+    });
+
+    test('a just-finished execution appears once, and moves from Live to Completed', async () => {
+        const dir = tmpDir();
+        const pipeline = createSourcesPipeline(dir);
+        const registry = new AgentRegistry({
+            sources: [pipeline.source],
+            now: () => new Date(NOW),
+            coalesceMs: 0,
+        });
+        try {
+            pipeline.add([runningSession(dir, 'flip')]);
+            const before = await registry.refresh();
+            assert.strictEqual(before.all.length, 1);
+            assert.strictEqual(applyFilter(before.all, { mode: 'live' }).length, 1);
+            assert.strictEqual(applyFilter(before.all, { mode: 'completed' }).length, 0);
+
+            pipeline.add([finishedSession(dir, 'flip', 1)]);
+            const after = await registry.refresh();
+            assert.strictEqual(after.all.length, 1, 'one card, not a live copy plus a history copy');
+            assert.strictEqual(applyFilter(after.all, { mode: 'live' }).length, 0);
+            assert.strictEqual(applyFilter(after.all, { mode: 'completed' }).length, 1);
+            assert.notStrictEqual(after.all[0].endedAt, undefined, 'the card is terminal now');
+        } finally {
+            registry.dispose();
+            pipeline.dispose();
+            cleanup(dir);
+        }
     });
 });
 
+
+suite('Agent Observatory — Phase 3 guards', () => {
+    test('the registry does not collect while nobody is listening', async () => {
+        const dir = tmpDir();
+        const pipeline = createSourcesPipeline(dir);
+        const registry = new AgentRegistry({
+            sources: [pipeline.source],
+            now: () => new Date(NOW),
+            coalesceMs: 0,
+        });
+        try {
+            pipeline.add([runningSession(dir, 'watched')]);
+            const queriesBefore = pipeline.eventQueries();
+
+            registry.requestRefresh('index');
+            await sleep(30);
+            assert.strictEqual(pipeline.eventQueries(), queriesBefore, 'no consumer → no log query');
+            assert.strictEqual(registry.getSnapshot().generation, 0);
+
+            const snapshot = await registry.refresh('manual');
+            assert.strictEqual(snapshot.all.length, 1);
+            assert.strictEqual(pipeline.eventQueries(), queriesBefore + 1);
+        } finally {
+            registry.dispose();
+            pipeline.dispose();
+            cleanup(dir);
+        }
+    });
+
+    test('demo and real sources together never leak isDemo, and demo is never persisted', async () => {
+        const dir = tmpDir();
+        const pipeline = createSourcesPipeline(dir);
+        const demo = new DemoAgentSource({
+            getConfig: () => ({ enabled: true, liveCount: 3, completedCount: 2 }),
+            now: () => new Date(NOW),
+            anchor: () => new Date(NOW),
+        });
+        const registry = new AgentRegistry({
+            sources: [pipeline.source, demo],
+            now: () => new Date(NOW),
+            coalesceMs: 0,
+        });
+        try {
+            pipeline.add([finishedSession(dir, 'real-done', 30), runningSession(dir, 'real-live')]);
+            const snapshot = await registry.refresh();
+
+            const real = snapshot.all.filter((execution) => !execution.executionId.startsWith('demo-'));
+            const demoRows = snapshot.all.filter((execution) => execution.executionId.startsWith('demo-'));
+            assert.ok(real.length >= 2);
+            assert.ok(real.every((execution) => execution.isDemo === false), 'real executions stay real');
+            assert.strictEqual(demoRows.length, 5);
+            assert.ok(demoRows.every((execution) => execution.isDemo === true));
+
+            const persisted = pipeline.store.list().map((row) => row.executionId);
+            assert.ok(!persisted.some((id) => id.startsWith('demo-')), 'the demo cannot persist');
+        } finally {
+            registry.dispose();
+            pipeline.dispose();
+            cleanup(dir);
+        }
+    });
+
+    test('a text-only chat never becomes a card, in either scope', () => {
+        const dir = tmpDir();
+        const pipeline = createSourcesPipeline(dir);
+        try {
+            pipeline.add([conversationSession(dir, 'chat-1'), runningSession(dir, 'worker-1')]);
+
+            const result = pipeline.source.collect(collectContext);
+            const ids = [...result.live, ...result.completed].map((execution) => execution.executionId);
+            assert.ok(!ids.includes('chat-1'));
+            assert.deepStrictEqual(
+                result.live.filter((execution) => execution.endedAt === undefined).map((execution) => execution.executionId),
+                ['worker-1']
+            );
+            assert.deepStrictEqual(pipeline.store.list(), [], 'a conversation is never written to history');
+        } finally {
+            pipeline.dispose();
+            cleanup(dir);
+        }
+    });
 });

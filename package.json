@@ -2259,6 +2259,42 @@
       {
         "title": "Chat Wizard: Agent Observatory",
         "properties": {
+          "chatwizard.agents.enabled": {
+            "type": "boolean",
+            "default": true,
+            "description": "Master switch for the Agent Observatory. When disabled, live derivation stops (the dashboard reports that the feature is off) and no execution history is written."
+          },
+          "chatwizard.agents.activityWindowMinutes": {
+            "type": "integer",
+            "default": 120,
+            "minimum": 1,
+            "description": "How far back agent activity counts as a live execution, in minutes. The window is measured on the newest recorded activity — not the session's age — so a long-running agent stays visible."
+          },
+          "chatwizard.agents.stuckAfterMinutes": {
+            "type": "integer",
+            "default": 10,
+            "minimum": 1,
+            "description": "An agent with work in flight and no new activity for longer than this (minutes) is reported as stuck. An idle agent with nothing open is never reported as stuck."
+          },
+          "chatwizard.agents.demo.enabled": {
+            "type": "boolean",
+            "default": false,
+            "description": "Adds a deterministic demo source with synthetic live and completed executions (every card is labelled DEMO). Useful for testing the dashboard's density and the Completed view on a machine with little history. Demo executions are never written to execution history."
+          },
+          "chatwizard.agents.demo.liveCount": {
+            "type": "integer",
+            "default": 27,
+            "minimum": 0,
+            "maximum": 500,
+            "description": "How many synthetic live executions the demo source produces (layout and density testing)."
+          },
+          "chatwizard.agents.demo.completedCount": {
+            "type": "integer",
+            "default": 12,
+            "minimum": 0,
+            "maximum": 500,
+            "description": "How many synthetic completed executions the demo source produces, covering every outcome (succeeded, partial, failed, unknown)."
+          },
           "chatwizard.agents.history.maxExecutions": {
             "type": "integer",
             "default": 5000,
@@ -2288,9 +2324,12 @@
     "pretest:fast": "npm run compile && node test/copy-fixtures.mjs && npm run rebuild:native",
     "test:fast": "node scripts/fast-tests.mjs",
     "test:changed": "node scripts/fast-tests.mjs --changed",
+    "test:one": "node scripts/fast-tests.mjs --serial --",
     "test:fast:list": "node scripts/fast-tests.mjs --list",
     "pretest:host": "npm run build",
     "test:host": "node scripts/host-tests.mjs",
+    "test:host:one": "node scripts/host-tests.mjs --file",
+    "test:host:shards": "node scripts/host-tests.mjs --shards 3",
     "test:all": "npm run test:fast && npm run test:host",
     "pretest:integration": "npm run build",
     "test:integration": "vscode-test --label host",
