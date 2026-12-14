@@ -91,7 +91,14 @@
  *       instead of re-scanning a capped event store. Added in place by
  *       `_migrateColumns()`; the version bump re-parses each row once, which fills
  *       the column for chats already in the cache.
+ *  13 — Agent Observatory history: the `agent_executions` table (+ indexes on
+ *       `ended_at`, `parent_session_id`, `status`) stores one terminal execution
+ *       per attempt, written at ingest time so the Completed view survives a
+ *       restart. Purely additive (`CREATE TABLE IF NOT EXISTS`), so every other
+ *       table — sessions, tags, notes, folders, removed turns — is untouched; the
+ *       version bump re-parses each cached session once, which is what backfills
+ *       history for chats that finished before this build.
  * */
 
 /** Current schema version. */
-export const CACHE_SCHEMA_VERSION = 12;
+export const CACHE_SCHEMA_VERSION = 13;

@@ -35,9 +35,31 @@ import type { Session } from '../../src/types/index';
 
 const MINUTE = 60_000;
 
-/** An ISO timestamp `minutes` in the past — every fixture lands in one date bucket. */
+/** Monday 00:00 of the current week — the boundary `getDateBucket` groups by. */
+function startOfWeek(): number {
+    const now = new Date();
+    const dayOfWeek = now.getDay() === 0 ? 6 : now.getDay() - 1; // 0=Mon…6=Sun
+    const start = new Date(now);
+    start.setHours(0, 0, 0, 0);
+    start.setDate(start.getDate() - dayOfWeek);
+    return start.getTime();
+}
+
+/**
+ * An ISO timestamp `minutes` in the past, scaled into the current week.
+ *
+ * Every fixture here must land in **one** date bucket (`getDateBucket` groups by
+ * week, then by month). Running the suite shortly after Monday 00:00 used to
+ * push `ago(120)` into *last* week and `ago(30)` into *this* week, so the two
+ * chats were never in the same bucket and every assertion in this file failed.
+ * Scaling keeps the fixtures' relative order while guaranteeing they share the
+ * current bucket at any time of day.
+ */
 function ago(minutes: number): string {
-    return new Date(Date.now() - minutes * MINUTE).toISOString();
+    const now = Date.now();
+    const available = Math.max(now - startOfWeek(), MINUTE);
+    const offset = Math.min(minutes * MINUTE, available * 0.9);
+    return new Date(now - offset).toISOString();
 }
 
 function tmpDir(): string {

@@ -2255,6 +2255,23 @@
             "description": "Show a CodeLens at the top of files that were referenced in ChatWizard sessions (Feature 10: File History)."
           }
         }
+      },
+      {
+        "title": "Chat Wizard: Agent Observatory",
+        "properties": {
+          "chatwizard.agents.history.maxExecutions": {
+            "type": "integer",
+            "default": 5000,
+            "minimum": 0,
+            "description": "Maximum number of completed agent executions kept in the durable execution history. When the cap is exceeded the oldest rows (by end time) are pruned first. 0 keeps no history; the Live view is unaffected."
+          },
+          "chatwizard.agents.history.retentionDays": {
+            "type": "integer",
+            "default": 0,
+            "minimum": 0,
+            "description": "Optional age cap for completed agent executions, in days. Rows that ended longer ago than this are pruned on startup and whenever the execution cap is enforced. 0 disables the age cap."
+          }
+        }
       }
     ]
   },

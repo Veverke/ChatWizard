@@ -23,6 +23,7 @@ import * as path from 'path';
 import * as fs from 'fs';
 import { Session, Message, SessionSource, RemovedTurn, MessageBlock, SessionTruncation } from '../types/index';
 import { mergeActionEvidence, messagesHaveActionEvidence } from '../agents/agentAdmission';
+import { AGENT_EXECUTIONS_SCHEMA_SQL } from '../agents/agentExecutionHistoryStore';
 import type { SessionIndex } from '../index/sessionIndex';
 import { CACHE_SCHEMA_VERSION } from './schemaVersion';
 import { GLOBAL_WORKSPACE_IDS, PATH_SCOPED_SOURCES, filterSessionsByWorkspaceScope } from '../watcher/sessionScopeFilter';
@@ -212,6 +213,14 @@ export interface ICacheManager {
     getWorkspaceAliases(): WorkspaceAlias[];
 
     searchFts(query: string, limit?: number): FtsResult[];
+    /**
+     * The open connection.
+     *
+     * Exposed so **additive stores share this handle instead of opening a second
+     * connection to the same file** (Agent Observatory history, §5.2); the cache
+     * manager still owns its lifetime. `null` when the cache is closed/disabled.
+     */
+    readonly database: BetterSqlite3.Database | null;
     addTag(sessionId: string, label: string): void;
     removeTag(sessionId: string, label: string): void;
     clearTags(sessionId: string): void;
@@ -300,6 +309,11 @@ export class CacheManager implements ICacheManager {
 
     get dbPath(): string {
         return this._dbPath;
+    }
+
+    /** The open connection (see `ICacheManager.database`). */
+    get database(): BetterSqlite3.Database | null {
+        return this.db;
     }
 
     get skippedParseVersions(): readonly (number | null)[] {
@@ -1564,4 +1578,10 @@ CREATE INDEX IF NOT EXISTS idx_messages_session_id   ON messages(session_id, mes
 CREATE INDEX IF NOT EXISTS idx_code_blocks_session   ON code_blocks(session_id);
 CREATE INDEX IF NOT EXISTS idx_tags_session          ON tags(session_id);
 CREATE INDEX IF NOT EXISTS idx_removed_turns_session ON removed_turns(session_id);
+
+-- Schema v13 — Agent Observatory execution history. The DDL lives in
+-- src/agents/agentExecutionHistoryStore.ts so the store and this migration path
+-- can never drift apart. The statement is additive: an existing cache keeps
+-- every other table as-is.
+${AGENT_EXECUTIONS_SCHEMA_SQL}
 `;
