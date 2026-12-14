@@ -6,7 +6,7 @@
  */
 
 import * as assert from 'assert';
-import { withTimeout, getSharedChannel } from '../../src/utils/logger';
+import { OutputChannelLike, setLoggerHostBindings, withTimeout, getSharedChannel } from '../../src/utils/logger';
 
 suite('logger', () => {
     suite('withTimeout', () => {
@@ -141,5 +141,88 @@ suite('logger', () => {
             assert.ok(ch);
             assert.strictEqual(typeof ch.appendLine, 'function');
         });
+    });
+});
+
+/*
+ * The logger must stay VS Code-free: it decides whether ~18 suites run in the
+ * 40 s fast tier or in the extension host (docs/testing.md §6, follow-up 2).
+ * These suites pin the lazy-binding contract that makes that split safe.
+ */
+
+/** An in-memory channel that records what a logger wrote. */
+class RecordingChannel implements OutputChannelLike {
+    readonly name: string;
+    readonly lines: string[] = [];
+    disposed = false;
+
+    constructor(name = 'test') {
+        this.name = name;
+    }
+
+    append(value: string): void { this.lines.push(value); }
+    appendLine(value: string): void { this.lines.push(value); }
+    replace(value: string): void { this.lines.length = 0; this.lines.push(value); }
+    clear(): void { this.lines.length = 0; }
+    show(): void { /* nothing */ }
+    hide(): void { /* nothing */ }
+    dispose(): void { this.disposed = true; }
+}
+
+suite('logger — host bindings are lazy', () => {
+    teardown(() => setLoggerHostBindings(undefined));
+
+    test('a logger created at module scope writes to the channel bound later', () => {
+        const { createLogger } = require('../../src/utils/logger');
+        // Module-scope loggers are created at import time, before activate().
+        const early = createLogger();
+        const installed = new RecordingChannel('installed');
+        setLoggerHostBindings({ channelFactory: () => installed });
+
+        early.info('Late', 'after activate');
+
+        assert.deepStrictEqual(installed.lines.map((line) => line.endsWith('after activate')), [true]);
+    });
+
+    test('getSharedChannel() returns the factory channel once bound', () => {
+        const installed = new RecordingChannel('shared');
+        setLoggerHostBindings({ channelFactory: () => installed });
+
+        assert.strictEqual(getSharedChannel(), installed);
+    });
+
+    test('a provider decides the level until a logger overrides it', () => {
+        const { createLogger } = require('../../src/utils/logger');
+        let level: 'DEBUG' | 'INFO' = 'INFO';
+        setLoggerHostBindings({ levelProvider: () => level });
+        const channel = new RecordingChannel();
+        const logger = createLogger(channel).withContext('Level');
+
+        logger.debug('filtered');
+        level = 'DEBUG';
+        logger.debug('visible');
+        logger.setLevel('ERROR');
+        logger.debug('overridden');
+
+        assert.strictEqual(channel.lines.length, 1);
+        assert.ok(channel.lines[0].endsWith('visible'));
+    });
+
+    test('a throwing provider falls back to INFO instead of throwing', () => {
+        const { createLogger } = require('../../src/utils/logger');
+        setLoggerHostBindings({ levelProvider: () => { throw new Error('settings broken'); } });
+        const channel = new RecordingChannel();
+        const logger = createLogger(channel);
+
+        assert.doesNotThrow(() => logger.info('still works'));
+        assert.strictEqual(channel.lines.length, 1);
+    });
+
+    test('formatting: %j, %% and unknown specifiers', () => {
+        const { createLogger } = require('../../src/utils/logger');
+        const channel = new RecordingChannel();
+        createLogger(channel).info('fmt', 'obj=%j pct=%% unknown=%q', { a: 1 });
+
+        assert.ok(channel.lines[0].includes('obj={"a":1} pct=% unknown=%q'));
     });
 });

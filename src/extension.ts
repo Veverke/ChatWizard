@@ -80,6 +80,7 @@ import { ServerInfoTool } from './mcp/tools/serverInfoTool';
 import { QueryHistoryPrompt, ContinueFromHistoryPrompt, GetPromptsPrompt } from './mcp/prompts/contextPrompts';
 import { isNewerVersion } from './utils/semver';
 import { createLogger, getSharedChannel, type BoundLogger } from './utils/logger';
+import { configureVSCodeLogging } from './utils/vscodeLogger';
 import { loadUiState, saveUiState } from './utils/persistedUiState';
 import { registerChatParticipant } from './mcp/chatParticipant';
 import { NullSemanticIndexer, ISemanticIndexer } from './search/semanticContracts';
@@ -109,9 +110,23 @@ import { AgentAcknowledgementStore } from './agents/agentAcknowledgementStore';
 import {
     DEFAULT_HISTORY_MAX_EXECUTIONS,
     IAgentExecutionHistoryStore,
+    InMemoryAgentExecutionHistoryStore,
     SqliteAgentExecutionHistoryStore,
 } from './agents/agentExecutionHistoryStore';
 import { AgentHistoryIngest } from './agents/agentHistoryIngest';
+import { AgentRegistry } from './agents/agentRegistry';
+import { AgentSource } from './agents/sources/agentSource';
+import {
+    DEFAULT_DEMO_COMPLETED_COUNT,
+    DEFAULT_DEMO_LIVE_COUNT,
+    DemoAgentSource,
+} from './agents/sources/demoAgentSource';
+import {
+    AgentSourceConfig,
+    DEFAULT_COMPLETED_LIMIT,
+    SessionAgentSource,
+    thresholdsFromConfig,
+} from './agents/sources/sessionAgentSource';
 import { PersistRetryQueue, isSqliteBusyError } from './cache/persistRetryQueue';
 import { resolveSharedCacheDir } from './utils/sharedCachePath';
 import { recordHostRuntimeInfo } from './utils/hostRuntimeInfo';
@@ -149,6 +164,10 @@ const COMMANDS_SCOPE_PATHS_KEY = 'chatwizard.commandsViewWorkspacePaths';
 
 export async function activate(context: vscode.ExtensionContext): Promise<void> {
     const startedAt = Date.now();
+
+    // Bind the logger to VS Code before the first log line (§docs/testing.md,
+    // host-tier split). Module-scope `createLogger()` calls resolve lazily.
+    configureVSCodeLogging(context);
 
     const channel = getSharedChannel();
     context.subscriptions.push(channel);
@@ -1230,6 +1249,30 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     });
     context.subscriptions.push({ dispose: () => agentAcknowledgements.dispose() });
 
+    // ── Agent Observatory Phase 3: settings, read at use time (§5.4) ────────
+    // One reader per consumer, resolved whenever a refresh/ingest runs, so a
+    // settings change applies without a reload and the wiring site stays the
+    // single place a `chatwizard.agents.*` value is interpreted.
+    const readAgentSourceConfig = (): AgentSourceConfig => {
+        const cfg = vscode.workspace.getConfiguration('chatwizard');
+        return {
+            enabled: cfg.get<boolean>('agents.enabled', true),
+            activityWindowMinutes: cfg.get<number>('agents.activityWindowMinutes', 120),
+            stuckAfterMinutes: cfg.get<number>('agents.stuckAfterMinutes', 10),
+            // `chatwizard.agents.completedLimit` is contributed in Phase 5; the
+            // documented default keeps the Phase 3 history read bounded.
+            completedLimit: DEFAULT_COMPLETED_LIMIT,
+        };
+    };
+    const readDemoSourceConfig = () => {
+        const cfg = vscode.workspace.getConfiguration('chatwizard');
+        return {
+            enabled: cfg.get<boolean>('agents.demo.enabled', false),
+            liveCount: cfg.get<number>('agents.demo.liveCount', DEFAULT_DEMO_LIVE_COUNT),
+            completedCount: cfg.get<number>('agents.demo.completedCount', DEFAULT_DEMO_COMPLETED_COUNT),
+        };
+    };
+
     let agentHistory: IAgentExecutionHistoryStore | undefined;
     if (cacheIntegration) {
         const cache = cacheIntegration;
@@ -1252,6 +1295,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
         const agentHistoryIngest = new AgentHistoryIngest({
             store: agentHistory,
             summarise: toSummary,
+            enabled: () => readAgentSourceConfig().enabled,
             maxExecutions: () => vscode.workspace
                 .getConfiguration('chatwizard')
                 .get<number>('agents.history.maxExecutions', DEFAULT_HISTORY_MAX_EXECUTIONS),
@@ -1298,6 +1342,45 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
             'the Completed view starts empty; nothing is faked.'
         );
     }
+
+    // ── Agent Observatory Phase 3: the read-model over live + history ────────
+    // `SessionAgentSource` is always registered (it degrades to empty when the
+    // log cache is unavailable); `DemoAgentSource` obeys its own setting at
+    // collect time. The registry collects **only** while a consumer exists, so
+    // a closed dashboard costs nothing while indexing continues normally.
+    const agentSources: AgentSource[] = [
+        new SessionAgentSource({
+            getSummaries: () => index.getAllSummaries(),
+            getEvents: (filter) => logService?.getEvents(filter) ?? [],
+            getActiveLiveSessions: (windowMs) => liveTracker.getActive(windowMs),
+            history: agentHistory ?? new InMemoryAgentExecutionHistoryStore(),
+            acknowledgements: agentAcknowledgements,
+            getConfig: readAgentSourceConfig,
+            log: (line) => channel.appendLine(line),
+        }),
+        new DemoAgentSource({
+            getConfig: readDemoSourceConfig,
+            log: (line) => channel.appendLine(line),
+        }),
+    ];
+    const agentRegistry = new AgentRegistry({
+        sources: agentSources,
+        isEnabled: () => readAgentSourceConfig().enabled,
+        getThresholds: () => thresholdsFromConfig(readAgentSourceConfig()),
+        log: (line) => channel.appendLine(line),
+    });
+    context.subscriptions.push(
+        { dispose: () => agentRegistry.dispose() },
+        // Index events drive the Completed scope (history is written by the
+        // ingest hook above); live writes drive the Live scope in near-real time.
+        index.addTypedChangeListener(() => agentRegistry.requestRefresh('index')),
+        liveTracker.onDidUpdate(() => agentRegistry.requestRefresh('live')),
+        vscode.workspace.onDidChangeConfiguration((event) => {
+            if (event.affectsConfiguration('chatwizard.agents')) {
+                agentRegistry.requestRefresh('configuration');
+            }
+        })
+    );
 
     const provider = new SessionTreeProvider(index, context.extensionUri);
 

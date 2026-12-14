@@ -22,3 +22,7 @@ export * from './agentSummaryModel';
 export * from './agentExecutionHistoryStore';
 export * from './agentAcknowledgementStore';
 export * from './agentHistoryIngest';
+export * from './sources/agentSource';
+export * from './sources/sessionAgentSource';
+export * from './sources/demoAgentSource';
+export * from './agentRegistry';

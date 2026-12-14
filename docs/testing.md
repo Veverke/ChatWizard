@@ -4,9 +4,12 @@ How the suite is organised, why it is organised that way, and the two commands
 that should be in your edit-test loop.
 
 ```bash
-npm run test:changed    # what your working tree can affect, no extension host
-npm run test:fast       # every test that needs no extension host (~40 s)
+npm run test:changed    # what your working tree can affect, no extension host (1–5 s)
+npm run test:one -- --grep AgentRegistry   # one suite in the fast tier (< 1 s after boot)
+npm run test:fast       # every test that needs no extension host (~35 s)
+npm run test:host:one -- sessionTreeTimestamp   # one host-tier file, one boot
 npm run test:host       # the tests that do need it, in one host boot
+npm run test:host:shards # the same, over 3 concurrent hosts (the host tier is CPU-bound)
 npm run test:all        # fast tier + host tier, on demand
 npm test                # the whole suite inside one extension host (CI coverage gate)
 ```
@@ -52,9 +55,16 @@ and asks one question: does anything on the way reach `require('vscode')`?
 
 | Tier | Files | Runner | Why |
 | --- | --- | --- | --- |
-| node | 184 | Mocha, `--parallel`, in Electron-as-Node | no host API involved |
-| host | 104 | `vscode-test`, one launch | needs `vscode`, tree views, webviews, the command registry |
+| node | 202 | Mocha, `--parallel`, in Electron-as-Node | no host API involved |
+| host | 90 | `vscode-test`, one launch (`--shards N` for N launches) | needs `vscode`, tree views, webviews, the command registry |
 | separate | 1 | `npm run test:perf` | `perfHotPaths` cannot share a run (see §7) |
+
+> **14 Dec 2026 — second pass.** Decoupling `src/utils/logger.ts` from `vscode`
+> (the host bindings are now injected by `src/utils/vscodeLogger.ts` at
+> `activate()`) moved **15 suites** from the host tier to the fast tier:
+> **105 → 90 host files, 187 → 202 node files**, with no test changes required —
+> the tier split follows the require graph by design. `npm run test:fast` stays
+> ~35 s for the larger node tier.
 
 Classification is derived from the code, never from a list, so the split cannot
 drift: the day a "pure" module starts importing `vscode`, its tests move to the
@@ -157,20 +167,25 @@ What changed and why:
 
 ## 6. Follow-ups, in order of payoff
 
-These are not implemented; each is measured, so the payoff is known before the
-work starts.
+**Done on 14 Dec 2026:**
 
-1. **Shard the host tier.** It is >15 minutes of CPU-bound work in one process
-   (embedding inference, large-corpus parsing, the webview suites) on the machine
-   these numbers come from. The same 104 files split over two or three
-   `vscode-test` launches — each with its own `--user-data-dir` (the runner
-   refuses to start while another instance claims the same profile) — would scale
-   with cores. `.vscode-test.mjs` can read a `CW_HOST_SHARD=i/N` variable and hand
-   `host-tests.mjs` its slice.
-2. **Decouple `src/utils/logger.ts` from `vscode`** — 18 test files currently sit
-   in the host tier only because they log. A lazy `require('vscode')` inside
-   `getSharedChannel()` (or an injectable sink) moves most of them to the fast
-   tier. `npm run test:fast:list` prints the count before and after.
+1. ~~**Shard the host tier.**~~ `node scripts/host-tests.mjs --shards N` runs N
+   extension hosts concurrently, each with its own `--user-data-dir`
+   (`CW_TEST_USER_DATA_DIR`, honoured by `.vscode-test.mjs`). Round-robin slices
+   keep heavy suites apart; child output is prefixed `[i/N]`. `npm run
+   test:host:shards` is the 3-way form. A 2-shard smoke run of two suites
+   completed in **15.4 s wall-clock** with both hosts running concurrently — the
+   tier's cost is CPU, so the wall-clock scales with cores rather than with the
+   number of boots.
+2. ~~**Decouple `src/utils/logger.ts` from `vscode`.**~~ Done: the logger takes
+   an injected channel factory + level provider (`setLoggerHostBindings`),
+   `src/utils/vscodeLogger.ts` wires them in `activate()`, and resolution is
+   lazy per write so module-scope `createLogger()` calls still reach the real
+   output channel. **15 suites moved tier** (105 → 90 host); `test/unit/logger.test.ts`
+   pins the contract.
+
+**Remaining, in order of payoff:**
+
 3. **`src/readers/copilotWorkspace.ts` (4 files) and `test/unit/mockLmApi.ts`
    (4 files)** — the same pattern; a test helper should not need the host.
 4. **`src/watcher/fileWatcher.ts` + `workspaceScope.ts` (6 files)** — the

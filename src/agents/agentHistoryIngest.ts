@@ -39,6 +39,13 @@ export interface AgentHistoryIngestOptions {
     now?: () => Date;
     /** Live thresholds (`chatwizard.agents.*`, Phase 3 settings). */
     thresholds?: () => AgentStatusThresholds;
+    /**
+     * `chatwizard.agents.enabled` — the master switch. When it is off nothing is
+     * queued and nothing is written (§5.4), so an opted-out user pays no writes.
+     * A throwing getter fails open: a broken setting must not silently stop
+     * history.
+     */
+    enabled?: () => boolean;
     /** Live cap (`chatwizard.agents.history.maxExecutions`). */
     maxExecutions?: () => number;
     /** Coalescing window in ms; defaults to `HISTORY_COALESCE_MS`. */
@@ -66,6 +73,7 @@ export class AgentHistoryIngest {
     /** Queue sessions from one index event. The latest version of an id wins. */
     submit(sessions: readonly Session[]): void {
         if (this._disposed || sessions.length === 0) { return; }
+        if (!this._isEnabled()) { return; }
         for (const session of sessions) {
             if (session && typeof session.id === 'string' && session.id.length > 0) {
                 this._pending.set(session.id, session);
@@ -87,6 +95,8 @@ export class AgentHistoryIngest {
         const sessions = [...this._pending.values()];
         this._pending.clear();
         if (sessions.length === 0) { return 0; }
+        // The switch may have been turned off while this batch was queued.
+        if (!this._isEnabled()) { return 0; }
 
         try {
             const now = (this._options.now ?? (() => new Date()))();
@@ -138,6 +148,16 @@ export class AgentHistoryIngest {
     }
 
     /* ── Internals ────────────────────────────────────────────────────────── */
+
+    /** True unless the master switch was explicitly turned off. */
+    private _isEnabled(): boolean {
+        try {
+            return this._options.enabled?.() !== false;
+        } catch {
+            // Fail open: a broken setting must not silently stop history.
+            return true;
+        }
+    }
 
     private _schedule(): void {
         if (this._timer !== undefined) { return; }
