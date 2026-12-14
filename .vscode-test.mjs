@@ -26,6 +26,21 @@ export default defineConfig({
                 timeout: 10000,
             },
         },
+        // The tests whose require graph reaches `vscode`. They are spread over
+        // `test/unit` and `test/e2e`, so no glob selects just them; the list is
+        // computed by `scripts/host-tests.mjs` (which passes it through `--run`).
+        // Run directly, this label is the integration folder — the host-only
+        // suites that existed before the tier split.
+        {
+            label: 'host',
+            version,
+            files: ['out/test/e2e/integration/**/*.test.js'],
+            mocha: {
+                ui: 'tdd',
+                color: true,
+                timeout: 10000,
+            },
+        },
     ],
     coverage: {
         exclude: [
