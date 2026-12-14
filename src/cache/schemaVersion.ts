@@ -56,7 +56,49 @@
  *       by `_migrateColumns()`; the version bump re-parses each row once through
  *       `parse_version`, which is what fills the column for chats already in the
  *       cache.
+ *   9 — The same cap, for the sources it used to *skip*. A Cline transcript over
+ *       50 MB used to be reported as the parse error "`… exceeds 50 MB size
+ *       limit … — skipped`" and dropped (a 0-message session was not indexed at
+ *       all, so the chat was invisible and there was nothing to press "Load all
+ *       messages" on). It is now `sessions.truncated` like any other cap, and
+ *       carries the capped file's own name (`truncated.fileName`) because a
+ *       Cline session's `filePath` is its *directory*. `parse_version` is
+ *       stamped again so rows holding the old error string are re-parsed once
+ *       and come back as capped, re-readable chats.
+ *  10 — Copilot agent-host reasoning. `events.jsonl` logs the model's reasoning
+ *       twice — a flat `reasoningText` summary and the provider's
+ *       `reasoningBlocks` — and the parser read neither, so every agent chat
+ *       saved as an answer with its "brain work" missing (the very content the
+ *       Copilot UI shows under its "Thinking" chip, including the text a
+ *       resumed conversation needs: what the model had already worked out).
+ *       `assistant.message` now emits a `thinking` block ahead of its prose and
+ *       tool chips, dated from `assistant.turn_start`. `parse_version` is
+ *       stamped again so cached chats are re-parsed once and get their chips;
+ *       block ids are positional and stable, so the re-projection upserts.
+ *  11 — The reasoning chip's companions, one bump later: tool chips are titled
+ *       with the model's own wording (`intentionSummary` / `toolTitle`, logged on
+ *       696 of 702 calls) instead of the raw tool id, and the session
+ *       breadcrumbs become notices — `abort`, `session.warning`,
+ *       `session.compaction_start` / `compaction_complete` (whose body is the
+ *       summary the model wrote about the conversation), `session.model_change`
+ *       and `subagent.started` / `subagent.completed`. A chat cached by version
+ *       10 holds the reasoning but neither the labels nor the notices, and a
+ *       finished transcript never changes on disk — so `parse_version` is
+ *       stamped again and every cached agent chat is re-parsed once.
+ *  12 — Agent admission evidence: `sessions.has_action_block` records that a chat
+ *       performed at least one action (tool call, command, file edit, planner
+ *       step), which is what the Agent Observatory's admission rule (§3.7) reads
+ *       instead of re-scanning a capped event store. Added in place by
+ *       `_migrateColumns()`; the version bump re-parses each row once, which fills
+ *       the column for chats already in the cache.
+ *  13 — Agent Observatory history: the `agent_executions` table (+ indexes on
+ *       `ended_at`, `parent_session_id`, `status`) stores one terminal execution
+ *       per attempt, written at ingest time so the Completed view survives a
+ *       restart. Purely additive (`CREATE TABLE IF NOT EXISTS`), so every other
+ *       table — sessions, tags, notes, folders, removed turns — is untouched; the
+ *       version bump re-parses each cached session once, which is what backfills
+ *       history for chats that finished before this build.
  * */
 
 /** Current schema version. */
-export const CACHE_SCHEMA_VERSION = 8;
+export const CACHE_SCHEMA_VERSION = 13;

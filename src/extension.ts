@@ -1,5 +1,5 @@
 import * as vscode from 'vscode';
-import { SessionIndex } from './index/sessionIndex';
+import { SessionIndex, toSummary } from './index/sessionIndex';
 import { Session, ScopedWorkspace, SessionSource, ChronicleData } from './types/index';
 import { ChatWizardWatcher, startWatcher } from './watcher/fileWatcher';
 import { WorkspaceScopeManager, workspacePathsForIds } from './watcher/workspaceScope';
@@ -18,7 +18,6 @@ import {
     ContextGroupTreeItem,
     FolderGroupTreeItem,
     LoadMoreTreeItem,
-    SortMode,
     SortKey,
     SortCriterion,
     SortStack,
@@ -58,6 +57,7 @@ import { TelemetryRecorder } from './telemetry/telemetryRecorder';
 import { registerManageWorkspacesCommand } from './commands/manageWorkspaces';
 import { registerPaletteCommands } from './commands/paletteCommands';
 import { registerSessionLifecycleCommands } from './commands/sessionLifecycleCommands';
+import { buildSortMenuItems, DEFAULT_SORT, formatSortCriterion } from './commands/sortMenuData';
 import { SemanticIndexer, defaultVsCodeApi, SEMANTIC_CONSENT_KEY } from './search/semanticIndexer';
 import { EmbeddingEngine } from './search/embeddingEngine';
 import { SemanticIndex } from './search/semanticIndex';
@@ -80,7 +80,9 @@ import { ServerInfoTool } from './mcp/tools/serverInfoTool';
 import { QueryHistoryPrompt, ContinueFromHistoryPrompt, GetPromptsPrompt } from './mcp/prompts/contextPrompts';
 import { isNewerVersion } from './utils/semver';
 import { createLogger, getSharedChannel, type BoundLogger } from './utils/logger';
-import { loadUiState, saveUiState } from './utils/persistedUiState';
+import { configureVSCodeLogging } from './utils/vscodeLogger';
+import { loadUiState, saveUiState, loadWorkspaceState, saveWorkspaceState } from './utils/persistedUiState';
+import { ChatWizardWorkspacePanel, ChatWizardWorkspaceDeps, WORKSPACE_VIEW_TYPE } from './workspace/chatWizardWorkspacePanel';
 import { registerChatParticipant } from './mcp/chatParticipant';
 import { NullSemanticIndexer, ISemanticIndexer } from './search/semanticContracts';
 import { SidecarMetadataStore } from './index/sidecarMetadataStore';
@@ -105,6 +107,28 @@ import { LiveSessionTracker } from './utils/liveSessionTracker';
 import { PromptAnalyzer } from './analytics/promptAnalyzer';
 import { readChronicleCheckpoints, readChronicleSessions } from './parsers/chronicle';
 import { CacheIntegration } from './cache/cacheIntegration';
+import { AgentAcknowledgementStore } from './agents/agentAcknowledgementStore';
+import {
+    DEFAULT_HISTORY_MAX_EXECUTIONS,
+    IAgentExecutionHistoryStore,
+    InMemoryAgentExecutionHistoryStore,
+    SqliteAgentExecutionHistoryStore,
+} from './agents/agentExecutionHistoryStore';
+import { AgentHistoryIngest } from './agents/agentHistoryIngest';
+import { AgentRegistry } from './agents/agentRegistry';
+import { AgentSource } from './agents/sources/agentSource';
+import {
+    DEFAULT_DEMO_COMPLETED_COUNT,
+    DEFAULT_DEMO_LIVE_COUNT,
+    DemoAgentSource,
+} from './agents/sources/demoAgentSource';
+import {
+    AgentSourceConfig,
+    DEFAULT_COMPLETED_LIMIT,
+    SessionAgentSource,
+    thresholdsFromConfig,
+} from './agents/sources/sessionAgentSource';
+import { PersistRetryQueue, isSqliteBusyError } from './cache/persistRetryQueue';
 import { resolveSharedCacheDir } from './utils/sharedCachePath';
 import { recordHostRuntimeInfo } from './utils/hostRuntimeInfo';
 import {
@@ -141,6 +165,10 @@ const COMMANDS_SCOPE_PATHS_KEY = 'chatwizard.commandsViewWorkspacePaths';
 
 export async function activate(context: vscode.ExtensionContext): Promise<void> {
     const startedAt = Date.now();
+
+    // Bind the logger to VS Code before the first log line (§docs/testing.md,
+    // host-tier split). Module-scope `createLogger()` calls resolve lazily.
+    configureVSCodeLogging(context);
 
     const channel = getSharedChannel();
     context.subscriptions.push(channel);
@@ -598,13 +626,15 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     SessionWebviewPanel._onSessionMutated = (session: import('./types/index').Session) => {
         index.upsert(session);
     };
-    // A capped transcript (`Session.truncated`) holds only the head of the
-    // conversation: the parser stopped at its read budget (50 MB / 50 000 events
-    // for a Copilot agent session), and the sessions tree says so with a ✂ badge.
-    // The reader's "Load all messages" is the one place a user asks for the rest,
-    // so that is the one place the budget is lifted: re-read the source in full,
-    // then re-publish it — which drops the ✂, persists the full transcript and
-    // lets search cover the whole chat.
+    // A capped transcript (`Session.truncated`) holds only what the parser was
+    // willing to read: Copilot's agent host stops at 50 MB / 50 000 events of
+    // `events.jsonl`, and the Cline parsers skip a transcript file over 50 MB
+    // (a JSON array cannot be read from a prefix) or an array over 50 000 turns.
+    // The sessions tree says so with a ✂ badge. The reader's "Load all messages"
+    // is the one place a user asks for the rest, so that is the one place the
+    // budget is lifted: re-read the source in full, then re-publish it — which
+    // drops the ✂, persists the full transcript and lets search cover the whole
+    // chat.
     SessionWebviewPanel._reparseFull = async (session: import('./types/index').Session) => {
         if (!canReparseInFull(session)) { return undefined; }
         const complete = await vscode.window.withProgress(
@@ -619,7 +649,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
                 // for a moment, so a title that never rendered would look like a
                 // frozen button.
                 await new Promise<void>(resolve => setImmediate(resolve));
-                return reparseSessionInFull(session);
+                return await reparseSessionInFull(session);
             }
         );
         if (!complete) { return undefined; }
@@ -1148,28 +1178,254 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     context.subscriptions.push(archiveListener);
 
     // ── Feature 24: Cache listener — persist sessions to SQLite ──────────────
+    //
+    // This listener is reached from the watcher's debounce `setTimeout`, where no
+    // caller can catch a throw, and the cache DB is shared with every other Chat
+    // Wizard window and IDE (`sharedCachePath.ts`) — so it is the one place that
+    // reliably meets a SQLite write lock. An unguarded `SQLITE_BUSY` used to
+    // surface as an extension-host *uncaught error* (the counter in *Show Running
+    // Extensions*); a busy DB is a cache-write problem, never a chat problem, so
+    // feature 24d defers the write and retries it in the background.
     if (cacheIntegration) {
+        const cache = cacheIntegration;
+        const persistRetries = new PersistRetryQueue({
+            resolve: (sessionId) => index.get(sessionId),
+            persist: (sessions) => cache.ingestSessions(index, sessions),
+            log: (line) => channel.appendLine(line),
+        });
+
         const cacheListener = index.addTypedChangeListener((event) => {
-            if (event.type === 'batch') {
-                cacheIntegration.ingestSessions(index, event.sessions);
-            } else if (event.type === 'upsert') {
-                cacheIntegration.ingestSessions(index, [event.session]);
-            } else if (event.type === 'remove') {
-                cacheIntegration.removeSession(event.sessionId);
-            } else if (event.type === 'clear') {
-                channel.appendLine('[Chat Wizard] Cache cleared due to index clear.');
+            try {
+                if (event.type === 'batch') {
+                    cache.ingestSessions(index, event.sessions);
+                } else if (event.type === 'upsert') {
+                    cache.ingestSessions(index, [event.session]);
+                } else if (event.type === 'remove') {
+                    cache.removeSession(event.sessionId);
+                } else if (event.type === 'clear') {
+                    channel.appendLine('[Chat Wizard] Cache cleared due to index clear.');
+                }
+            } catch (err) {
+                const sessions = event.type === 'batch'
+                    ? event.sessions
+                    : event.type === 'upsert' ? [event.session] : [];
+                if (sessions.length > 0 && isSqliteBusyError(err)) {
+                    persistRetries.defer(sessions);
+                    return;
+                }
+                // Anything else (a deletion, a corrupt DB) cannot be replayed from
+                // the index: report it instead of letting it escape as uncaught.
+                const detail = err instanceof Error ? err.message : String(err);
+                channel.appendLine(
+                    `[warn] Chat Wizard cache ${event.type} write failed (non-fatal): ${detail}`
+                );
             }
         });
         context.subscriptions.push(cacheListener);
 
-        // Register dispose for cache on deactivation
-        context.subscriptions.push({ dispose: () => cacheIntegration.dispose() });
+        // One disposable for both, in this order: a queued retry must never run
+        // against a DB that `dispose()` has already closed (it would reopen it).
+        context.subscriptions.push({
+            dispose: () => {
+                persistRetries.dispose();
+                cache.dispose();
+            },
+        });
     }
 
     // ── Watch-logs Phase 1: dispose the log event store on deactivation ─────
     if (logService) {
         context.subscriptions.push({ dispose: () => logService.dispose() });
     }
+
+    // ── Agent Observatory Phase 2: durable execution history (§5.2, R19) ────
+    // History is written at **ingest time**, from the index's typed change
+    // events — never by the dashboard. The panel may never be opened, and a
+    // chat indexed once stays in history even if its source tool prunes the
+    // file later. Live executions are never persisted: a `running` row that
+    // outlives a crash would be a lie in the Completed view.
+    const agentAcknowledgements = new AgentAcknowledgementStore({
+        storageDir: context.globalStorageUri.fsPath,
+        log: (line) => channel.appendLine(line),
+    });
+    context.subscriptions.push({ dispose: () => agentAcknowledgements.dispose() });
+
+    // ── Agent Observatory Phase 3: settings, read at use time (§5.4) ────────
+    // One reader per consumer, resolved whenever a refresh/ingest runs, so a
+    // settings change applies without a reload and the wiring site stays the
+    // single place a `chatwizard.agents.*` value is interpreted.
+    const readAgentSourceConfig = (): AgentSourceConfig => {
+        const cfg = vscode.workspace.getConfiguration('chatwizard');
+        return {
+            enabled: cfg.get<boolean>('agents.enabled', true),
+            activityWindowMinutes: cfg.get<number>('agents.activityWindowMinutes', 120),
+            stuckAfterMinutes: cfg.get<number>('agents.stuckAfterMinutes', 10),
+            // `chatwizard.agents.completedLimit` is contributed in Phase 5; the
+            // documented default keeps the Phase 3 history read bounded.
+            completedLimit: DEFAULT_COMPLETED_LIMIT,
+        };
+    };
+    const readDemoSourceConfig = () => {
+        const cfg = vscode.workspace.getConfiguration('chatwizard');
+        return {
+            enabled: cfg.get<boolean>('agents.demo.enabled', false),
+            liveCount: cfg.get<number>('agents.demo.liveCount', DEFAULT_DEMO_LIVE_COUNT),
+            completedCount: cfg.get<number>('agents.demo.completedCount', DEFAULT_DEMO_COMPLETED_COUNT),
+        };
+    };
+
+    let agentHistory: IAgentExecutionHistoryStore | undefined;
+    if (cacheIntegration) {
+        const cache = cacheIntegration;
+        // The store shares the cache's open connection (no second SQLite handle
+        // on the same file); acknowledgements are joined at read time because
+        // that sidecar store owns them.
+        agentHistory = new SqliteAgentExecutionHistoryStore({
+            database: () => cache.cacheManager.database,
+            isAcknowledged: (executionId) => agentAcknowledgements.isAcknowledged(executionId),
+            limits: () => {
+                const agentsCfg = vscode.workspace.getConfiguration('chatwizard');
+                return {
+                    maxExecutions: agentsCfg.get<number>('agents.history.maxExecutions', DEFAULT_HISTORY_MAX_EXECUTIONS),
+                    retentionDays: agentsCfg.get<number>('agents.history.retentionDays', 0),
+                };
+            },
+            log: (line) => channel.appendLine(line),
+        });
+
+        const agentHistoryIngest = new AgentHistoryIngest({
+            store: agentHistory,
+            summarise: toSummary,
+            enabled: () => readAgentSourceConfig().enabled,
+            maxExecutions: () => vscode.workspace
+                .getConfiguration('chatwizard')
+                .get<number>('agents.history.maxExecutions', DEFAULT_HISTORY_MAX_EXECUTIONS),
+            log: (line) => channel.appendLine(line),
+        });
+
+        context.subscriptions.push(
+            index.addTypedChangeListener((event) => {
+                if (event.type === 'batch') {
+                    agentHistoryIngest.submit(event.sessions);
+                } else if (event.type === 'upsert') {
+                    agentHistoryIngest.submit([event.session]);
+                }
+                // `remove` is deliberately ignored: the source file being pruned
+                // is exactly when history must survive (R19).
+            }),
+            { dispose: () => agentHistoryIngest.dispose() },
+        );
+
+        // Startup retention/cap enforcement (the ingest hook enforces the cap
+        // again after any batch that writes, §3.6).
+        try {
+            const pruned = agentHistory.prune();
+            if (pruned > 0) { channel.appendLine(`[agents] history: pruned ${pruned} execution(s) on startup`); }
+            // Acknowledgements only make sense for executions that still exist,
+            // so the sidecar is bounded by history instead of growing forever
+            // (§5.2 "Acknowledgement pruning").
+            const validIds = new Set(agentHistory.list().map((execution) => execution.executionId));
+            const staleAcks = agentAcknowledgements.pruneTo(validIds);
+            if (staleAcks > 0) {
+                channel.appendLine(`[agents] history: dropped ${staleAcks} acknowledgement(s) with no execution.`);
+            }
+            channel.appendLine(`[agents] execution history ready — ${agentHistory.count()} terminal execution(s).`);
+        } catch (err) {
+            channel.appendLine(`[agents] history startup prune failed (non-fatal): ${err}`);
+        }
+
+        // Pushed after the cache's own disposable, so it runs before the
+        // connection is closed (subscriptions are disposed last-in-first-out).
+        context.subscriptions.push({ dispose: () => agentHistory?.dispose() });
+    } else {
+        channel.appendLine(
+            '[agents] execution history is unavailable (SQLite cache disabled or unsupported here) — ' +
+            'the Completed view starts empty; nothing is faked.'
+        );
+    }
+
+    // ── Agent Observatory Phase 3: the read-model over live + history ────────
+    // `SessionAgentSource` is always registered (it degrades to empty when the
+    // log cache is unavailable); `DemoAgentSource` obeys its own setting at
+    // collect time. The registry collects **only** while a consumer exists, so
+    // a closed dashboard costs nothing while indexing continues normally.
+    const agentSources: AgentSource[] = [
+        new SessionAgentSource({
+            getSummaries: () => index.getAllSummaries(),
+            getEvents: (filter) => logService?.getEvents(filter) ?? [],
+            getActiveLiveSessions: (windowMs) => liveTracker.getActive(windowMs),
+            history: agentHistory ?? new InMemoryAgentExecutionHistoryStore(),
+            acknowledgements: agentAcknowledgements,
+            getConfig: readAgentSourceConfig,
+            log: (line) => channel.appendLine(line),
+        }),
+        new DemoAgentSource({
+            getConfig: readDemoSourceConfig,
+            log: (line) => channel.appendLine(line),
+        }),
+    ];
+    const agentRegistry = new AgentRegistry({
+        sources: agentSources,
+        isEnabled: () => readAgentSourceConfig().enabled,
+        getThresholds: () => thresholdsFromConfig(readAgentSourceConfig()),
+        log: (line) => channel.appendLine(line),
+    });
+    context.subscriptions.push(
+        { dispose: () => agentRegistry.dispose() },
+        // Index events drive the Completed scope (history is written by the
+        // ingest hook above); live writes drive the Live scope in near-real time.
+        index.addTypedChangeListener(() => agentRegistry.requestRefresh('index')),
+        liveTracker.onDidUpdate(() => agentRegistry.requestRefresh('live')),
+        vscode.workspace.onDidChangeConfiguration((event) => {
+            if (event.affectsConfiguration('chatwizard.agents')) {
+                agentRegistry.requestRefresh('configuration');
+            }
+        })
+    );
+
+    // ── Agent Observatory Phase 4: unified editor workspace (§5.2, R29–R31) ──
+    // The workspace is the single Webview the product is reached through; the
+    // sidebar stays as a bounded fallback until Phase 10 reaches Chats parity.
+    // `isSupported` is the feasibility gate (R32): a host where editor Webviews
+    // cannot be created gets an honest message, never a command that pretends to
+    // have opened a window.
+    const workspaceDeps: ChatWizardWorkspaceDeps = {
+        defaultSection: () => vscode.workspace
+            .getConfiguration('chatwizard')
+            .get<string>('workspace.defaultSection', 'agents'),
+        isAgentsEnabled: () => readAgentSourceConfig().enabled,
+        loadPersistedState: () => loadWorkspaceState(context),
+        savePersistedState: (state) => saveWorkspaceState(context, state),
+        executeCommand: (command, ...args) => vscode.commands.executeCommand(command, ...args),
+        log: (line) => channel.appendLine(line),
+        onUnsupported: (reason) => {
+            void vscode.window.showWarningMessage(`Chat Wizard: ${reason}.`);
+        },
+    };
+    const openWorkspace = (target?: { section?: string; sub?: string }): void => {
+        try {
+            ChatWizardWorkspacePanel.show(workspaceDeps, target);
+        } catch (error) {
+            // A command handler must never surface an exception to VS Code.
+            channel.appendLine(`[workspace] failed to open: ${String(error)}`);
+            void vscode.window.showErrorMessage('Chat Wizard: the workspace could not be opened.');
+        }
+    };
+    context.subscriptions.push(
+        vscode.commands.registerCommand('chatwizard.openWorkspace', (target?: { section?: string; sub?: string }) => {
+            openWorkspace(target);
+        }),
+        // Thin deep-link kept for muscle memory and the Phase 5 dashboard tests.
+        vscode.commands.registerCommand('chatwizard.showAgentDashboard', () => {
+            openWorkspace({ section: 'agents', sub: 'live' });
+        }),
+        vscode.window.registerWebviewPanelSerializer(WORKSPACE_VIEW_TYPE, {
+            async deserializeWebviewPanel(panel: vscode.WebviewPanel) {
+                ChatWizardWorkspacePanel.restore(panel, workspaceDeps);
+            },
+        }),
+        { dispose: () => ChatWizardWorkspacePanel.close() },
+    );
 
     const provider = new SessionTreeProvider(index, context.extensionUri);
 
@@ -1344,11 +1600,10 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
         await autoFolderStore.moveSessionToFolder(sessionId, target);
     }
 
-    // Push current sort state to VS Code context (drives toolbar icon when clauses)
+    // Push current view state to VS Code context (drives the toolbar `when` clauses).
+    // The sort key/direction used to live here too, but nothing consumes them now
+    // that the per-field sort buttons are gone — the sort menu reads the provider.
     function syncContext(): void {
-        const primary = provider.getPrimary();
-        void vscode.commands.executeCommand('setContext', 'chatwizard.sortKey', primary.key);
-        void vscode.commands.executeCommand('setContext', 'chatwizard.sortDir', primary.direction);
         void vscode.commands.executeCommand('setContext', 'chatwizard.hasFilter', provider.hasActiveFilter());
         void vscode.commands.executeCommand('setContext', 'chatwizard.sessionGrouped', provider.isGrouped());
         void vscode.commands.executeCommand('setContext', 'chatwizard.sessionGroupMode', provider.getGroupMode());
@@ -1643,15 +1898,6 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     });
     context.subscriptions.push(codeBlockListener);
 
-    /** Apply a single-key primary sort (toolbar buttons). */
-    function applySort(mode: SortMode): void {
-        provider.setSortMode(mode);
-        syncTreeChrome();
-        provider.refresh();
-        syncContext();
-        saveUiStateNow();
-    }
-
     /** Apply a full sort stack (from the sort builder). */
     function applyStack(stack: SortStack): void {
         provider.setSortStack(stack);
@@ -1677,24 +1923,59 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     }
 
     // ------------------------------------------------------------------
-    // Register all sort commands (base + direction variants)
-    // Each toolbar mode has three command IDs; the package.json when-clauses
-    // show exactly one at a time based on chatwizard.sortKey/sortDir context.
+    // Sessions sort menu — the single toolbar button
+    //
+    // The view title used to carry one button per sort field, each with a
+    // `.asc` / `.desc` variant picked by `when` clauses. They are replaced by
+    // one button that lists every option, in the spirit of "Configure Sort
+    // Order…", so direction is chosen explicitly instead of by clicking twice.
     // ------------------------------------------------------------------
-    const sortModes: SortMode[] = ['date', 'workspace', 'length', 'title', 'model'];
-    for (const mode of sortModes) {
-        // Base command (shown when this mode is NOT the primary sort)
-        context.subscriptions.push(
-            vscode.commands.registerCommand(`chatwizard.sortBy${capitalise(mode)}`, () => applySort(mode))
-        );
-        // Direction variants (shown when this mode IS primary; clicking toggles)
-        context.subscriptions.push(
-            vscode.commands.registerCommand(`chatwizard.sortBy${capitalise(mode)}.asc`, () => applySort(mode))
-        );
-        context.subscriptions.push(
-            vscode.commands.registerCommand(`chatwizard.sortBy${capitalise(mode)}.desc`, () => applySort(mode))
-        );
-    }
+    context.subscriptions.push(
+        vscode.commands.registerCommand('chatwizard.sortSessions', async () => {
+            const current = provider.getPrimary();
+
+            type SortPickItem = vscode.QuickPickItem & {
+                criterion?: SortCriterion;
+                action?: 'configure' | 'reset';
+            };
+            const items: SortPickItem[] = buildSortMenuItems(current).map(item => ({
+                label: `${item.isCurrent ? '$(check)' : '$(blank)'}  ${item.label}`,
+                description: item.isCurrent ? `current — ${item.description}` : item.description,
+                criterion: { key: item.key, direction: item.direction },
+            }));
+            items.push(
+                { label: '', kind: vscode.QuickPickItemKind.Separator },
+                {
+                    label: '$(settings-gear)  Configure Sort Order…',
+                    description: 'combine up to 3 criteria',
+                    action: 'configure',
+                },
+                {
+                    label: '$(discard)  Reset to Default',
+                    description: formatSortCriterion(DEFAULT_SORT),
+                    action: 'reset',
+                },
+            );
+
+            const picked = await vscode.window.showQuickPick(items, {
+                title: 'Sort Sessions',
+                placeHolder: `Current sort: ${formatSortCriterion(current)}`,
+            });
+            if (!picked) { return; }
+
+            if (picked.action === 'configure') {
+                await vscode.commands.executeCommand('chatwizard.configureSortOrder');
+                return;
+            }
+            if (picked.action === 'reset') {
+                applyStack([{ ...DEFAULT_SORT }]);
+                return;
+            }
+            if (picked.criterion) {
+                applyStack([{ ...picked.criterion }]);
+            }
+        })
+    );
 
     // ------------------------------------------------------------------
     // Code Blocks sort commands (base + direction variants)

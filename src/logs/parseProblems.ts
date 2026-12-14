@@ -51,13 +51,18 @@ function formatCount(value: number): string {
  * @param truncation What the parser recorded on the session.
  */
 export function describeTruncation(fileName: string, truncation: SessionTruncation): string {
-    const what = fileName || 'the transcript';
+    const what = truncation.fileName || fileName || 'the transcript';
     if (truncation.limit === 'bytes') {
-        const read = formatByteSize(truncation.kept);
         const total = truncation.totalBytes !== undefined
             ? formatByteSize(truncation.totalBytes)
             : 'a larger size';
-        return `${what} is ${total} — only the first ${read} were read, later turns are missing`;
+        // `kept === 0` is a file the parser refused to open at all (the JSON
+        // shapes a Cline session uses cannot be read from a prefix) — saying
+        // "only the first 0 bytes were read" would read like a bug.
+        if (truncation.kept <= 0) {
+            return `${what} is ${total} — over the parser's read budget, so none of it was read`;
+        }
+        return `${what} is ${total} — only the first ${formatByteSize(truncation.kept)} were read, later turns are missing`;
     }
     return `${what} holds more than ${formatCount(truncation.kept)} events — ` +
         `only the first ${formatCount(truncation.kept)} were replayed, later turns are missing`;

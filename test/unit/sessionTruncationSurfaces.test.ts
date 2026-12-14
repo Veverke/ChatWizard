@@ -92,16 +92,30 @@ suite('Capped transcript — user-facing surfaces', () => {
     });
 
     suite('tree row', () => {
-        test('a capped chat gets the ✂ icon, not the ⚠ one', () => {
+        test('a capped chat keeps its source icon — ✂ is a badge, not the icon', () => {
             const item = new SessionTreeItem(makeSummary({ isTruncated: true }));
-            assert.strictEqual(iconId(item), 'cut');
+            // Source identity comes first: a `cut` codicon *replaced* the
+            // github/plug/hubot codicon, so a capped chat stopped saying which
+            // tool it came from (the reported regression).
+            assert.strictEqual(iconId(item), 'github', 'the row still says GitHub Copilot');
             const icon = item.iconPath as vscode.ThemeIcon;
             assert.strictEqual((icon.color as vscode.ThemeColor).id, 'list.warningForeground');
         });
 
+        test('a capped chat keeps a bundled brand icon too', () => {
+            const item = new SessionTreeItem(
+                makeSummary({ source: 'cline', isTruncated: true }), false, vscode.Uri.file('c:\\ext'),
+            );
+            const icon = item.iconPath as { light: vscode.Uri; dark: vscode.Uri };
+            assert.ok(icon.dark, 'the brand SVG pair is used, not a codicon');
+            assert.ok(/cline_dark\.svg$/.test(icon.dark.fsPath.replace(/\\/g, '/')),
+                `unexpected brand icon: ${icon.dark.fsPath}`);
+            assert.strictEqual(item.resourceUri?.scheme, TRUNCATED_SESSION_SCHEME);
+        });
+
         test('a parse-error chat keeps the ⚠ badge it had', () => {
             const item = new SessionTreeItem(makeSummary({ hasParseErrors: true }));
-            assert.notStrictEqual(iconId(item), 'cut');
+            assert.strictEqual(iconId(item), 'github', 'a warning tints the source icon, it does not replace it');
             assert.strictEqual(item.resourceUri?.scheme, PARSE_WARNING_SESSION_SCHEME);
         });
 
@@ -113,7 +127,7 @@ suite('Capped transcript — user-facing surfaces', () => {
         test('a capped chat that also has parse errors shows the cap (the bigger caveat)', () => {
             const item = new SessionTreeItem(makeSummary({ isTruncated: true, hasParseErrors: true }));
             assert.strictEqual(item.resourceUri?.scheme, TRUNCATED_SESSION_SCHEME);
-            assert.strictEqual(iconId(item), 'cut');
+            assert.strictEqual(iconId(item), 'github', 'the source icon survives, the ✂ badge wins');
         });
 
         test('the tooltip says the transcript is partial and how to load the rest', () => {

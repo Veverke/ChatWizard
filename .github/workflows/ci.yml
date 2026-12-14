@@ -5,20 +5,19 @@ on:
     branches:
       - '**'
 
-jobs:
-  build-and-test:
-    strategy:
-      matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
-        vscode-version: [stable, insiders]
-      fail-fast: false
-    runs-on: ${{ matrix.os }}
-    env:
-      # Ensures both the native-module rebuild and the vscode-test runner use
-      # the same VS Code version (stable or insiders) so the Electron ABI
-      # of better-sqlite3 matches the runtime that executes the tests.
-      VSCODE_VERSION: ${{ matrix.vscode-version }}
+# A new push to a PR makes the previous run obsolete. Cancelling it frees the
+# (expensive) matrix legs immediately instead of letting them finish and upload
+# results for a commit nobody is waiting on.
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
+jobs:
+  # Lint, typecheck and the GitHub Discussions pipeline need no VS Code, no PAT
+  # and no network. Running them once, on one runner, instead of on every matrix
+  # leg removes five duplicate copies of the same ~3 minutes.
+  static:
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
 
@@ -42,11 +41,47 @@ jobs:
       # The pipeline's regression guard. It needs no VS Code, no PAT and no network:
       # the CLIs run as real processes against a throw-away git repository and a local
       # fake GitHub (`GITHUB_API_URL`/`GITHUB_GRAPHQL_URL`), and the E2E gate runs a
-      # stub launcher (`CW_VSCODE_TEST_CLI`). ~2 minutes, so one VS Code version is
-      # enough; the matrix's `insiders` half adds nothing here.
+      # stub launcher (`CW_VSCODE_TEST_CLI`). ~2 minutes.
       - name: GitHub Discussions pipeline (end-to-end)
-        if: matrix.vscode-version == 'stable'
         run: npx tsx scripts/e2e-discussions.ts
+
+
+  build-and-test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+        vscode-version: [stable]
+        include:
+          # Insiders exists to catch VS Code API drift; seeing it on one OS is
+          # enough, and the other legs stay two jobs instead of four.
+          - os: ubuntu-latest
+            vscode-version: insiders
+    runs-on: ${{ matrix.os }}
+    env:
+      # Ensures both the native-module rebuild and the vscode-test runner use
+      # the same VS Code version (stable or insiders) so the Electron ABI
+      # of better-sqlite3 matches the runtime that executes the tests.
+      VSCODE_VERSION: ${{ matrix.vscode-version }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+
+      - name: Install dependencies (skip native builds — rebuilt later for Electron)
+        run: npm ci --ignore-scripts
+
+      # The VS Code download is ~100 MB per OS and used to happen on every run.
+      # Cache the extracted build only; `.vscode-test/user-data` must stay fresh,
+      # otherwise a run inherits another run's extension state.
+      - uses: actions/cache@v4
+        with:
+          path: .vscode-test/vscode-*
+          key: vscode-${{ runner.os }}-${{ matrix.vscode-version }}-${{ hashFiles('.vscode-test.mjs') }}
 
       # Download VS Code first so rebuild-native.js can read the exact Electron
       # version from .vscode-test/ before recompiling better-sqlite3.
@@ -67,14 +102,47 @@ jobs:
       - name: Rebuild native modules for VS Code's Electron
         run: npm run rebuild:native
 
-      - name: Run tests with coverage
+      - name: Build extension bundle
+        run: npm run bundle
+
+      # The coverage gate: the whole suite in one host run, on one leg. It is the
+      # slowest thing in this workflow and its output is a number, not per-OS
+      # behaviour.
+      - name: Full suite with coverage (ubuntu, stable)
+        if: matrix.os == 'ubuntu-latest' && matrix.vscode-version == 'stable'
+        run: xvfb-run -a npm run test:coverage
+
+      # Everywhere else: the same tests, split by tier. The fast tier is Mocha
+      # workers running in Electron-as-Node (no window, no extension activation);
+      # the host tier is the ~105 files whose require graph reaches `vscode`, in a
+      # single extension-host boot.
+      - name: Fast tier — no extension host
+        if: matrix.os != 'ubuntu-latest' || matrix.vscode-version != 'stable'
+        run: npm run test:fast
+
+      - name: Host tier — one extension-host boot
+        if: matrix.os != 'ubuntu-latest' || matrix.vscode-version != 'stable'
         shell: bash
         run: |
           if [ "$RUNNER_OS" == "Linux" ]; then
-            xvfb-run -a npm run test:coverage
+            xvfb-run -a npm run test:host
           else
-            npm run test:coverage
+            npm run test:host
           fi
+
+      # The hot-path perf phases record a CPU profile through `node:inspector`,
+      # and an inspector `Profiler` in the isolate that V8 is collecting block
+      # coverage for corrupts that report (branches fell 91.1% -> 89.8%, most
+      # `test/e2e` files dropped out of it). They are therefore skipped inside
+      # `test:coverage` and run here — without `--coverage`, which is also the
+      # only way their timing budgets mean anything.
+      - name: Perf hot paths (no coverage)
+        if: matrix.os == 'ubuntu-latest' && matrix.vscode-version == 'stable'
+        run: xvfb-run -a npm run test:perf
+
+      - name: Smoke tests (MCP)
+        if: matrix.os == 'ubuntu-latest' && matrix.vscode-version == 'stable'
+        run: npx tsx scripts/smoke-test-mcp-server.ts && npx tsx scripts/smoke-test-phase4.ts
 
       - name: Upload coverage to Codecov
         if: false
@@ -84,34 +152,3 @@ jobs:
           token: ${{ secrets.CODECOV_TOKEN }}
           files: ./coverage/lcov.info
           fail_ci_if_error: true
-
-      # The hot-path perf phases record a CPU profile through `node:inspector`,
-      # and an inspector `Profiler` in the isolate that V8 is collecting block
-      # coverage for corrupts that report (branches fell 91.1% -> 89.8%, most
-      # `test/e2e` files dropped out of it). They are therefore skipped inside
-      # `test:coverage` and run here instead — without `--coverage`, which is
-      # also the only way their timing budgets mean anything.
-      - name: Perf hot paths (no coverage)
-        shell: bash
-        run: |
-          if [ "$RUNNER_OS" == "Linux" ]; then
-            xvfb-run -a npm run test:perf
-          else
-            npm run test:perf
-          fi
-
-      - name: Smoke tests (MCP)
-        shell: bash
-        run: npx tsx scripts/smoke-test-mcp-server.ts && npx tsx scripts/smoke-test-phase4.ts
-
-      - name: Build extension bundle
-        run: npm run bundle
-
-      - name: Run integration tests
-        shell: bash
-        run: |
-          if [ "$RUNNER_OS" == "Linux" ]; then
-            xvfb-run -a npm run test:integration
-          else
-            npm run test:integration
-          fi

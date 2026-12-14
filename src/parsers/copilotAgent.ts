@@ -11,13 +11,37 @@
  *     events.jsonl      ← the transcript (one JSON event per line)
  *
  * `events.jsonl` event kinds this parser renders:
- *   - `session.start`     → model (`data.selectedModel`) + cwd/git context
- *   - `user.message`      → user turn (`data.content`)
- *   - `assistant.message` → assistant turn (`data.content`; tool-only turns are
- *                           skipped, matching the other parsers)
+ *   - `session.start`         → model (`data.selectedModel`) + cwd/git context
+ *   - `user.message`          → user turn (`data.content`)
+ *   - `assistant.turn_start`  → timing only: the turn's start, which dates the
+ *                               reasoning chip (`Thought for Ns`)
+ *   - `assistant.message`     → the assistant turn: its reasoning
+ *                               (`data.reasoningText` / `data.reasoningBlocks`)
+ *                               as a `thinking` chip, then `data.content` as
+ *                               prose, then one chip per `data.toolRequests`
+ *                               entry. A turn with neither prose nor a tool call
+ *                               — an interrupted model — still surfaces through
+ *                               its reasoning chip.
+ *   - `tool.execution_start` / `tool.execution_complete` → the tool chips and
+ *                               their outcome (exit code, output, error)
+ *   - `session.compaction_*`, `abort`, `session.warning`, `session.model_change`,
+ *                             `subagent.started` / `subagent.completed` → one
+ *                             `notice` chip each, at the point it happened (see
+ *                             `sessionNotice`)
  *
- * Tool executions (`tool.execution_start` / `tool.execution_complete`) are
- * agent-execution data, not chat turns, so they are not rendered here.
+ * The model's own "brain work" is the `thinking` chip: without it an agent chat
+ * reads as a bare answer ("I'll start by checking prior context and the existing
+ * docs.") with no trace of *why* the next command was chosen — the exact part of
+ * an aborted conversation that is worth resuming from. The same reasoning drives
+ * two more carriers the parser keeps: every tool chip is titled with the model's
+ * own wording (`intentionSummary` / `toolTitle`) instead of the raw tool id, and
+ * the session breadcrumbs above explain the context the model was actually
+ * working with (a compaction summary it wrote itself, images the request shed, a
+ * subagent it delegated to).
+ *
+ * `model.*` / `session.usage*` events are host telemetry (token counts, the
+ * hidden classifier calls, timing) and carry no chat content, so they are not
+ * rendered.
  */
 
 import * as fs from 'fs';
@@ -28,6 +52,9 @@ import {
     MessageBlock,
     MessageCommandBlock,
     MessageFileEditBlock,
+    MessageNoticeBlock,
+    MessageThinkingBlock,
+    MessageToolBlock,
     ParseResult,
     Session,
     SessionTruncation,
@@ -54,6 +81,7 @@ import {
 import { capMessageBlocks, capPayload } from './blockPayload';
 import { isUnfinishedTailLine, readJsonlHead } from './jsonlRead';
 import { getCopilotAgentHostTitle } from '../readers/copilotAgentHostDb';
+import { formatBlockDuration } from '../utils/messageBlocks';
 
 /** Cap on the stdout/stderr summary attached to a command block. */
 const MAX_OUTPUT_CHARS = 4_000;
@@ -376,6 +404,109 @@ function contentToText(value: unknown): string {
 }
 
 /**
+ * Reasoning of one `assistant.message` — the text the Copilot chat shows when
+ * its "Thinking" / "Finished" chip is expanded.
+ *
+ * Two carriers, in priority order:
+ *
+ *   1. `reasoningText` — the flattened summary Copilot renders verbatim (measured
+ *      on a real transcript: *"I'm treating this as a diagram request, and since
+ *      the instructions call for ChatWizard MCP tools on architecture questions…"*).
+ *   2. `reasoningBlocks.blocks[].thinking` — the same reasoning in provider shape
+ *      (`{ provider: 'anthropic-messages', blocks: [{ type: 'thinking', thinking,
+ *      signature }] }`), used when a provider logs blocks with no flat summary.
+ *
+ * `reasoningOpaque` is deliberately ignored: it is the encrypted/signature blob,
+ * not readable text.
+ *
+ * Returns `''` when the turn logged no reasoning — a plain continuation turn has
+ * none, and an empty chip must not be invented.
+ */
+export function extractCopilotAgentReasoning(data: Record<string, unknown>): string {
+    const summary = contentToText(data['reasoningText']).trim();
+    if (summary.length > 0) { return summary; }
+
+    const payload = data['reasoningBlocks'];
+    if (!payload || typeof payload !== 'object') { return ''; }
+    const blocks = (payload as { blocks?: unknown }).blocks;
+    if (!Array.isArray(blocks)) { return ''; }
+
+    return blocks
+        .filter((block): block is { type?: string; thinking?: string } => !!block && typeof block === 'object')
+        .filter((block) => block.type === 'thinking' && typeof block.thinking === 'string')
+        .map((block) => (block.thinking as string).trim())
+        .filter((text) => text.length > 0)
+        .join('\n\n');
+}
+
+/**
+ * The `thinking` chip for one assistant turn's reasoning.
+ *
+ * `durationMs` spans the turn's `assistant.turn_start` → the `assistant.message`
+ * that carries the reasoning, which is the model's time-to-first-token: measured
+ * on an agent-host transcript, 4 253 ms against the usage record's
+ * `timeToFirstTokenMs` of 4 056 ms. That is the same span VS Code labels
+ * "Thought for Ns", so the chip shows a duration instead of a bare "Thought"
+ * whenever both events are present (a `fullRead` of a transcript whose head was
+ * cut may have the message without its turn start — then it stays undated).
+ */
+function thinkingBlockFromReasoning(
+    reasoning: string,
+    turnStartedAt: string | undefined,
+    timestamp: string | undefined
+): MessageThinkingBlock {
+    const block: MessageThinkingBlock = { kind: 'thinking', text: reasoning };
+    if (!turnStartedAt) { return block; }
+
+    block.startedAt = turnStartedAt;
+    if (timestamp) {
+        const elapsed = Date.parse(timestamp) - Date.parse(turnStartedAt);
+        if (Number.isFinite(elapsed) && elapsed > 0) { block.durationMs = elapsed; }
+    }
+    return block;
+}
+
+/**
+ * The model's own wording for one tool call, as the Copilot chat shows it.
+ *
+ * `events.jsonl` logs both on 696 of 702 calls (measured), and the parser kept
+ * neither — every chip fell back to the raw tool id (`⚙ view`), losing the one
+ * line that says *what the model was trying to do*.
+ */
+export interface AgentInvocationHints {
+    /** Present-participle label the tool showed while running (`Running command`). */
+    toolTitle?: string;
+    /** One-line description of the call in the model's words (`List devops repos`). */
+    intentionSummary?: string;
+}
+
+/** Trimmed string from an event/payload field, or `undefined` when it is not one. */
+function trimmedText(value: unknown): string | undefined {
+    if (typeof value !== 'string') { return undefined; }
+    const trimmed = value.trim();
+    return trimmed.length > 0 ? trimmed : undefined;
+}
+
+/** Clamp a chip label to one readable line. */
+function chipLabel(text: string): string {
+    return text.length > MAX_TITLE_CHARS ? `${text.slice(0, MAX_TITLE_CHARS)}…` : text;
+}
+
+/**
+ * Chip title for a generic tool call: the model's intention, then its
+ * present-participle label, then the tool id.
+ *
+ * The order matters — `intentionSummary` is the only one that says *why*
+ * (`List devops repos`, a glob pattern, `view the file at …`), while `toolTitle`
+ * is the verb-only label the UI showed while the call ran.
+ */
+function toolLabelFor(toolName: string, hints?: AgentInvocationHints): string {
+    const intent = trimmedText(hints?.intentionSummary);
+    const title = trimmedText(hints?.toolTitle);
+    return chipLabel(intent ?? title ?? toolName);
+}
+
+/**
  * Blocks for one agent-host tool invocation.
  *
  * `events.jsonl` names tools the same way Cline 4.x does (`run_in_terminal`,
@@ -385,7 +516,8 @@ function contentToText(value: unknown): string {
 function blocksFromInvocation(
     toolName: string,
     input: unknown,
-    cwd?: string
+    cwd?: string,
+    hints?: AgentInvocationHints
 ): MessageBlock[] {
     const kind = classifyAgentTool(toolName);
     const blocks: MessageBlock[] = [];
@@ -451,10 +583,12 @@ function blocksFromInvocation(
         pretty = undefined;
     }
     const capped = capPayload(pretty);
-    const block: MessageBlock = { kind: 'tool', toolId: toolName, label: toolName };
+    const block: MessageToolBlock = { kind: 'tool', toolId: toolName, label: toolLabelFor(toolName, hints) };
+    const invocationLabel = trimmedText(hints?.toolTitle);
+    if (invocationLabel) { block.invocationLabel = chipLabel(invocationLabel); }
     if (capped.text) {
-        (block as { input?: string }).input = capped.text;
-        if (capped.truncated) { (block as { truncated?: boolean }).truncated = true; }
+        block.input = capped.text;
+        if (capped.truncated) { block.truncated = true; }
     }
     blocks.push(block);
     return blocks;
@@ -478,6 +612,199 @@ function applyCompletion(blocks: MessageBlock[], success: boolean | undefined, o
             if (success === false) { block.error = block.error ?? output; }
             else { block.result = block.result ?? output; }
         }
+    }
+}
+
+/** A finite number from an event payload, `undefined` for anything else. */
+function numberOf(value: unknown): number | undefined {
+    return typeof value === 'number' && Number.isFinite(value) ? value : undefined;
+}
+
+/** `703695` → `703,695`: token counts read as quantities, not digit soup. */
+function formatCount(value: number): string {
+    return Math.round(value).toLocaleString('en-US');
+}
+
+/** Join the parts that exist, so an absent field never prints `undefined`. */
+function joinFacts(parts: Array<string | undefined>, separator = ' · '): string {
+    return parts.filter((part): part is string => !!part && part.length > 0).join(separator);
+}
+
+/**
+ * The session-level breadcrumbs a chat reader can explain with a chip.
+ *
+ * An agent transcript records far more than turns and tool calls: the model
+ * summarising its own conversation once the context fills up
+ * (`session.compaction_*` — measured here at 703 695 → 36 002 tokens, 780 of 792
+ * messages replaced by an 18 KB `<overview>`/`<history>` summary the model
+ * wrote), a stop button (`abort`), images a request had to shed
+ * (`session.warning`), a delegated subagent (`subagent.*`) and a model or
+ * reasoning-effort switch (`session.model_change`). Each answers a question the
+ * visible chat raises and cannot answer: *why does this answer reference things
+ * I never said? why did it stop here? why did it forget my screenshots?* So each
+ * becomes a collapsed `notice` chip where it happened.
+ *
+ * Deliberately excluded — this is a reader, not a debugger:
+ *   - `system.message` — the 45 KB system prompt; not a chat event, and it would
+ *     swamp the per-message block budget;
+ *   - `hook.start` / `hook.end` — 1 178 hook invocations per session, plumbing;
+ *   - `model.*` — the hidden classifier calls (`gpt-5.4-nano`) and their own
+ *     `reasoning_text`;
+ *   - `session.usage_record` / `usage_checkpoint` / `shutdown` — token
+ *     accounting, which already has its own views;
+ *   - `external_tool.*` — a round-trip mirror of calls already rendered;
+ *   - `session.binary_asset` — attached images (base64). Content, not a
+ *     breadcrumb: it needs asset extraction, not a chip.
+ */
+function sessionNotice(type: string, data: Record<string, unknown>): MessageNoticeBlock | undefined {
+    switch (type) {
+        case 'abort': {
+            const reason = trimmedText(data['reason'])?.replace(/_/g, ' ');
+            return {
+                kind: 'notice',
+                variant: 'other',
+                title: 'Stopped',
+                text: reason ? `The run was stopped (${reason}).` : 'The run was stopped.',
+            };
+        }
+
+        case 'session.warning': {
+            const message = trimmedText(data['message']);
+            if (!message) { return undefined; }
+            const warningType = trimmedText(data['warningType'])?.replace(/_/g, ' ');
+            return {
+                kind: 'notice',
+                variant: 'other',
+                title: warningType ? `Warning — ${warningType}` : 'Warning',
+                text: message,
+            };
+        }
+
+        case 'session.compaction_start': {
+            const model = trimmedText(data['model']);
+            const current = numberOf(data['currentTokens']);
+            const limit = numberOf(data['tokenLimit']);
+            const trigger = trimmedText(data['trigger']);
+            const system = numberOf(data['systemTokens']);
+            const toolDefs = numberOf(data['toolDefinitionsTokens']);
+            const conversation = numberOf(data['conversationTokens']);
+            const breakdown = joinFacts([
+                system !== undefined ? `system ${formatCount(system)}` : undefined,
+                toolDefs !== undefined ? `tool definitions ${formatCount(toolDefs)}` : undefined,
+                conversation !== undefined ? `conversation ${formatCount(conversation)}` : undefined,
+            ]);
+            const usage = current !== undefined && limit !== undefined
+                ? `${formatCount(current)} of ${formatCount(limit)} tokens in context`
+                : undefined;
+            const text = joinFacts([
+                model ? `Summarizing the conversation with ${model}.` : 'Summarizing the conversation.',
+                breakdown,
+                usage,
+                trigger ? `Trigger: ${trigger}.` : undefined,
+            ], '\n');
+            return { kind: 'notice', variant: 'limit', title: 'Context compaction started', text };
+        }
+
+        case 'session.compaction_complete': {
+            const summary = trimmedText(data['summaryContent']) ?? '';
+            const before = numberOf(data['preCompactionTokens']);
+            const after = numberOf(data['postCompactionTokens']);
+            const removed = numberOf(data['tokensRemoved']);
+            const messagesRemoved = numberOf(data['messagesRemoved']);
+            const totalMessages = numberOf(data['preCompactionMessagesLength']);
+            const progress = data['summarizerProgress'];
+            const durationMs = progress && typeof progress === 'object'
+                ? numberOf((progress as Record<string, unknown>)['durationMs'])
+                : undefined;
+            const success = data['success'] !== false;
+
+            const tokens = before !== undefined && after !== undefined
+                ? `${formatCount(before)} → ${formatCount(after)} tokens`
+                    + (removed !== undefined ? ` (${formatCount(removed)} removed)` : '')
+                : undefined;
+            const messages = messagesRemoved !== undefined && totalMessages !== undefined
+                ? `${formatCount(messagesRemoved)} of ${formatCount(totalMessages)} messages summarized`
+                : undefined;
+            const head = joinFacts([
+                tokens,
+                messages,
+                durationMs !== undefined ? `in ${formatBlockDuration(durationMs)}` : undefined,
+            ]);
+            const text = [head, summary].filter((part) => part.length > 0).join('\n\n');
+            if (!text) { return undefined; }
+            return {
+                kind: 'notice',
+                variant: success ? 'limit' : 'error',
+                title: success ? 'Context compacted' : 'Context compaction failed',
+                text,
+            };
+        }
+
+        case 'session.model_change': {
+            const previousModel = trimmedText(data['previousModel']);
+            const newModel = trimmedText(data['newModel']);
+            const previousEffort = trimmedText(data['previousReasoningEffort']);
+            const effort = trimmedText(data['reasoningEffort']);
+            // Most `session.model_change` events restate the current model (24 in
+            // the measured chat, every one a no-op) — only a real switch deserves
+            // a chip.
+            const modelLine = previousModel && newModel && previousModel !== newModel
+                ? `${previousModel} → ${newModel}`
+                : '';
+            const effortLine = previousEffort && effort && previousEffort !== effort
+                ? `reasoning effort ${previousEffort} → ${effort}`
+                : '';
+            if (!modelLine && !effortLine) { return undefined; }
+            return {
+                kind: 'notice',
+                variant: 'other',
+                title: 'Model changed',
+                text: joinFacts([
+                    modelLine,
+                    effortLine || (modelLine && effort ? `reasoning effort ${effort}` : ''),
+                ], '\n'),
+            };
+        }
+
+        case 'subagent.started': {
+            const name = trimmedText(data['agentDisplayName']) ?? trimmedText(data['agentName']);
+            const text = joinFacts([
+                trimmedText(data['agentDescription']),
+                joinFacts([
+                    trimmedText(data['model']),
+                    trimmedText(data['agentType']),
+                    trimmedText(data['executionMode']),
+                ]),
+            ], '\n\n') || 'Delegated to a subagent.';
+            return {
+                kind: 'notice',
+                variant: 'other',
+                title: name ? `Subagent started — ${name}` : 'Subagent started',
+                text,
+            };
+        }
+
+        case 'subagent.completed': {
+            const name = trimmedText(data['agentDisplayName']) ?? trimmedText(data['agentName']);
+            const toolCalls = numberOf(data['totalToolCalls']);
+            const tokens = numberOf(data['totalTokens']);
+            const durationMs = numberOf(data['durationMs']);
+            const text = joinFacts([
+                toolCalls !== undefined ? `${formatCount(toolCalls)} tool calls` : undefined,
+                tokens !== undefined ? `${formatCount(tokens)} tokens` : undefined,
+                durationMs !== undefined ? `in ${formatBlockDuration(durationMs)}` : undefined,
+            ]);
+            if (!text) { return undefined; }
+            return {
+                kind: 'notice',
+                variant: 'other',
+                title: name ? `Subagent finished — ${name}` : 'Subagent finished',
+                text,
+            };
+        }
+
+        default:
+            return undefined;
     }
 }
 
@@ -571,6 +898,8 @@ export function parseCopilotAgentSession(
     const blocksByCallId = new Map<string, MessageBlock[]>();
     /** The assistant message currently receiving tool activity. */
     let currentAssistant: Message | undefined;
+    /** ISO timestamp of the current turn's `assistant.turn_start` (reasoning timing). */
+    let turnStartedAt: string | undefined;
 
     const ensureAssistant = (timestamp: string | undefined): Message => {
         if (currentAssistant) { return currentAssistant; }
@@ -632,6 +961,14 @@ export function parseCopilotAgentSession(
                 }
                 break;
             }
+            case 'assistant.turn_start': {
+                // A turn boundary is not a chat turn: only its timing is kept, so
+                // the reasoning chip of the message that follows can be dated.
+                if (typeof event.timestamp === 'string' && event.timestamp.length > 0) {
+                    turnStartedAt = event.timestamp;
+                }
+                break;
+            }
             case 'user.message': {
                 const content = stripCopilotAgentPreamble(contentToText(data['content']));
                 if (!content) { break; }
@@ -655,18 +992,37 @@ export function parseCopilotAgentSession(
                     : [];
 
                 const blocks: MessageBlock[] = [];
+                // Reasoning is the first thing the model produced in this turn, so
+                // its chip leads: before the prose it introduces and before the
+                // tool calls it decided on. It stays out of `content` — reasoning
+                // is never part of a message's text (the renderer, the Markdown
+                // serializer and the Commands projection all rely on that).
+                const reasoning = extractCopilotAgentReasoning(data);
+                if (reasoning) {
+                    blocks.push(thinkingBlockFromReasoning(reasoning, turnStartedAt, event.timestamp));
+                }
                 if (content) { blocks.push({ kind: 'text', text: content }); }
                 for (const request of requests) {
                     const toolName = typeof request['name'] === 'string' ? request['name'] : '';
                     if (!toolName) { continue; }
-                    const produced = blocksFromInvocation(toolName, request['arguments'], meta['cwd'] || meta['git_root'] || cwd);
+                    const produced = blocksFromInvocation(
+                        toolName,
+                        request['arguments'],
+                        meta['cwd'] || meta['git_root'] || cwd,
+                        {
+                            toolTitle: trimmedText(request['toolTitle']),
+                            intentionSummary: trimmedText(request['intentionSummary']),
+                        }
+                    );
                     blocks.push(...produced);
                     const callId = typeof request['toolCallId'] === 'string' ? request['toolCallId'] : undefined;
                     if (callId) { blocksByCallId.set(callId, produced); }
                 }
 
-                // Tool-only turns carry no text, but they exist and the Commands
-                // view numbers messages by this array — so they are kept.
+                // Tool-only and reasoning-only turns carry no prose, but they exist
+                // and the Commands view numbers messages by this array — so they are
+                // kept. The reasoning-only case is the aborted model: its chip is
+                // the only record of what it had worked out before it stopped.
                 if (blocks.length === 0) { break; }
                 const messageIndex = messages.length;
                 const message: Message = {
@@ -684,7 +1040,12 @@ export function parseCopilotAgentSession(
             case 'tool.execution_start': {
                 const toolName = typeof data['toolName'] === 'string' ? data['toolName'] : '';
                 if (!toolName) { break; }
-                const produced = blocksFromInvocation(toolName, data['arguments'], meta['cwd'] || meta['git_root'] || cwd);
+                const produced = blocksFromInvocation(
+                    toolName,
+                    data['arguments'],
+                    meta['cwd'] || meta['git_root'] || cwd,
+                    { toolTitle: trimmedText(data['toolTitle']) }
+                );
                 const callId = typeof data['toolCallId'] === 'string' ? data['toolCallId'] : undefined;
                 if (callId) {
                     if (blocksByCallId.has(callId)) { break; }
@@ -701,6 +1062,20 @@ export function parseCopilotAgentSession(
                     const output = capOutput(resultToText(data['result']), MAX_OUTPUT_CHARS);
                     applyCompletion(produced, success, output);
                 }
+                break;
+            }
+            case 'abort':
+            case 'session.warning':
+            case 'session.compaction_start':
+            case 'session.compaction_complete':
+            case 'session.model_change':
+            case 'subagent.started':
+            case 'subagent.completed': {
+                // Session breadcrumbs ride the assistant turn in progress (and open
+                // a chip-only message when there is none), so they land in the chat
+                // exactly where they happened.
+                const notice = sessionNotice(event.type, data);
+                if (notice) { appendBlocks([notice], event.timestamp); }
                 break;
             }
             default:

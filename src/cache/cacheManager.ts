@@ -22,6 +22,8 @@ import BetterSqlite3 from 'better-sqlite3';
 import * as path from 'path';
 import * as fs from 'fs';
 import { Session, Message, SessionSource, RemovedTurn, MessageBlock, SessionTruncation } from '../types/index';
+import { mergeActionEvidence, messagesHaveActionEvidence } from '../agents/agentAdmission';
+import { AGENT_EXECUTIONS_SCHEMA_SQL } from '../agents/agentExecutionHistoryStore';
 import type { SessionIndex } from '../index/sessionIndex';
 import { CACHE_SCHEMA_VERSION } from './schemaVersion';
 import { GLOBAL_WORKSPACE_IDS, PATH_SCOPED_SOURCES, filterSessionsByWorkspaceScope } from '../watcher/sessionScopeFilter';
@@ -86,6 +88,11 @@ export interface DbSessionRow {
      * complete transcript and for every row written before v8.
      */
     truncated: string | null;
+    /**
+     * 1 when the chat performed at least one action (schema v12). `NULL` for
+     * rows written before v12 — the `parse_version` bump re-parses them once.
+     */
+    has_action_block: number | null;
 }
 
 export interface DbMessageRow {
@@ -206,6 +213,14 @@ export interface ICacheManager {
     getWorkspaceAliases(): WorkspaceAlias[];
 
     searchFts(query: string, limit?: number): FtsResult[];
+    /**
+     * The open connection.
+     *
+     * Exposed so **additive stores share this handle instead of opening a second
+     * connection to the same file** (Agent Observatory history, §5.2); the cache
+     * manager still owns its lifetime. `null` when the cache is closed/disabled.
+     */
+    readonly database: BetterSqlite3.Database | null;
     addTag(sessionId: string, label: string): void;
     removeTag(sessionId: string, label: string): void;
     clearTags(sessionId: string): void;
@@ -294,6 +309,11 @@ export class CacheManager implements ICacheManager {
 
     get dbPath(): string {
         return this._dbPath;
+    }
+
+    /** The open connection (see `ICacheManager.database`). */
+    get database(): BetterSqlite3.Database | null {
+        return this.db;
     }
 
     get skippedParseVersions(): readonly (number | null)[] {
@@ -438,6 +458,17 @@ export class CacheManager implements ICacheManager {
                 // Column already added by a concurrent IDE sharing the cache — safe to ignore.
             }
         }
+
+        // Schema v12 — the Agent Observatory's admission evidence (§3.7). A
+        // pre-v12 row keeps `NULL`, which reads as "no evidence" until the
+        // `parse_version` bump re-parses the chat once and fills it.
+        if (!sessionColumns.some((column) => column.name === 'has_action_block')) {
+            try {
+                this.db.exec('ALTER TABLE sessions ADD COLUMN has_action_block INTEGER');
+            } catch {
+                // Column already added by a concurrent IDE sharing the cache — safe to ignore.
+            }
+        }
     }
 
     private _prepareStatements(): void {
@@ -448,11 +479,11 @@ export class CacheManager implements ICacheManager {
                 INSERT INTO sessions (id, source, workspace_id, workspace_path, title, model,
                     file_path, file_size_bytes, created_at, updated_at, parse_errors, source_notes,
                     is_compacted, compaction_summary, sub_source, archived, user_archived, parse_version,
-                    truncated)
+                    truncated, has_action_block)
                 VALUES (@id, @source, @workspaceId, @workspacePath, @title, @model,
                     @filePath, @fileSizeBytes, @createdAt, @updatedAt, @parseErrors, @sourceNotes,
                     @isCompacted, @compactionSummary, @subSource, @archived, @userArchived, @parseVersion,
-                    @truncated)
+                    @truncated, @hasActionBlock)
                 ON CONFLICT(id) DO UPDATE SET
                     source = excluded.source,
                     workspace_id = excluded.workspace_id,
@@ -471,7 +502,8 @@ export class CacheManager implements ICacheManager {
                     archived = excluded.archived,
                     user_archived = excluded.user_archived,
                     parse_version = excluded.parse_version,
-                    truncated = excluded.truncated
+                    truncated = excluded.truncated,
+                    has_action_block = excluded.has_action_block
             `),
 
             upsertMessage: this.db.prepare(`
@@ -743,7 +775,12 @@ export class CacheManager implements ICacheManager {
             this._upsertSessionRaw(s);
         });
 
-        transaction(session);
+        // `immediate` (BEGIN IMMEDIATE) takes the write lock up front. A deferred
+        // BEGIN acquires it on the first write instead, and in WAL mode a lock
+        // *upgrade* can fail with SQLITE_BUSY_SNAPSHOT, which `busy_timeout` does
+        // not retry. See the class comment on `_dbPath`/`open()` for the
+        // multi-window contention this is defending against.
+        transaction.immediate(session);
     }
 
     /**
@@ -761,7 +798,10 @@ export class CacheManager implements ICacheManager {
             }
         });
 
-        transaction(sessions);
+        // See `upsertSession` — the caller (the live watcher) shares this DB with
+        // every other Chat Wizard window, so take the write lock before doing any
+        // work inside the transaction.
+        transaction.immediate(sessions);
     }
 
     /**
@@ -781,7 +821,7 @@ export class CacheManager implements ICacheManager {
             this.stmt!.deleteSession.run(id);
         });
 
-        transaction(sessionId);
+        transaction.immediate(sessionId);
     }
 
     // ── Feature 51 — removed turns ───────────────────────────────────────────
@@ -815,7 +855,7 @@ export class CacheManager implements ICacheManager {
             this.stmt!.deleteFtsForMessage.run(sessionId, message.id);
             this.stmt!.deleteCodeBlocksForMessage.run(sessionId, message.id);
         });
-        transaction();
+        transaction.immediate();
 
         return {
             messageId: message.id,
@@ -1173,11 +1213,20 @@ export class CacheManager implements ICacheManager {
 
     /**
      * Close the database connection.
+     *
+     * The WAL is flushed into the main file so the cache stays portable (a copied
+     * `chatwizard-cache.db` is complete on its own). `TRUNCATE` waits for every
+     * reader to drain **while holding the write lock**, and this file is shared
+     * with every other Chat Wizard window and IDE — an unbounded wait here is
+     * what starved the other writers. The wait is therefore capped: past the
+     * budget the checkpoint reports busy and the remaining frames are recovered
+     * on the next open.
      */
     close(): void {
         if (this.db) {
             try {
                 // Flush WAL to main file for portability
+                this.db.pragma('busy_timeout = 250');
                 this.db.pragma('wal_checkpoint(TRUNCATE)');
             } catch { /* ignore */ }
             this.db.close();
@@ -1279,6 +1328,12 @@ export class CacheManager implements ICacheManager {
             // A capped transcript survives a restart as a capped transcript
             // (schema v8): the ✂ badge and the reader banner are driven by it.
             truncated: session.truncated ? JSON.stringify(session.truncated) : null,
+            // Admission evidence (schema v12). Monotonic: a row that was already
+            // stamped 1 is never demoted by a re-parse that lost its blocks.
+            hasActionBlock: mergeActionEvidence(
+                session.hasActionBlock,
+                messagesHaveActionEvidence(session.messages)
+            ) ? 1 : 0,
         };
     }
 
@@ -1300,6 +1355,12 @@ export class CacheManager implements ICacheManager {
                 limit,
                 kept: parsed.kept,
                 ...(typeof parsed.totalBytes === 'number' ? { totalBytes: parsed.totalBytes } : {}),
+                // The capped file's own name (a Cline session's `filePath` is its
+                // directory), so the ✂ tooltip and the reader banner still name
+                // the right file after a restart.
+                ...(typeof parsed.fileName === 'string' && parsed.fileName
+                    ? { fileName: parsed.fileName }
+                    : {}),
             };
         } catch {
             return undefined;
@@ -1383,6 +1444,7 @@ export class CacheManager implements ICacheManager {
             archived: row.archived === 1 || undefined,
             userArchived: row.user_archived === 1 || undefined,
             truncated: this._parseTruncation(row.truncated ?? null),
+            hasActionBlock: row.has_action_block === 1 || undefined,
         };
     }
 }
@@ -1412,7 +1474,10 @@ CREATE TABLE IF NOT EXISTS sessions (
     parse_version INTEGER,
     -- Schema v8 — set when the parser stopped at its read budget, so the chat
     -- holds only the head of the transcript (JSON SessionTruncation).
-    truncated     TEXT
+    truncated     TEXT,
+    -- Schema v12 — 1 when the chat performed at least one action (tool call,
+    -- command, file edit, planner step). Agent admission evidence (§3.7).
+    has_action_block INTEGER
 );
 
 CREATE TABLE IF NOT EXISTS messages (
@@ -1513,4 +1578,10 @@ CREATE INDEX IF NOT EXISTS idx_messages_session_id   ON messages(session_id, mes
 CREATE INDEX IF NOT EXISTS idx_code_blocks_session   ON code_blocks(session_id);
 CREATE INDEX IF NOT EXISTS idx_tags_session          ON tags(session_id);
 CREATE INDEX IF NOT EXISTS idx_removed_turns_session ON removed_turns(session_id);
+
+-- Schema v13 — Agent Observatory execution history. The DDL lives in
+-- src/agents/agentExecutionHistoryStore.ts so the store and this migration path
+-- can never drift apart. The statement is additive: an existing cache keeps
+-- every other table as-is.
+${AGENT_EXECUTIONS_SCHEMA_SQL}
 `;

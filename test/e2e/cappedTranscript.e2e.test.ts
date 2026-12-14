@@ -137,7 +137,8 @@ suite('Capped Copilot agent transcript — end to end', () => {
         assert.strictEqual(summary!.hasParseErrors, undefined);
 
         const item = new SessionTreeItem(summary!);
-        assert.strictEqual((item.iconPath as vscode.ThemeIcon).id, 'cut');
+        // The ✂ is the decoration badge; the row icon stays the chat's source.
+        assert.strictEqual((item.iconPath as vscode.ThemeIcon).id, 'github');
         assert.strictEqual(item.resourceUri?.scheme, TRUNCATED_SESSION_SCHEME);
 
         const decoration = new SessionParseWarningDecorationProvider()
@@ -154,10 +155,10 @@ suite('Capped Copilot agent transcript — end to end', () => {
         assert.deepStrictEqual(restoredIndex.get(SESSION_ID)?.truncated, capped.truncated);
     });
 
-    test('the reader can re-read the whole transcript, and the badge goes away', () => {
+    test('the reader can re-read the whole transcript, and the badge goes away', async () => {
         assert.strictEqual(canReparseInFull(capped), true);
 
-        const complete = reparseSessionInFull(capped);
+        const complete = await reparseSessionInFull(capped);
         assert.ok(complete, 'the transcript must be re-readable in full');
         assert.strictEqual(complete!.truncated, undefined);
         assert.ok(complete!.messages.some(m => m.content === LATE_TURN),
@@ -196,7 +197,7 @@ suite('Capped Copilot agent transcript — end to end', () => {
         let reparseCount = 0;
         (SessionWebviewPanel as any)._reparseFull = async (session: Session) => {
             reparseCount++;
-            const complete = reparseSessionInFull(session);
+            const complete = await reparseSessionInFull(session);
             if (complete) { index.upsert(complete); }
             return complete;
         };

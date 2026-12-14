@@ -8,7 +8,12 @@
     "strict": true,
     "esModuleInterop": true,
     "skipLibCheck": true,
-    "sourceMap": true
+    "sourceMap": true,
+    // Rebuilds only what changed. `npm test` compiles before every run, so a
+    // full 20s `tsc` was being paid on each edit-test cycle; with a buildinfo
+    // file the second and later compiles are ~3s.
+    "incremental": true,
+    "tsBuildInfoFile": "./out/tsconfig.tsbuildinfo"
   },
   "include": ["src", "test"],
   "exclude": ["node_modules", ".vscode-test"]

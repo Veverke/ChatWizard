@@ -201,94 +201,10 @@
         "icon": "$(settings-gear)"
       },
       {
-        "command": "chatwizard.sortByDate",
-        "title": "Sort by Date",
+        "command": "chatwizard.sortSessions",
+        "title": "Sort Sessions…",
         "category": "Chat Wizard",
-        "icon": "$(calendar)"
-      },
-      {
-        "command": "chatwizard.sortByDate.asc",
-        "title": "Sort by Date ↑",
-        "category": "Chat Wizard",
-        "icon": "$(arrow-up)"
-      },
-      {
-        "command": "chatwizard.sortByDate.desc",
-        "title": "Sort by Date ↓",
-        "category": "Chat Wizard",
-        "icon": "$(arrow-down)"
-      },
-      {
-        "command": "chatwizard.sortByWorkspace",
-        "title": "Sort by Workspace",
-        "category": "Chat Wizard",
-        "icon": "$(folder)"
-      },
-      {
-        "command": "chatwizard.sortByWorkspace.asc",
-        "title": "Sort by Workspace ↑",
-        "category": "Chat Wizard",
-        "icon": "$(arrow-up)"
-      },
-      {
-        "command": "chatwizard.sortByWorkspace.desc",
-        "title": "Sort by Workspace ↓",
-        "category": "Chat Wizard",
-        "icon": "$(arrow-down)"
-      },
-      {
-        "command": "chatwizard.sortByLength",
-        "title": "Sort by Length",
-        "category": "Chat Wizard",
-        "icon": "$(list-ordered)"
-      },
-      {
-        "command": "chatwizard.sortByLength.asc",
-        "title": "Sort by Length ↑",
-        "category": "Chat Wizard",
-        "icon": "$(arrow-up)"
-      },
-      {
-        "command": "chatwizard.sortByLength.desc",
-        "title": "Sort by Length ↓",
-        "category": "Chat Wizard",
-        "icon": "$(arrow-down)"
-      },
-      {
-        "command": "chatwizard.sortByTitle",
-        "title": "Sort Alphabetically",
-        "category": "Chat Wizard",
-        "icon": "$(case-sensitive)"
-      },
-      {
-        "command": "chatwizard.sortByTitle.asc",
-        "title": "Sort Alphabetically ↑",
-        "category": "Chat Wizard",
-        "icon": "$(arrow-up)"
-      },
-      {
-        "command": "chatwizard.sortByTitle.desc",
-        "title": "Sort Alphabetically ↓",
-        "category": "Chat Wizard",
-        "icon": "$(arrow-down)"
-      },
-      {
-        "command": "chatwizard.sortByModel",
-        "title": "Sort by Model",
-        "category": "Chat Wizard",
-        "icon": "$(symbol-event)"
-      },
-      {
-        "command": "chatwizard.sortByModel.asc",
-        "title": "Sort by Model ↑",
-        "category": "Chat Wizard",
-        "icon": "$(arrow-up)"
-      },
-      {
-        "command": "chatwizard.sortByModel.desc",
-        "title": "Sort by Model ↓",
-        "category": "Chat Wizard",
-        "icon": "$(arrow-down)"
+        "icon": "$(sort-precedence)"
       },
       {
         "command": "chatwizard.pinSession",
@@ -430,6 +346,18 @@
         "title": "Show Timeline",
         "category": "Chat Wizard",
         "icon": "$(history)"
+      },
+      {
+        "command": "chatwizard.openWorkspace",
+        "title": "Open Workspace",
+        "category": "Chat Wizard",
+        "icon": "$(layout)"
+      },
+      {
+        "command": "chatwizard.showAgentDashboard",
+        "title": "Show Agent Dashboard",
+        "category": "Chat Wizard",
+        "icon": "$(window)"
       },
       {
         "command": "chatwizard.focusSessionTree",
@@ -1036,6 +964,11 @@
       ],
       "view/title": [
         {
+          "command": "chatwizard.openWorkspace",
+          "when": "view == chatwizardSessions",
+          "group": "navigation@0"
+        },
+        {
           "command": "chatwizard.logs.refreshAll",
           "when": "view == chatwizardCommands",
           "group": "navigation@0"
@@ -1066,11 +999,6 @@
           "group": "navigation@0"
         },
         {
-          "command": "chatwizard.configureSortOrder",
-          "when": "view == chatwizardSessions",
-          "group": "navigation@0"
-        },
-        {
           "command": "chatwizard.groupSessions",
           "when": "view == chatwizardSessions",
           "group": "navigation@0"
@@ -1086,79 +1014,9 @@
           "group": "navigation@1"
         },
         {
-          "command": "chatwizard.sortByDate",
-          "when": "view == chatwizardSessions && chatwizard.sortKey != 'date'",
+          "command": "chatwizard.sortSessions",
+          "when": "view == chatwizardSessions",
           "group": "navigation@1"
-        },
-        {
-          "command": "chatwizard.sortByDate.asc",
-          "when": "view == chatwizardSessions && chatwizard.sortKey == 'date' && chatwizard.sortDir == 'asc'",
-          "group": "navigation@1"
-        },
-        {
-          "command": "chatwizard.sortByDate.desc",
-          "when": "view == chatwizardSessions && chatwizard.sortKey == 'date' && chatwizard.sortDir == 'desc'",
-          "group": "navigation@1"
-        },
-        {
-          "command": "chatwizard.sortByWorkspace",
-          "when": "view == chatwizardSessions && chatwizard.sortKey != 'workspace'",
-          "group": "navigation@2"
-        },
-        {
-          "command": "chatwizard.sortByWorkspace.asc",
-          "when": "view == chatwizardSessions && chatwizard.sortKey == 'workspace' && chatwizard.sortDir == 'asc'",
-          "group": "navigation@2"
-        },
-        {
-          "command": "chatwizard.sortByWorkspace.desc",
-          "when": "view == chatwizardSessions && chatwizard.sortKey == 'workspace' && chatwizard.sortDir == 'desc'",
-          "group": "navigation@2"
-        },
-        {
-          "command": "chatwizard.sortByLength",
-          "when": "view == chatwizardSessions && chatwizard.sortKey != 'length'",
-          "group": "navigation@3"
-        },
-        {
-          "command": "chatwizard.sortByLength.asc",
-          "when": "view == chatwizardSessions && chatwizard.sortKey == 'length' && chatwizard.sortDir == 'asc'",
-          "group": "navigation@3"
-        },
-        {
-          "command": "chatwizard.sortByLength.desc",
-          "when": "view == chatwizardSessions && chatwizard.sortKey == 'length' && chatwizard.sortDir == 'desc'",
-          "group": "navigation@3"
-        },
-        {
-          "command": "chatwizard.sortByTitle",
-          "when": "view == chatwizardSessions && chatwizard.sortKey != 'title'",
-          "group": "navigation@4"
-        },
-        {
-          "command": "chatwizard.sortByTitle.asc",
-          "when": "view == chatwizardSessions && chatwizard.sortKey == 'title' && chatwizard.sortDir == 'asc'",
-          "group": "navigation@4"
-        },
-        {
-          "command": "chatwizard.sortByTitle.desc",
-          "when": "view == chatwizardSessions && chatwizard.sortKey == 'title' && chatwizard.sortDir == 'desc'",
-          "group": "navigation@4"
-        },
-        {
-          "command": "chatwizard.sortByModel",
-          "when": "view == chatwizardSessions && chatwizard.sortKey != 'model'",
-          "group": "navigation@5"
-        },
-        {
-          "command": "chatwizard.sortByModel.asc",
-          "when": "view == chatwizardSessions && chatwizard.sortKey == 'model' && chatwizard.sortDir == 'asc'",
-          "group": "navigation@5"
-        },
-        {
-          "command": "chatwizard.sortByModel.desc",
-          "when": "view == chatwizardSessions && chatwizard.sortKey == 'model' && chatwizard.sortDir == 'desc'",
-          "group": "navigation@5"
         },
         {
           "command": "chatwizard.exportAll",
@@ -1556,63 +1414,7 @@
           "when": "false"
         },
         {
-          "command": "chatwizard.sortByDate",
-          "when": "false"
-        },
-        {
-          "command": "chatwizard.sortByDate.asc",
-          "when": "false"
-        },
-        {
-          "command": "chatwizard.sortByDate.desc",
-          "when": "false"
-        },
-        {
-          "command": "chatwizard.sortByWorkspace",
-          "when": "false"
-        },
-        {
-          "command": "chatwizard.sortByWorkspace.asc",
-          "when": "false"
-        },
-        {
-          "command": "chatwizard.sortByWorkspace.desc",
-          "when": "false"
-        },
-        {
-          "command": "chatwizard.sortByLength",
-          "when": "false"
-        },
-        {
-          "command": "chatwizard.sortByLength.asc",
-          "when": "false"
-        },
-        {
-          "command": "chatwizard.sortByLength.desc",
-          "when": "false"
-        },
-        {
-          "command": "chatwizard.sortByTitle",
-          "when": "false"
-        },
-        {
-          "command": "chatwizard.sortByTitle.asc",
-          "when": "false"
-        },
-        {
-          "command": "chatwizard.sortByTitle.desc",
-          "when": "false"
-        },
-        {
-          "command": "chatwizard.sortByModel",
-          "when": "false"
-        },
-        {
-          "command": "chatwizard.sortByModel.asc",
-          "when": "false"
-        },
-        {
-          "command": "chatwizard.sortByModel.desc",
+          "command": "chatwizard.sortSessions",
           "when": "false"
         },
         {
@@ -2470,6 +2272,77 @@
             "description": "Show a CodeLens at the top of files that were referenced in ChatWizard sessions (Feature 10: File History)."
           }
         }
+      },
+      {
+        "title": "Chat Wizard: Agent Observatory",
+        "properties": {
+          "chatwizard.agents.enabled": {
+            "type": "boolean",
+            "default": true,
+            "description": "Master switch for the Agent Observatory. When disabled, live derivation stops (the dashboard reports that the feature is off) and no execution history is written."
+          },
+          "chatwizard.agents.activityWindowMinutes": {
+            "type": "integer",
+            "default": 120,
+            "minimum": 1,
+            "description": "How far back agent activity counts as a live execution, in minutes. The window is measured on the newest recorded activity — not the session's age — so a long-running agent stays visible."
+          },
+          "chatwizard.agents.stuckAfterMinutes": {
+            "type": "integer",
+            "default": 10,
+            "minimum": 1,
+            "description": "An agent with work in flight and no new activity for longer than this (minutes) is reported as stuck. An idle agent with nothing open is never reported as stuck."
+          },
+          "chatwizard.agents.demo.enabled": {
+            "type": "boolean",
+            "default": false,
+            "description": "Adds a deterministic demo source with synthetic live and completed executions (every card is labelled DEMO). Useful for testing the dashboard's density and the Completed view on a machine with little history. Demo executions are never written to execution history."
+          },
+          "chatwizard.agents.demo.liveCount": {
+            "type": "integer",
+            "default": 27,
+            "minimum": 0,
+            "maximum": 500,
+            "description": "How many synthetic live executions the demo source produces (layout and density testing)."
+          },
+          "chatwizard.agents.demo.completedCount": {
+            "type": "integer",
+            "default": 12,
+            "minimum": 0,
+            "maximum": 500,
+            "description": "How many synthetic completed executions the demo source produces, covering every outcome (succeeded, partial, failed, unknown)."
+          },
+          "chatwizard.agents.history.maxExecutions": {
+            "type": "integer",
+            "default": 5000,
+            "minimum": 0,
+            "description": "Maximum number of completed agent executions kept in the durable execution history. When the cap is exceeded the oldest rows (by end time) are pruned first. 0 keeps no history; the Live view is unaffected."
+          },
+          "chatwizard.agents.history.retentionDays": {
+            "type": "integer",
+            "default": 0,
+            "minimum": 0,
+            "description": "Optional age cap for completed agent executions, in days. Rows that ended longer ago than this are pruned on startup and whenever the execution cap is enforced. 0 disables the age cap."
+          }
+        }
+      },
+      {
+        "title": "Chat Wizard: Workspace",
+        "properties": {
+          "chatwizard.workspace.defaultSection": {
+            "type": "string",
+            "enum": [
+              "agents",
+              "chats"
+            ],
+            "enumDescriptions": [
+              "Open the workspace on the Agents section (Live by default).",
+              "Open the workspace on the Chats section (Sessions by default)."
+            ],
+            "default": "agents",
+            "description": "Top-level section the Chat Wizard workspace opens on when no saved route exists. Also the fallback when a stored route is no longer valid."
+          }
+        }
       }
     ]
   },
@@ -2483,8 +2356,18 @@
     "pretest": "npm run lint && npm run build",
     "lint": "eslint \"src/**/*.ts\"",
     "test": "vscode-test",
+    "pretest:fast": "npm run compile && node test/copy-fixtures.mjs && npm run rebuild:native",
+    "test:fast": "node scripts/fast-tests.mjs",
+    "test:changed": "node scripts/fast-tests.mjs --changed",
+    "test:one": "node scripts/fast-tests.mjs --serial --",
+    "test:fast:list": "node scripts/fast-tests.mjs --list",
+    "pretest:host": "npm run build",
+    "test:host": "node scripts/host-tests.mjs",
+    "test:host:one": "node scripts/host-tests.mjs --file",
+    "test:host:shards": "node scripts/host-tests.mjs --shards 3",
+    "test:all": "npm run test:fast && npm run test:host",
     "pretest:integration": "npm run build",
-    "test:integration": "vscode-test --files \"out/test/e2e/integration/**/*.test.js\"",
+    "test:integration": "vscode-test --label host",
     "rebuild:native": "node scripts/rebuild-native.js",
     "bundle": "esbuild src/extension.ts --bundle --platform=node --external:vscode --external:better-sqlite3 --external:sql.js --external:@xenova/transformers --outfile=dist/extension.js && esbuild src/search/embeddingWorker.ts --bundle --platform=node --external:@xenova/transformers --outfile=dist/embeddingWorker.js",
     "bundle:watch": "esbuild src/extension.ts --bundle --platform=node --external:vscode --external:better-sqlite3 --external:sql.js --external:@xenova/transformers --outfile=dist/extension.js --sourcemap --watch & esbuild src/search/embeddingWorker.ts --bundle --platform=node --external:@xenova/transformers --outfile=dist/embeddingWorker.js --sourcemap --watch",

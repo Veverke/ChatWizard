@@ -351,13 +351,21 @@ suite('SessionWebviewPanel – Load all messages UI wiring', () => {
             html.includes("loadAllBtn.style.display = (_hasMore || !!_truncation) ? 'inline-block' : 'none';"),
             'the button visibility must consider the cap, not only the loaded window'
         );
-        assert.ok(html.includes('Load full transcript'), 'the label says what it will do');
+        // One name, every chat: the label must NOT be swapped for a different
+        // wording when the transcript is capped.
+        const at = html.indexOf('function updateLoadAllButton(');
+        assert.ok(at > -1, 'updateLoadAllButton is present');
+        const body = html.slice(at, at + 900);
+        assert.ok(/loadAllLbl\.textContent = _loadingAll/.test(body), 'the label is set from the load state');
+        assert.ok(/'Load all messages'/.test(body), 'the settled label reads "Load all messages"');
+        assert.ok(!/'Load full transcript'/.test(body), 'the renamed label is gone');
     });
 
     test('a capped chat shows a partial-transcript banner that can load the rest', () => {
         assert.ok(html.includes('truncation-banner'), 'banner styling is present');
         assert.ok(html.includes('Partial transcript'), 'banner wording is present');
-        assert.ok(html.includes('Load the full transcript'), 'banner carries the action');
+        assert.ok(/Press <em>Load all messages<\/em>/.test(html),
+            'the banner points at the button by its real name');
         assert.ok(!/Partial transcript[\s\S]{0,400}Parse errors/.test(html), 'the two banners stay distinct');
     });
 

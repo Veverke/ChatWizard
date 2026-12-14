@@ -7,8 +7,10 @@
  * across runs to identify tests whose outcome changes without any code change.
  *
  * Usage:
- *   node scripts/detect-flaky.mjs          # 5 runs
- *   node scripts/detect-flaky.mjs --runs 3 # custom run count
+ *   node scripts/detect-flaky.mjs            # 5 runs of the fast tier (default)
+ *   node scripts/detect-flaky.mjs --runs 3   # custom run count
+ *   node scripts/detect-flaky.mjs --suite full
+ *                                            # repeat the full `npm test` instead
  *
  * Output:
  *   Prints a report of flaky tests (those that changed pass/fail status).
@@ -34,11 +36,23 @@ const ROOT = path.join(__dirname, '..');
 const args = process.argv.slice(2);
 const runsIdx = args.indexOf('--runs');
 const RUNS = runsIdx !== -1 ? parseInt(args[runsIdx + 1], 10) : 5;
+const suiteIdx = args.indexOf('--suite');
+const SUITE = suiteIdx !== -1 ? args[suiteIdx + 1] : 'fast';
 
 if (isNaN(RUNS) || RUNS < 2) {
     console.error('--runs must be a number ≥ 2');
     process.exit(1);
 }
+
+if (SUITE !== 'fast' && SUITE !== 'full') {
+    console.error('--suite must be "fast" (node tier) or "full" (npm test)');
+    process.exit(1);
+}
+
+/** One pass of the suite being repeated. */
+const SUITE_COMMAND = SUITE === 'full'
+    ? 'npm test 2>&1'
+    : 'node scripts/fast-tests.mjs --serial 2>&1';
 
 // ── Run test suite N times ────────────────────────────────────────────────────
 
@@ -55,7 +69,11 @@ for (let i = 1; i <= RUNS; i++) {
     try {
         // vscode-test doesn't support --reporter directly; use npm test and capture output.
         // We parse the text output to extract pass/fail information.
-        const output = execSync('npm test 2>&1', {
+        //
+        // Default to the fast tier (everything that needs no extension host): the
+        // point of N repeated runs is the *N*, so each run has to be cheap. Pass
+        // `--suite full` to repeat the coverage-equivalent `npm test` instead.
+        const output = execSync(SUITE_COMMAND, {
             cwd: ROOT,
             encoding: 'utf-8',
             timeout: 300_000, // 5 minutes per run

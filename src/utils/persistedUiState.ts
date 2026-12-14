@@ -6,6 +6,7 @@ import * as vscode from 'vscode';
 import { SortStack } from '../views/sessionTreeProvider';
 import { GroupMode } from '../views/sessionTreeProvider';
 import { CbGroupMode } from '../views/codeBlockTreeProvider';
+import type { PersistedWorkspaceState } from '../workspace/types';
 
 export interface PersistedUiState {
     sortStack: SortStack;
@@ -63,4 +64,34 @@ export function loadUiState(context: vscode.ExtensionContext): PersistedUiState 
  */
 export function saveUiState(context: vscode.ExtensionContext, state: PersistedUiState): void {
     void context.globalState.update(STORAGE_KEY, JSON.stringify(state));
+}
+
+// ── Unified workspace route (R36) ───────────────────────────────────────────
+//
+// Stored beside the session view state, not inside it: the workspace panel
+// writes on every navigation, and rewriting the session view state from the
+// panel would risk clobbering a tree action that happened in between. The
+// payload is exactly `{ route, groups }`; whether it is still valid is decided
+// by `deserializeWorkspaceState` (pure), not here.
+
+const WORKSPACE_STORAGE_KEY = 'chatwizard.workspaceState';
+
+/** Load the persisted workspace route/expansion; `undefined` when nothing was stored. */
+export function loadWorkspaceState(context: vscode.ExtensionContext): PersistedWorkspaceState | undefined {
+    try {
+        const raw = context.globalState.get<PersistedWorkspaceState>(WORKSPACE_STORAGE_KEY);
+        return raw && typeof raw === 'object' ? raw : undefined;
+    } catch {
+        // A corrupt global state must never stop the workspace from opening.
+        return undefined;
+    }
+}
+
+/** Persist the workspace route/expansion. One write per navigation (§5.4, R36). */
+export function saveWorkspaceState(context: vscode.ExtensionContext, state: PersistedWorkspaceState): void {
+    try {
+        void context.globalState.update(WORKSPACE_STORAGE_KEY, state);
+    } catch {
+        // Persistence is best effort; the in-memory route stays correct.
+    }
 }

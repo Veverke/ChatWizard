@@ -12,7 +12,7 @@ import * as os from 'os';
 import * as path from 'path';
 
 import { SessionIndex } from '../../../src/index/sessionIndex';
-import { SessionTreeProvider, SessionTreeItem, DateGroupTreeItem, LoadMoreTreeItem, ContextGroupTreeItem } from '../../../src/views/sessionTreeProvider';
+import { SessionTreeProvider, SessionTreeItem, DateGroupTreeItem, LoadMoreTreeItem, ContextGroupTreeItem, getDateBucket } from '../../../src/views/sessionTreeProvider';
 import { SidecarMetadataStore } from '../../../src/index/sidecarMetadataStore';
 import { parseCopilotSession } from '../../../src/parsers/copilot';
 import { parseClaudeSession } from '../../../src/parsers/claude';
@@ -49,6 +49,11 @@ function makeSession(overrides: Partial<Session> & { id: string }): Session {
         createdAt:  rest.createdAt  ?? '2026-01-01T00:00:00.000Z',
         updatedAt:  rest.updatedAt  ?? '2026-01-01T00:00:00.000Z',
         model:      rest.model,
+        // Everything else the caller passed (`archived`, `gitContext`, …).
+        // Without this spread the overrides were silently dropped, so the
+        // "archived session" cases below asserted on a session that was never
+        // archived — and failed whatever the view did.
+        ...rest,
     };
 }
 
@@ -188,41 +193,49 @@ suite('Sessions Tree View', function () {
 
     test('15b — sessions within a date group are sorted by updatedAt descending', async () => {
         const index = new SessionIndex();
-        // Both sessions land in the same "This Week" bucket (current date is 2026-07-22)
-        index.upsert(makeSession({ id: 'sg-older', updatedAt: '2026-07-20T10:00:00.000Z', title: 'Older this week' }));
-        index.upsert(makeSession({ id: 'sg-newer', updatedAt: '2026-07-21T15:00:00.000Z', title: 'Newer this week' }));
+        // Both sessions land in the same (current) bucket. The timestamps are
+        // relative on purpose: they used to be a hard-coded July-2026 week, so
+        // the test started failing the day that week stopped being "This Week".
+        const newer = new Date(Date.now() - 60 * 60_000).toISOString();
+        const older = new Date(Date.now() - 2 * 60 * 60_000).toISOString();
+        index.upsert(makeSession({ id: 'sg-older', updatedAt: older, title: 'Older this week' }));
+        index.upsert(makeSession({ id: 'sg-newer', updatedAt: newer, title: 'Newer this week' }));
 
         const provider = new SessionTreeProvider(index);
         provider.setGroupMode('date');
 
         const root = await provider.getChildren(undefined);
-        const thisWeekGroup = root.find(n => n instanceof DateGroupTreeItem && n.bucketLabel === 'This Week') as DateGroupTreeItem | undefined;
-        assert.ok(thisWeekGroup, 'expected a "This Week" group');
+        const bucket = getDateBucket(newer);
+        const thisWeekGroup = root.find(n => n instanceof DateGroupTreeItem && n.bucketLabel === bucket) as DateGroupTreeItem | undefined;
+        assert.ok(thisWeekGroup, `expected a "${bucket}" group`);
 
         const children = await provider.getChildren(thisWeekGroup!);
         const items = children.filter(n => n instanceof SessionTreeItem) as SessionTreeItem[];
-        assert.strictEqual(items.length, 2, 'expected 2 sessions in This Week');
+        assert.strictEqual(items.length, 2, 'expected 2 sessions in the bucket');
         assert.strictEqual(items[0].summary.id, 'sg-newer', 'newer session should appear first');
         assert.strictEqual(items[1].summary.id, 'sg-older', 'older session should appear second');
     });
 
     test('15c — pinned sessions float to top within date group, then sorted by date', async () => {
         const index = new SessionIndex();
-        // Both land in "This Week" — pin the older one
-        index.upsert(makeSession({ id: 'sg-pinned-older', updatedAt: '2026-07-20T08:00:00.000Z', title: 'Pinned older' }));
-        index.upsert(makeSession({ id: 'sg-unpinned-newer', updatedAt: '2026-07-21T12:00:00.000Z', title: 'Unpinned newer' }));
+        // Both land in the same (current) bucket — pin the older one.
+        const newer = new Date(Date.now() - 60 * 60_000).toISOString();
+        const older = new Date(Date.now() - 2 * 60 * 60_000).toISOString();
+        index.upsert(makeSession({ id: 'sg-pinned-older', updatedAt: older, title: 'Pinned older' }));
+        index.upsert(makeSession({ id: 'sg-unpinned-newer', updatedAt: newer, title: 'Unpinned newer' }));
 
         const provider = new SessionTreeProvider(index);
         provider.setGroupMode('date');
         provider.pin('sg-pinned-older');
 
         const root = await provider.getChildren(undefined);
-        const thisWeekGroup = root.find(n => n instanceof DateGroupTreeItem && n.bucketLabel === 'This Week') as DateGroupTreeItem | undefined;
-        assert.ok(thisWeekGroup, 'expected a "This Week" group');
+        const bucket = getDateBucket(newer);
+        const thisWeekGroup = root.find(n => n instanceof DateGroupTreeItem && n.bucketLabel === bucket) as DateGroupTreeItem | undefined;
+        assert.ok(thisWeekGroup, `expected a "${bucket}" group`);
 
         const children = await provider.getChildren(thisWeekGroup!);
         const items = children.filter(n => n instanceof SessionTreeItem) as SessionTreeItem[];
-        assert.strictEqual(items.length, 2, 'expected 2 sessions in This Week');
+        assert.strictEqual(items.length, 2, 'expected 2 sessions in the bucket');
         assert.strictEqual(items[0].summary.id, 'sg-pinned-older', 'pinned session should be first even if older');
         assert.ok(items[0].pinned, 'first item should be pinned');
         assert.strictEqual(items[1].summary.id, 'sg-unpinned-newer', 'unpinned session should be second');
@@ -439,7 +452,7 @@ suite('Sessions Tree View', function () {
 
     // ── Archived session display ─────────────────────────────────────────
 
-    test('20a — archived session shows "· archived" suffix in description', async () => {
+    test('20a — archived session says so in its description', async () => {
         const index = new SessionIndex();
         index.upsert(makeSession({ id: 'arch-tree-1', archived: true, title: 'Archived Session' }));
 
@@ -448,13 +461,16 @@ suite('Sessions Tree View', function () {
         const items = await collectSessionItems(provider);
         const item = items.find(i => i.summary.id === 'arch-tree-1');
         assert.ok(item !== undefined, 'archived session should appear in the tree');
+        // The row prefixes `📦 archived (auto)` / `🧊 archived (by you)` — the
+        // assertion used to look for a "· archived" suffix that the prefix
+        // replaced, so it could never pass.
         assert.ok(
-            typeof item!.description === 'string' && item!.description.includes('· archived'),
-            `Expected description to contain "· archived", got: "${item!.description}"`
+            typeof item!.description === 'string' && /archived \(auto\)/.test(item!.description),
+            `Expected the description to mark the archive, got: "${item!.description}"`
         );
     });
 
-    test('20b — non-archived session does NOT show "· archived" in description', async () => {
+    test('20b — non-archived session does NOT mention an archive in its description', async () => {
         const index = new SessionIndex();
         index.upsert(makeSession({ id: 'live-tree-1', title: 'Live Session' }));
 
@@ -464,8 +480,8 @@ suite('Sessions Tree View', function () {
         const item = items.find(i => i.summary.id === 'live-tree-1');
         assert.ok(item !== undefined, 'live session should appear in the tree');
         assert.ok(
-            typeof item!.description !== 'string' || !item!.description.includes('· archived'),
-            `Expected description NOT to contain "· archived", got: "${item!.description}"`
+            typeof item!.description !== 'string' || !/archived/.test(item!.description),
+            `Expected the description NOT to mention an archive, got: "${item!.description}"`
         );
     });
 

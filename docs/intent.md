@@ -70,9 +70,9 @@ A VS Code TreeView listing all sessions across all workspaces.
 - Click to open the session reader view
 
 **Sorting:**
-- Sort by: Date, Workspace, Session Length, Title (A–Z), AI Model, Source
-- Direction toggle: each sort button shows ↑ or ↓; clicking toggles direction
-- Composite sort: "Configure Sort Order" picker lets the user define up to 3 sort criteria in priority order
+- One **Sort Sessions…** toolbar button opens a picker that lists every option: Date, Workspace, Session Length, Title, AI Model — each in both directions
+- Direction is part of the option (`Date ↓ newest first`, `Workspace ↑ A → Z`), so nothing toggles behind the user's back; the applied sort is ticked
+- Composite sort: the same picker's "Configure Sort Order…" entry lets the user define up to 3 sort criteria in priority order
 - Sort stack persists across VS Code restarts
 
 **Filtering:**

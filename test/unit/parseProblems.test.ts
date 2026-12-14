@@ -62,6 +62,34 @@ suite('parse problems — the one vocabulary for non-fatal parse outcomes', () =
         test('a missing file name still produces a usable sentence', () => {
             assert.match(describeTruncation('', BYTES_CAP), /^the transcript is /);
         });
+
+        test('a transcript nobody read says so, instead of "the first 0 bytes"', () => {
+            // Cline's JSON transcripts cannot be read from a prefix, so the
+            // parser skips the file outright. "only the first 0 bytes were read"
+            // would read like a bug in the sentence, not like a cap.
+            const text = describeTruncation('', {
+                limit: 'bytes',
+                kept: 0,
+                totalBytes: 61 * 1024 * 1024,
+                fileName: '1796234813843_ip7vz.messages.json',
+            });
+            assert.match(text, /^1796234813843_ip7vz\.messages\.json is 61\.0 MB/);
+            assert.match(text, /none of it was read/);
+            assert.ok(!/first 0 bytes/.test(text));
+        });
+
+        test('the cap names its own file when the session path is a directory', () => {
+            // A Cline session's `filePath` is the session *directory*; the cap
+            // has to name `<id>.messages.json` or every surface would describe
+            // the folder as megabytes of transcript.
+            const text = describeTruncation('1796234813843_ip7vz', {
+                limit: 'bytes',
+                kept: 50 * 1024 * 1024,
+                totalBytes: 61 * 1024 * 1024,
+                fileName: '1796234813843_ip7vz.messages.json',
+            });
+            assert.match(text, /^1796234813843_ip7vz\.messages\.json is 61\.0 MB/);
+        });
     });
 
     suite('parseProblemLogLines', () => {
