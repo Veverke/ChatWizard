@@ -2,7 +2,7 @@
 /**
  * scripts/verify-agent-observatory-ui.mjs
  *
- * Executes the **Phase 4 and Phase 5 manual steps** of
+ * Executes the **Phase 4, Phase 5 and Phase 6 manual steps** of
  * `docs/chat-wizard/planned/priority/work-plan-agent-observatory-mvp.md` as
  * repeatable, observable checks — without a hand-driven VS Code window.
  *
@@ -58,6 +58,9 @@ const { buildAgentSnapshot } = fromOut('src/agents/agentRegistry.js');
 const { mergeAgentScopes } = fromOut('src/agents/sources/agentSource.js');
 const { DemoAgentSource } = fromOut('src/agents/sources/demoAgentSource.js');
 const { densityForWidth } = fromOut('src/agents/agentCardRenderer.js');
+const { applyFilter } = fromOut('src/agents/agentFilterEngine.js');
+const { summarise } = fromOut('src/agents/agentSummaryModel.js');
+const { summaryText } = fromOut('src/agents/agentSummaryStrip.js');
 const {
     createWorkspaceState,
     navigateTo,
@@ -493,6 +496,34 @@ const THEME_VARIABLES = {
         '--vscode-font-size': '13px',
         '--vscode-editor-font-family': 'Consolas, monospace',
     },
+    /**
+     * The colour-blind / greyscale / high-contrast simulation of manual step 4:
+     * **every semantic colour resolves to the same grey**, so the only remaining
+     * cue is the mark's shape. If two statuses or outcomes collapse into one
+     * shape, this theme makes them indistinguishable — which is exactly the
+     * regression the step exists to catch.
+     */
+    greyscale: {
+        '--vscode-editor-background': '#1f1f1f',
+        '--vscode-editor-foreground': '#e0e0e0',
+        '--vscode-focusBorder': '#808080',
+        '--vscode-errorForeground': '#808080',
+        '--vscode-editorWarning-foreground': '#808080',
+        '--vscode-testing-iconPassed': '#808080',
+        '--vscode-font-family': 'Segoe UI, sans-serif',
+        '--vscode-font-size': '13px',
+        '--vscode-editor-font-family': 'Consolas, monospace',
+        '--cw-accent': '#808080',
+        '--cw-text-muted': '#808080',
+        '--cw-border': 'rgba(128,128,128,0.2)',
+        '--cw-border-strong': 'rgba(128,128,128,0.4)',
+    },
+};
+
+const THEME_BODY_CLASS = {
+    dark: 'vscode-dark',
+    light: 'vscode-light',
+    greyscale: 'vscode-high-contrast',
 };
 
 /** What the workbench does: a theme class on `body` plus the `--vscode-*` vars. */
@@ -500,7 +531,13 @@ async function applyTheme(page, kind) {
     const vars = THEME_VARIABLES[kind];
     const css = `:root{${Object.entries(vars).map(([name, value]) => `${name}:${value};`).join('')}}`;
     await page.evaluate(`(() => {
-        document.body.className = ${JSON.stringify(kind === 'dark' ? 'vscode-dark' : 'vscode-light')};
+        document.body.className = ${JSON.stringify(THEME_BODY_CLASS[kind] ?? 'vscode-dark')};
+        // The --cw-* tokens are declared on body.vscode-*, so they must be set on
+        // the body itself; a :root rule would only be inherited and lose the cascade.
+        for (const [name, value] of Object.entries(${JSON.stringify(vars)})) {
+            document.documentElement.style.setProperty(name, value);
+            document.body.style.setProperty(name, value);
+        }
         let style = document.getElementById('cw-vscode-vars');
         if (!style) {
             style = document.createElement('style');
@@ -606,6 +643,64 @@ async function dom(page) {
             proxyButton: meta(main && main.querySelector('[data-open-chats]'), 'data-open-chats'),
             proxyNote: text(main && main.querySelector('.cw-note')),
             panelTitle: text(main && main.querySelector('.cw-panel-title')),
+            summary: (() => {
+                const strip = main && main.querySelector('.cw-summary-strip');
+                if (!strip) { return null; }
+                const ring = strip.querySelector('.cw-summary-ring');
+                const rate = strip.querySelector('.cw-summary-rate');
+                return {
+                    mode: strip.getAttribute('data-summary-mode'),
+                    text: strip.getAttribute('data-summary-text'),
+                    blocks: Array.from(strip.querySelectorAll('[data-summary-block]')).map((block) => ({
+                        name: block.getAttribute('data-summary-block'),
+                        total: Number((block.querySelector('.cw-summary-number') || {}).textContent || 0),
+                        chips: Array.from(block.querySelectorAll('.cw-summary-chip')).map((chip) => ({
+                            count: Number(chip.getAttribute('data-chip-count') || 0),
+                            text: text(chip.querySelector('.cw-summary-chip-text')),
+                            hidden: chip.getAttribute('aria-hidden') === 'true',
+                            className: chip.className,
+                            shape: chip.getAttribute('data-shape'),
+                            colour: style(chip).color,
+                        })),
+                    })),
+                    markers: text(strip.querySelector('.cw-summary-markers')),
+                    ring: ring ? {
+                        text: text(ring.querySelector('.cw-summary-ring-text')),
+                        progress: ring.getAttribute('data-progress'),
+                        heuristic: ring.getAttribute('data-heuristic'),
+                        shape: ring.getAttribute('data-shape'),
+                    } : null,
+                    rate: rate ? {
+                        text: text(rate),
+                        percent: rate.getAttribute('data-success-rate'),
+                        known: rate.getAttribute('data-known-outcomes'),
+                        title: rate.getAttribute('title'),
+                    } : null,
+                    cost: text(strip.querySelector('.cw-summary-cost')),
+                    duration: text(strip.querySelector('.cw-summary-duration')),
+                    acknowledged: text(strip.querySelector('.cw-summary-note')),
+                };
+            })(),
+            legend: (() => {
+                const legend = main && main.querySelector('.cw-legend');
+                if (!legend) { return null; }
+                return {
+                    open: legend.hasAttribute('open'),
+                    groups: Array.from(legend.querySelectorAll('[data-legend-group]'))
+                        .map((group) => group.getAttribute('data-legend-group')),
+                    entries: Array.from(legend.querySelectorAll('.cw-legend-entry')).map((entry) => {
+                        const icon = entry.querySelector('.cw-legend-icon');
+                        return {
+                            label: text(entry.querySelector('.cw-legend-label')),
+                            icon: text(icon),
+                            shape: icon ? icon.getAttribute('data-shape') : null,
+                            colour: icon ? style(icon).color : null,
+                        };
+                    }),
+                    note: text(legend.querySelector('.cw-legend-note')),
+                };
+            })(),
+            heuristicProgressCards: main ? main.querySelectorAll('.cw-progress-heuristic').length : 0,
             headerPosition: style(main && main.querySelector('.cw-agents-header'))?.position ?? null,
             activeTag: active ? active.tagName.toLowerCase() : null,
             activeOutlineWidth: active ? style(active).outlineWidth : null,
@@ -1152,6 +1247,223 @@ const phase5Checks = [
 
 
 
+/* ── Phase 6 checks (manual steps 1–5) ────────────────────────────────────── */
+
+/** The engine's own reading for a mode — the "hand count" step 1 compares against. */
+function engineAggregate(scene, mode) {
+    return summarise(applyFilter(scene.snapshot.all, { mode }), mode);
+}
+
+/**
+ * Replace one matching row, rebuild the published snapshot through the **real**
+ * engine (`buildAgentSnapshot`), then let the section re-render exactly as a
+ * refresh would. Used by steps 2 and 3 to move one row and watch the strip.
+ */
+async function replaceFirstRow(page, scene, pumpState, predicate, create) {
+    let replaced = false;
+    const rows = scene.snapshot.all.map((row) => {
+        if (!replaced && predicate(row)) {
+            replaced = true;
+            return create(row);
+        }
+        return row;
+    });
+    assert(replaced, 'the fixture row the step needs is present');
+    scene.setSnapshot(buildAgentSnapshot(
+        { live: [], completed: [], all: rows },
+        NOW_ISO,
+        scene.snapshot.generation + 1,
+        [],
+    ));
+    scene.handle({ type: 'refresh' });
+    await pump(page, scene, pumpState);
+    return dom(page);
+}
+
+const phase6Checks = [
+    {
+        id: 'step-1',
+        title: 'With 27 live + 12 completed demo rows, each mode’s numbers match the visible cards',
+        async run({ page, scene, pumpState, shot }) {
+            const observations = [];
+            for (const mode of ['live', 'completed', 'all']) {
+                // Live is already selected when the Agents section opens.
+                const view = mode === 'live' ? await dom(page) : await clickMode(page, scene, pumpState, mode);
+                const aggregate = engineAggregate(scene, mode);
+
+                assert(view.summary, `the ${mode} strip is rendered`);
+                assertEqual(view.summary.mode, mode, `the strip declares ${mode}`);
+                assertEqual(view.cardCount, aggregate.total, `the ${mode} cards equal the engine total`);
+                assertEqual(view.summary.text, summaryText(aggregate),
+                    `the ${mode} reading is the engine’s own reading`);
+
+                const blocks = view.summary.blocks.map((block) => block.name).join(',');
+                assertEqual(blocks, mode === 'all' ? 'live,completed' : mode,
+                    `the ${mode} strip carries exactly the ${blocks} block(s)`);
+
+                for (const block of view.summary.blocks) {
+                    assertEqual(block.chips.reduce((sum, chip) => sum + chip.count, 0), block.total,
+                        `the ${block.name} chips add up to the block total`);
+                    assertEqual(
+                        block.chips.filter((chip) => !chip.hidden).reduce((sum, chip) => sum + chip.count, 0),
+                        block.total,
+                        `the ${block.name} visible chips add up to the block total (zero buckets stay dimmed)`,
+                    );
+                }
+
+                await shot(`phase6-step1-${mode}`);
+                observations.push(`${mode}: “${view.summary.text}” · ${view.cardCount} cards`);
+            }
+            return observations.join(' | ');
+        },
+    },
+    {
+        id: 'step-2',
+        title: 'Completed: an unknown outcome is its own bucket and leaves the success-rate denominator',
+        async run({ page, scene, pumpState, shot }) {
+            await clickMode(page, scene, pumpState, 'completed');
+            const before = await dom(page);
+            assertEqual(before.summary.rate.percent, '40', 'the demo cohort starts at 4 of 10 known → 40 %');
+            assertEqual(before.summary.rate.known, '10', 'the 2 unknown outcomes are already outside the denominator');
+
+            // Turn exactly one succeeded row into an unknown one.
+            const view = await replaceFirstRow(page, scene, pumpState,
+                (row) => row.status === 'completed' && row.outcome.kind === 'succeeded',
+                (row) => ({ ...row, outcome: { kind: 'unknown', basis: 'none', confidence: 'low' } }));
+
+            assertEqual(view.summary.rate.known, '9', 'the denominator lost only the row that became unknown');
+            assertEqual(view.summary.rate.percent, '33', '3 of 9 known — the recategorised row is not a failure');
+            assertEqual(view.summary.text,
+                '12 completed · 3 succeeded · 3 failed · 3 partial · 3 unknown',
+                'unknown is its own bucket, never merged into failed');
+            const unknownChip = view.summary.blocks[0].chips
+                .find((chip) => chip.className.includes('cw-outcome-unknown'));
+            assert(unknownChip, 'the unknown bucket is rendered');
+            assertEqual(unknownChip.hidden, false, 'a non-zero unknown bucket is visible');
+            assertEqual(unknownChip.shape, 'unknown', 'it carries the neutral/dashed shape');
+            await shot('phase6-step2-completed-unknown');
+            return `${before.summary.rate.text} → ${view.summary.rate.text}`;
+        },
+    },
+    {
+        id: 'step-3',
+        title: 'Heuristic progress carries ~ and derived tokens/cost carry est.',
+        async run({ page, scene, pumpState, shot }) {
+            // Move one running row to heuristic progress with derived tokens and a
+            // priced cost; drop every other price so the strip’s cost is exact.
+            let chosen = false;
+            const rows = scene.snapshot.all.map((row) => {
+                const withoutPrice = { ...row, estimatedCostUsd: undefined };
+                if (!chosen && row.status === 'running') {
+                    chosen = true;
+                    return {
+                        ...withoutPrice,
+                        progress: { percent: 42, basis: 'phase-heuristic', confidence: 'low' },
+                        tokens: { ...row.tokens, estimated: true },
+                        estimatedCostUsd: 0.42,
+                    };
+                }
+                return withoutPrice;
+            });
+            assert(chosen, 'the fixture has a running row');
+            scene.setSnapshot(buildAgentSnapshot(
+                { live: [], completed: [], all: rows },
+                NOW_ISO,
+                scene.snapshot.generation + 1,
+                [],
+            ));
+            scene.handle({ type: 'refresh' });
+            await pump(page, scene, pumpState);
+            const view = await dom(page);
+
+            assertEqual(view.summary.ring.heuristic, 'true',
+                'the mean is marked heuristic because a contributor is heuristic');
+            assert(view.summary.ring.text.startsWith('~'),
+                `the ring text carries ~ (${view.summary.ring.text})`);
+            assert(view.heuristicProgressCards >= 1,
+                'at least one visible Live card draws the hatched bar');
+            assert(view.summary.cost.startsWith('est. '),
+                `derived tokens carry est. (${view.summary.cost})`);
+            assert(view.summary.cost.includes('est. $0.42'),
+                `the estimated cost carries est. (${view.summary.cost})`);
+            await shot('phase6-step3-live-heuristic');
+            return `${view.summary.ring.text}; ${view.summary.cost}; ${view.heuristicProgressCards} hatched card(s)`;
+        },
+    },
+    {
+        id: 'step-4',
+        title: 'Greyscale/high-contrast: statuses and outcomes stay distinguishable by shape alone',
+        async run({ page, scene, pumpState, shot }) {
+            await clickMode(page, scene, pumpState, 'all');
+            await applyTheme(page, 'greyscale');
+            await page.clickSelector('.cw-legend-summary');
+            await pump(page, scene, pumpState);
+            const view = await dom(page);
+            assert(view.legend && view.legend.open, 'the legend is open');
+            assertEqual(view.legend.entries.length, 11, '7 statuses + 4 outcomes');
+
+            const entries = view.legend.entries;
+            assert(entries.every((entry) => entry.shape && entry.shape.length > 0),
+                'every mark carries a shape, not only a colour');
+            const statusShapes = entries.slice(0, 7).map((entry) => entry.shape);
+            const outcomeShapes = entries.slice(7).map((entry) => entry.shape);
+            assertEqual(new Set(statusShapes).size, 7, 'all seven status shapes are distinct');
+            assertEqual(new Set(outcomeShapes).size, 4, 'all four outcome shapes are distinct');
+
+            const colours = [...new Set(entries.map((entry) => entry.colour))];
+            assertEqual(colours.length, 1,
+                `in this theme every mark resolves to one grey, so shape is the only cue (${colours.join(', ')})`);
+
+            const iconOf = (label) => entries.find((entry) => entry.label === label)?.icon ?? '';
+            assertEqual(iconOf('Running'), '●', 'running ●');
+            assertEqual(iconOf('Stuck'), '▲', 'stuck ▲');
+            assertEqual(iconOf('Failed'), '✕', 'failed ✕');
+            assertEqual(iconOf('Unknown'), '?', 'unknown ?');
+            await shot('phase6-step4-greyscale-all');
+            return `11 distinct shapes; every mark renders ${colours[0]}`;
+        },
+    },
+    {
+        id: 'step-5',
+        title: 'The legend explains only the symbols each mode draws, and opens/closes',
+        async run({ page, scene, pumpState, shot }) {
+            // Live: statuses only.
+            let view = await dom(page);
+            assert(view.legend, 'Live has a legend');
+            assertEqual(view.legend.groups.join(','), 'status', 'Live explains statuses only');
+            assertEqual(view.legend.entries.length, 7, 'seven status entries');
+            assert(view.legend.note.includes('partial record'), 'the low-confidence marker is explained');
+            await page.clickSelector('.cw-legend-summary');
+            await pump(page, scene, pumpState);
+            view = await dom(page);
+            assert(view.legend.open, 'clicking the summary opens the legend');
+            await shot('phase6-step5-legend-live');
+            await page.clickSelector('.cw-legend-summary');
+            await pump(page, scene, pumpState);
+            assertEqual((await dom(page)).legend.open, false, 'clicking again closes it');
+
+            // Completed: outcomes only.
+            view = await clickMode(page, scene, pumpState, 'completed');
+            assertEqual(view.legend.groups.join(','), 'outcome', 'Completed explains outcomes only');
+            assertEqual(view.legend.entries.length, 4, 'four outcome entries');
+            assert(view.legend.entries.some((entry) => entry.label === 'Partial' && entry.shape === 'half'),
+                'Partial carries the half shape');
+            await page.clickSelector('.cw-legend-summary');
+            await pump(page, scene, pumpState);
+            await shot('phase6-step5-legend-completed');
+
+            // All: both groups.
+            view = await clickMode(page, scene, pumpState, 'all');
+            assertEqual(view.legend.groups.join(','), 'status,outcome', 'All explains both');
+            assertEqual(view.legend.entries.length, 11, 'seven statuses + four outcomes');
+            await page.clickSelector('.cw-legend-summary');
+            await pump(page, scene, pumpState);
+            await shot('phase6-step5-legend-all');
+            return 'Live 7 · Completed 4 · All 11 — each mode explains exactly what it draws';
+        },
+    },
+];
+
 /* ── Runner ───────────────────────────────────────────────────────────────── */
 
 async function runChecks(browser, checks, createSession, outDir, keepHtml) {
@@ -1207,7 +1519,7 @@ function writeReport(outDir, extra) {
     const passed = results.filter((result) => result.ok).length;
     const failed = results.length - passed;
     const lines = [
-        '# Agent Observatory — Phase 4 & 5 manual-step verification',
+        '# Agent Observatory — Phase 4, 5 & 6 manual-step verification',
         '',
         `Generated: ${new Date().toISOString()}`,
         '',
@@ -1271,6 +1583,7 @@ async function main() {
     const checks = [
         ...phase4Checks.map((check) => ({ ...check, phase: 'phase4' })),
         ...phase5Checks.map((check) => ({ ...check, phase: 'phase5' })),
+        ...phase6Checks.map((check) => ({ ...check, phase: 'phase6' })),
     ].filter((check) => !options.only || `${check.phase}/${check.id}`.includes(options.only));
 
     try {

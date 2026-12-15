@@ -18,7 +18,7 @@ import {
     PlannerStepEvent,
     ToolCallEvent,
 } from '../../../src/logs/types';
-import { AgentExecutionInput } from '../../../src/agents/agentExecutionBuilder';
+import { AgentExecutionInput, buildExecutions } from '../../../src/agents/agentExecutionBuilder';
 import { AgentExecution } from '../../../src/agents/types';
 import { projectSessionToEvents } from '../../../src/logs/projectSessionToEvents';
 import {
@@ -359,4 +359,93 @@ export function executionBatch(count: number, prefix = 'batch'): AgentExecution[
         goal: `${prefix} task ${index + 1}`,
     }));
 }
+
+/* ── The summary-strip fixtures (Phase 6, the roadmap's own examples) ─────── */
+
+/** Push `count` inputs built by `make` into `inputs`. */
+function pushInputs(
+    inputs: AgentExecutionInput[],
+    count: number,
+    make: (index: number) => AgentExecutionInput,
+): void {
+    for (let index = 0; index < count; index++) { inputs.push(make(index)); }
+}
+
+/**
+ * The roadmap's Live header example: **27 executions — 18 running, 4 waiting,
+ * 2 stuck, 1 failed, 2 completed**.
+ *
+ * The two completed rows are part of the 27 because the roadmap's mock counts
+ * them (`Active Agents: 27 … Complete 2`); they are terminal, so the Live grid
+ * shows 25 cards while the strip accounts for all 27.
+ */
+export function roadmapLiveSet(): AgentExecution[] {
+    const inputs: AgentExecutionInput[] = [];
+    pushInputs(inputs, 18, (index) => ({
+        summary: makeSummary({ id: `roadmap-running-${index}`, title: `Running task ${index}` }),
+        signals: { inFlightTool: true, lastActivityAt: minutesAgo(2) },
+    }));
+    pushInputs(inputs, 4, (index) => ({
+        summary: makeSummary({ id: `roadmap-waiting-${index}`, title: `Waiting task ${index}` }),
+        signals: { lastNoticeVariant: 'confirmation', lastActivityAt: minutesAgo(5) },
+    }));
+    pushInputs(inputs, 2, (index) => ({
+        summary: makeSummary({ id: `roadmap-stuck-${index}`, title: `Stuck task ${index}` }),
+        signals: { inFlightTool: true, lastActivityAt: minutesAgo(30) },
+    }));
+    pushInputs(inputs, 1, (index) => ({
+        summary: makeSummary({ id: `roadmap-failed-${index}`, title: `Broken task ${index}` }),
+        signals: { lastActivityIsError: true, errorEvidence: 'notice', lastActivityAt: minutesAgo(30) },
+    }));
+    pushInputs(inputs, 2, (index) => ({
+        summary: makeSummary({
+            id: `roadmap-done-${index}`,
+            title: `Finished task ${index}`,
+            createdAt: minutesAgo(80),
+            updatedAt: minutesAgo(20),
+        }),
+        signals: { concluded: true, lastActivityAt: minutesAgo(20) },
+    }));
+    return buildExecutions(inputs, { now: NOW });
+}
+
+/**
+ * The Addition's Completed header example: **12 completed — 9 succeeded,
+ * 2 failed, 1 partial**, so the rate reads `9 of 12 with known outcome`.
+ */
+export function roadmapCompletedSet(): AgentExecution[] {
+    const inputs: AgentExecutionInput[] = [];
+    pushInputs(inputs, 9, (index) => ({
+        summary: makeSummary({
+            id: `roadmap-ok-${index}`,
+            title: `Succeeded task ${index}`,
+            createdAt: minutesAgo(180),
+            updatedAt: minutesAgo(60),
+        }),
+        signals: { concluded: true, terminalRecord: 'success', lastActivityAt: minutesAgo(60) },
+    }));
+    pushInputs(inputs, 2, (index) => ({
+        summary: makeSummary({
+            id: `roadmap-bad-${index}`,
+            title: `Failed task ${index}`,
+            createdAt: minutesAgo(200),
+            updatedAt: minutesAgo(90),
+        }),
+        signals: { lastActivityIsError: true, errorEvidence: 'notice', lastActivityAt: minutesAgo(90) },
+        // A historical failure the user has already seen: Completed's card, not a
+        // live one — otherwise the Live strip would keep asking for attention.
+        acknowledged: true,
+    }));
+    pushInputs(inputs, 1, (index) => ({
+        summary: makeSummary({
+            id: `roadmap-half-${index}`,
+            title: `Half-done task ${index}`,
+            createdAt: minutesAgo(220),
+            updatedAt: minutesAgo(100),
+        }),
+        signals: { concluded: true, lastActivityAt: minutesAgo(100) },
+    }));
+    return buildExecutions(inputs, { now: NOW });
+}
+
 

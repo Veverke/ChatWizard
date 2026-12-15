@@ -43,6 +43,8 @@ import {
 } from './agentCardRenderer';
 import { AgentRegistrySnapshot } from './agentRegistry';
 import { applyFilter } from './agentFilterEngine';
+import { emptyAggregate, summarise } from './agentSummaryModel';
+import { renderAgentLegend, renderSummaryStrip } from './agentSummaryStrip';
 import { AgentAggregate, AgentExecution, AgentViewMode } from './types';
 
 /* ── Ports & persisted state ──────────────────────────────────────────────── */
@@ -113,6 +115,14 @@ export interface AgentSnapshotPost {
     total: number;
     generatedAt: string;
     generation: number;
+    /**
+     * The mode's aggregate over the whole published scope (what the mode tab
+     * labels count), and the aggregate over the cards actually on screen. They
+     * are identical until Phase 7 adds filters — posting both now means the
+     * strip can say "7 of 27" without the panel learning to aggregate.
+     */
+    summary: AgentAggregate;
+    filteredSummary: AgentAggregate;
     /** One line per broken source — the UI says why a scope is thin. */
     failures: string[];
     /** Chats the admission rule rejected in the activity window (§3.7). */
@@ -294,16 +304,21 @@ export class AgentDashboardView {
         }
     }
 
-    /** The section's HTML (mode switch + grid + states) for the main region. */
+    /** The section's HTML (mode switch + summary strip + legend + grid) for the main region. */
     renderSection(): string {
-        const header = renderModeSwitch(this._mode, this._snapshot);
+        const matching = this._matchingExecutions();
+        const summary = summarise(matching, this._mode);
+        const header = `<div class="cw-agents-header-row">${renderModeSwitch(this._mode, this._snapshot)}</div>`
+            + this._renderStrip(summary, matching)
+            + (matching.length > 0 ? renderAgentLegend(this._mode) : '');
         return `<div class="cw-agents-section" data-agent-mode="${this._mode}" data-density="${this._density}">`
-            + `<div class="cw-agents-header">${header}</div>${this._renderBody()}</div>`;
+            + `<div class="cw-agents-header">${header}</div>${this._renderBody(matching)}</div>`;
     }
 
     /** The reserved `snapshot` slot of the navigation payload. */
     snapshotPost(): AgentSnapshotPost {
-        const total = this._snapshot.summaryByMode[this._mode]?.total ?? 0;
+        const matching = this._matchingExecutions();
+        const total = this._snapshot.summaryByMode[this._mode]?.total ?? matching.length;
         return {
             mode: this._mode,
             density: this._density,
@@ -311,6 +326,8 @@ export class AgentDashboardView {
             total,
             generatedAt: this._snapshot.generatedAt,
             generation: this._snapshot.generation,
+            summary: this._snapshot.summaryByMode[this._mode] ?? emptyAggregate(this._mode),
+            filteredSummary: summarise(matching, this._mode),
             failures: this._snapshot.failures.map((failure) => `${failure.sourceId}: ${failure.message}`),
             excludedConversations: this._snapshot.excludedConversations,
         };
@@ -333,32 +350,43 @@ export class AgentDashboardView {
         this._notify();
     }
 
-    private _renderBody(): string {
+    /**
+     * The strip, once the section has something to summarise. Loading and
+     * failure states keep the header honest by *not* showing numbers that were
+     * never read — a zeroed strip next to "could not be loaded" would be a lie.
+     */
+    private _renderStrip(summary: AgentAggregate, matching: readonly AgentExecution[]): string {
+        if (this._lastError !== undefined) { return ''; }
+        if (this._snapshot.generation === 0) { return ''; }
+        if (matching.length === 0 && this._snapshot.failures.length > 0) { return ''; }
+        return renderSummaryStrip(summary);
+    }
+
+    private _renderBody(matching: readonly AgentExecution[] = this._matchingExecutions()): string {
         if (this._lastError !== undefined) {
             return renderState('Agent data could not be loaded', this._lastError, { error: true, retry: true });
         }
         if (this._snapshot.generation === 0) {
             return renderState('Loading agent executions…', 'Collecting live sources and execution history.');
         }
-        const executions = this._matchingExecutions();
-        if (executions.length === 0 && this._snapshot.failures.length > 0) {
+        if (matching.length === 0 && this._snapshot.failures.length > 0) {
             const names = this._snapshot.failures.map((failure) => failure.sourceId).join(', ');
             return renderState('Agent data could not be loaded', `No source could be read (${names}).`, {
                 error: true,
                 retry: true,
             });
         }
-        if (executions.length === 0) {
+        if (matching.length === 0) {
             const copy = emptyStateFor(this._mode, this._snapshot);
             return renderState(copy.title, copy.detail);
         }
         const grid = renderGrid({
-            executions,
+            executions: matching,
             mode: this._mode,
             density: this._density,
             now: this._now(),
             maxCards: maxCardsOf(safeCall(() => this._deps.maxCards?.())),
-            totalMatching: executions.length,
+            totalMatching: matching.length,
         });
         return renderFailureBanner(this._snapshot) + grid;
     }
@@ -511,18 +539,6 @@ function safeSnapshot(readModel: AgentDashboardReadModel): AgentRegistrySnapshot
             excludedConversations: 0,
         };
     }
-}
-
-function emptyAggregate(mode: AgentViewMode): AgentAggregate {
-    return {
-        mode,
-        total: 0,
-        statusCounts: {},
-        problemCount: 0,
-        acknowledgedCount: 0,
-        overallProgress: { percent: null, knownCount: 0 },
-        tokens: { total: 0 },
-    };
 }
 
 /** A deps getter that throws must not take the section down with it. */

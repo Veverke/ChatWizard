@@ -99,6 +99,18 @@ function count(html: string, needle: string): number {
     return html.split(needle).length - 1;
 }
 
+/**
+ * The status each rendered *card* declares (`data-status`); the strip's chips and
+ * the legend carry classes only, so this is exactly the grid's composition.
+ */
+function cardStatusCounts(html: string): Record<string, number> {
+    const counts: Record<string, number> = {};
+    for (const match of html.matchAll(/data-status="([^"]+)"/g)) {
+        counts[match[1]] = (counts[match[1]] ?? 0) + 1;
+    }
+    return counts;
+}
+
 
 suite('AgentDashboardView — modes', () => {
     test('Live is the default even when completed history exists', () => {
@@ -111,6 +123,38 @@ suite('AgentDashboardView — modes', () => {
         assert.ok(html.includes('Live 27'), 'the tab carries the live count');
         assert.ok(html.includes('Completed 12'));
         assert.ok(html.includes('All 39'));
+    });
+
+    test('the header carries the mode-aware summary strip and legend', () => {
+        const { view } = harness();
+        const live = view.renderSection();
+        assert.ok(live.includes('cw-summary-strip'), 'Phase 6: the strip is part of the header');
+        assert.ok(live.includes('data-summary-mode="live"'));
+        assert.ok(live.includes('data-legend-group="status"'));
+        assert.ok(!live.includes('data-legend-group="outcome"'), 'Live never explains an outcome');
+
+        view.handleMessage({ type: 'setMode', mode: 'completed' });
+        const completed = view.renderSection();
+        assert.ok(completed.includes('data-summary-mode="completed"'));
+        assert.ok(completed.includes('data-legend-group="outcome"'));
+        assert.ok(!completed.includes('data-legend-group="status"'));
+        assert.ok(completed.includes('data-success-rate='), 'the rate replaces the progress ring');
+        assert.ok(!completed.includes('cw-summary-ring'), 'no meaningless mean progress over finished work');
+    });
+
+    test('every number the strip states matches the cards the same render produced', () => {
+        const { view } = harness();
+        for (const mode of ['live', 'completed', 'all'] as const) {
+            view.handleMessage({ type: 'setMode', mode });
+            const html = view.renderSection();
+            const summary = view.snapshotPost().filteredSummary;
+            assert.strictEqual(cardCount(html), summary.total, `${mode}: the strip total is the card count`);
+            const cards = cardStatusCounts(html);
+            for (const [status, count] of Object.entries(summary.statusCounts)) {
+                if (mode === 'completed') { continue; }
+                assert.strictEqual(cards[status] ?? 0, count, `${mode}: the ${status} chip is the card count`);
+            }
+        }
     });
 
     test('switching modes re-renders the same snapshot and never re-queries', () => {
