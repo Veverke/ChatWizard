@@ -173,6 +173,34 @@ suite('SessionAgentSource â€” live scope', () => {
         assert.strictEqual(stubs.eventQueries.length, 0, 'no candidate â†’ no log query');
     });
 
+    test('rejected conversations are counted for the empty state, inside the window only', () => {
+        const history = new StubHistory();
+        const stubs: Stubs = { events: [], eventQueries: [], throwOnEvents: false, activeSessions: [] };
+        const source = makeSource([
+            // Two conversations the admission rule refuses…
+            makeSummary({ id: 'talk-1', hasActionBlock: false, updatedAt: minutesAgo(5) }),
+            makeSummary({ id: 'talk-2', hasActionBlock: false, updatedAt: minutesAgo(20) }),
+            // …and one long outside the 120-minute window: not part of the count.
+            makeSummary({ id: 'talk-old', hasActionBlock: false, updatedAt: minutesAgo(600), createdAt: minutesAgo(610) }),
+        ], history, stubs);
+
+        const result = source.collect(context());
+
+        assert.deepStrictEqual(result.live, []);
+        assert.strictEqual(result.excludedConversations, 2, 'the Live empty state quotes this number');
+        assert.strictEqual(stubs.eventQueries.length, 0, 'counting conversations needs no event read');
+    });
+
+    test('a source with no conversations reports no count at all', () => {
+        const history = new StubHistory();
+        const stubs: Stubs = { events: [], eventQueries: [], throwOnEvents: false, activeSessions: [] };
+        const source = makeSource([], history, stubs);
+
+        const result = source.collect(context());
+
+        assert.deepStrictEqual(result, { live: [], completed: [] }, 'the empty result keeps its documented shape');
+    });
+
     test('an archived session is history, never a live candidate', () => {
         const history = new StubHistory();
         const stubs: Stubs = { events: [], eventQueries: [], throwOnEvents: false, activeSessions: [] };

@@ -146,6 +146,11 @@ suite('DemoAgentSource — determinism and time', () => {
 });
 
 suite('DemoAgentSource — the exclusion fixtures', () => {
+    test('the source reports the three conversations it keeps out', () => {
+        const result = collectAt(makeSource(config()), NOW);
+        assert.strictEqual(result.excludedConversations, 3, 'the Live empty state can explain itself on any machine');
+    });
+
     test('the three text-only conversations are never admitted', () => {
         const inputs = demoConversationInputs(new Date(NOW));
         assert.strictEqual(inputs.length, DEMO_CONVERSATION_COUNT);
