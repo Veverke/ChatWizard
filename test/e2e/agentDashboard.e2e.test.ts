@@ -20,6 +20,8 @@ import * as assert from 'assert';
 import { AgentDashboardReadModel, AgentDashboardView } from '../../src/agents/agentDashboardView';
 import { buildExecutions } from '../../src/agents/agentExecutionBuilder';
 import { AgentRegistrySnapshot, buildAgentSnapshot } from '../../src/agents/agentRegistry';
+import { summarise } from '../../src/agents/agentSummaryModel';
+import { renderSummaryStrip } from '../../src/agents/agentSummaryStrip';
 import { mergeAgentScopes } from '../../src/agents/sources/agentSource';
 import {
     ChatWizardWorkspaceDeps,
@@ -29,7 +31,15 @@ import {
 import { createWorkspaceState } from '../../src/workspace/workspaceNavigation';
 import { renderWorkspaceShell } from '../../src/workspace/workspaceShellRenderer';
 import { PersistedWorkspaceState } from '../../src/workspace/types';
-import { NOW, completedSet, executionBatch, liveSet } from '../fixtures/agents/agents';
+import {
+    NOW,
+    completedSet,
+    executionBatch,
+    liveSet,
+    makeExecution,
+    roadmapCompletedSet,
+    roadmapLiveSet,
+} from '../fixtures/agents/agents';
 
 const NOW_DATE = new Date(NOW);
 
@@ -125,6 +135,28 @@ function openHarness(harness: Harness): ChatWizardWorkspacePanel {
 
 function cardCount(html: string): number {
     return html.split('data-card-id=').length - 1;
+}
+
+/** A snapshot over the given observations, merged exactly like a real refresh. */
+function snapshotFrom(live: ReturnType<typeof makeExecution>[], completed: ReturnType<typeof makeExecution>[] = []): AgentRegistrySnapshot {
+    return buildAgentSnapshot(mergeAgentScopes([{ live, completed }]), NOW, 1, []);
+}
+
+/**
+ * What the strip says, as the browser would read it: the attribute is
+ * HTML-escaped (the middle dot becomes a numeric entity), so decode it the same
+ * way `getAttribute()` would before comparing with the expected sentence.
+ */
+function summaryReading(html: string): string {
+    const match = /data-summary-text="([^"]*)"/.exec(html);
+    assert.ok(match, 'the header must state its reading in data-summary-text');
+    return match[1]
+        .replace(/&#(\d+);/g, (_all, code: string) => String.fromCodePoint(Number(code)))
+        .replace(/&quot;/g, '"')
+        .replace(/&#39;/g, "'")
+        .replace(/&lt;/g, '<')
+        .replace(/&gt;/g, '>')
+        .replace(/&amp;/g, '&');
 }
 
 suite('Agent Dashboard — open the Agents section', () => {
@@ -246,6 +278,120 @@ suite('Agent Dashboard — card volume and activation', () => {
         assert.deepStrictEqual(harness.executed, [['chatwizard.openSession', { id: 'session-42' }]],
             'the same summary-shaped invocation the tree view performs — the command reads `summary.id`');
         assert.strictEqual(harness.readModel.refreshes, 0, 'activation is not a refresh');
+    });
+});
+
+suite('Agent Dashboard — summary strip (Phase 6)', () => {
+    setup(() => { ChatWizardWorkspacePanel.close(); });
+    teardown(() => { ChatWizardWorkspacePanel.close(); });
+
+    test('the roadmap Live example reads 27 need attention · 18 running · 4 waiting · 2 stuck · 1 failed · 2 completed', () => {
+        // The roadmap's own header mock: 27 executions, 18/4/2/1/2. The strip is an
+        // engine function (`renderSummaryStrip(summarise(...))`) — exactly what the
+        // section renders — so the example is exercised on the 27 rows it describes.
+        const set = roadmapLiveSet();
+        assert.strictEqual(set.length, 27);
+        const reading = summaryReading(renderSummaryStrip(summarise(set, 'live')));
+        assert.strictEqual(reading,
+            '27 need attention · 18 running · 4 waiting · 2 stuck · 1 failed · 2 completed');
+
+        // In the workspace the Live page states its own scope: the two completed rows
+        // are cards in Completed, so the Live total is the card count (never a number
+        // the grid contradicts — manual step 1).
+        const harness = createHarness(snapshotFrom(set, roadmapCompletedSet()));
+        openHarness(harness);
+        const post = lastPost(harness);
+        assert.strictEqual(cardCount(post.mainHtml), 25, 'the terminal rows are not Live cards');
+        assert.strictEqual(summaryReading(post.mainHtml),
+            '25 need attention · 18 running · 4 waiting · 2 stuck · 1 failed');
+        assert.strictEqual(post.snapshot!.filteredSummary.total, 25, 'the posted summary is the cards on screen');
+
+        // …and the pair really is in the Completed scope, counted there — as is the
+        // failed row, because a failure is terminal too and may sit in both scopes
+        // (E.1: still Live until acknowledged, already Completed because it ended).
+        harness.deps.agents!.handleMessage({ type: 'setMode', mode: 'completed' });
+        const completed = lastPost(harness);
+        assert.strictEqual(cardCount(completed.mainHtml), 15,
+            '2 concluded rows + 1 terminal failure + 12 completed rows');
+        assert.ok(summaryReading(completed.mainHtml).startsWith('15 completed · '));
+    });
+
+    test('the Addition Completed example reads 12 completed · 9 succeeded · 2 failed · 1 partial and 9 of 12', () => {
+        const harness = createHarness(snapshotFrom([], roadmapCompletedSet()), 500);
+        const panel = openHarness(harness);
+        panel.handleMessage({ type: 'setMode', mode: 'completed' });
+
+        const post = lastPost(harness);
+        assert.strictEqual(cardCount(post.mainHtml), 12);
+        assert.strictEqual(summaryReading(post.mainHtml), '12 completed · 9 succeeded · 2 failed · 1 partial');
+        assert.ok(post.mainHtml.includes('9 of 12 with known outcome'));
+        assert.ok(post.mainHtml.includes('data-success-rate="75"'));
+        assert.ok(post.mainHtml.includes('data-known-outcomes="12"'));
+        assert.ok(!post.mainHtml.includes('data-summary-block="live"'), 'Completed carries no status block');
+        assert.strictEqual(harness.readModel.refreshes, 0, 'the strip never queries anything');
+    });
+
+    test('regression guard: all-unknown outcomes state "no known outcome yet", never 0 %', () => {
+        const unknownOnly = Array.from({ length: 5 }, (_value, index) => makeExecution({
+            executionId: `unknown-${index}`,
+            status: 'completed',
+            startedAt: '2026-12-13T09:00:00.000Z',
+            endedAt: '2026-12-13T10:00:00.000Z',
+            outcome: { kind: 'unknown', basis: 'none', confidence: 'low' },
+        }));
+        const harness = createHarness(snapshotFrom([], unknownOnly));
+        const panel = openHarness(harness);
+        panel.handleMessage({ type: 'setMode', mode: 'completed' });
+
+        const post = lastPost(harness);
+        assert.strictEqual(cardCount(post.mainHtml), 5);
+        assert.ok(post.mainHtml.includes('no known outcome yet'));
+        assert.ok(!post.mainHtml.includes('0% success'), 'a scope with no evidence is not a scope that failed');
+        assert.strictEqual(summaryReading(post.mainHtml), '5 completed · 5 unknown',
+            'unknown is its own bucket (read from the attribute, where the dot is entity-escaped)');
+        assert.strictEqual(post.snapshot!.filteredSummary.successRate?.percent, null);
+        assert.strictEqual(post.snapshot!.filteredSummary.successRate?.knownCount, 0);
+    });
+
+    test('regression guard: an unknown outcome is never counted as a failure in the rate', () => {
+        const mixed = [
+            makeExecution({
+                executionId: 'ok',
+                endedAt: '2026-12-13T10:00:00.000Z',
+                outcome: { kind: 'succeeded', basis: 'terminal-record', confidence: 'high' },
+            }),
+            makeExecution({
+                executionId: 'bad',
+                endedAt: '2026-12-13T10:00:00.000Z',
+                outcome: { kind: 'failed', basis: 'tool-error', confidence: 'high' },
+            }),
+            ...Array.from({ length: 8 }, (_value, index) => makeExecution({
+                executionId: `quiet-${index}`,
+                endedAt: '2026-12-13T10:00:00.000Z',
+                outcome: { kind: 'unknown', basis: 'none', confidence: 'low' },
+            })),
+        ];
+        const harness = createHarness(snapshotFrom([], mixed));
+        const panel = openHarness(harness);
+        panel.handleMessage({ type: 'setMode', mode: 'completed' });
+
+        const post = lastPost(harness);
+        assert.ok(post.mainHtml.includes('1 of 2 with known outcome'), 'the eight unknowns are not failures');
+        assert.ok(post.mainHtml.includes('data-success-rate="50"'));
+    });
+
+    test('regression guard: mixed demo + real rows show the real summary and the demo marker', () => {
+        const rows = [
+            makeExecution({ executionId: 'real', isDemo: false, tokens: { input: 10, output: 10, total: 20, level: 'green', estimated: false } }),
+            makeExecution({ executionId: 'demo', isDemo: true, tokens: { input: 1000, output: 1000, total: 2000, level: 'green', estimated: false } }),
+        ];
+        const harness = createHarness(snapshotFrom(rows));
+        openHarness(harness);
+
+        const post = lastPost(harness);
+        assert.ok(post.mainHtml.includes('2 need attention'), 'both rows are counted — nothing is hidden');
+        assert.ok(post.mainHtml.includes('2,020 tokens'), 'the summary is the real token total');
+        assert.ok(post.mainHtml.includes('demo data'), 'the strip admits that synthetic data is present');
     });
 });
 

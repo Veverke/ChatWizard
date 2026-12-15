@@ -20,13 +20,16 @@
  *  - `inferred` delegations are never rendered as cards at all (the sources do
  *    not admit them; `admit()` is the only gate — §3.7).
  *
- * Phase 6 promotes the two presentation tables below to
- * `agentStatusEncoding.ts` / `agentOutcomeEncoding.ts`; keeping them here until
- * then means one definition, not two. Phase 8 adds the clickable regions on the
- * already-emitted `data-region` markers without touching this file's structure.
+ * Phase 6 moved the two presentation tables to `agentStatusEncoding.ts` /
+ * `agentOutcomeEncoding.ts` (re-exported below for callers of this module), so
+ * the card, the summary strip and the legend share one definition. Phase 8 adds
+ * the clickable regions on the already-emitted `data-region` / `data-shape`
+ * markers without touching this file's structure.
  */
 
 import { escapeHtml } from '../views/sessionRenderer';
+import { AGENT_OUTCOME_ENCODINGS, AgentOutcomeEncoding } from './agentOutcomeEncoding';
+import { AGENT_STATUS_ENCODINGS, AgentStatusEncoding } from './agentStatusEncoding';
 import {
     AgentExecution,
     AgentOutcome,
@@ -71,38 +74,22 @@ export function densityForWidth(widthPx: number): AgentCardDensity {
 
 /* ── Status & outcome presentation (one definition) ───────────────────────── */
 
-/** One status's label, icon and shape — shape carries meaning without colour. */
-export interface AgentStatusVisual {
-    label: string;
-    icon: string;
-    shape: 'diamond' | 'circle' | 'diamond-filled' | 'triangle' | 'cross' | 'check' | 'ring';
-    className: string;
-}
+/**
+ * The card does **not** own a presentation table: Phase 6 moved the single
+ * definition to `agentStatusEncoding.ts` / `agentOutcomeEncoding.ts`, so the
+ * card, the summary strip and the legend cannot drift apart (Appendix F
+ * "Palette — one definition only"). Re-exported here because the card's public
+ * surface is what Phase 5 callers already import.
+ */
+export {
+    AGENT_STATUS_ENCODINGS as AGENT_STATUS_VISUALS,
+    AgentStatusEncoding as AgentStatusVisual,
+} from './agentStatusEncoding';
+export {
+    AGENT_OUTCOME_ENCODINGS as AGENT_OUTCOME_VISUALS,
+    AgentOutcomeEncoding as AgentOutcomeVisual,
+} from './agentOutcomeEncoding';
 
-export const AGENT_STATUS_VISUALS: Readonly<Record<AgentStatus, AgentStatusVisual>> = {
-    queued: { label: 'Queued', icon: '◇', shape: 'diamond', className: 'cw-status-queued' },
-    running: { label: 'Running', icon: '●', shape: 'circle', className: 'cw-status-running' },
-    'waiting-input': { label: 'Waiting input', icon: '◆', shape: 'diamond-filled', className: 'cw-status-waiting' },
-    stuck: { label: 'Stuck', icon: '▲', shape: 'triangle', className: 'cw-status-stuck' },
-    failed: { label: 'Failed', icon: '✕', shape: 'cross', className: 'cw-status-failed' },
-    completed: { label: 'Completed', icon: '✓', shape: 'check', className: 'cw-status-completed' },
-    idle: { label: 'Idle', icon: '○', shape: 'ring', className: 'cw-status-idle' },
-};
-
-/** One outcome's label, icon and shape (`unknown` is dashed, never green). */
-export interface AgentOutcomeVisual {
-    label: string;
-    icon: string;
-    shape: 'check' | 'half' | 'cross' | 'unknown';
-    className: string;
-}
-
-export const AGENT_OUTCOME_VISUALS: Readonly<Record<AgentOutcomeKind, AgentOutcomeVisual>> = {
-    succeeded: { label: 'Succeeded', icon: '✓', shape: 'check', className: 'cw-outcome-succeeded' },
-    partial: { label: 'Partial', icon: '◐', shape: 'half', className: 'cw-outcome-partial' },
-    failed: { label: 'Failed', icon: '✕', shape: 'cross', className: 'cw-outcome-failed' },
-    unknown: { label: 'Unknown', icon: '?', shape: 'unknown', className: 'cw-outcome-unknown' },
-};
 
 const STATUS_BASIS_LABELS: Readonly<Record<AgentStatusBasis, string>> = {
     'activity-recency': 'activity recency',
@@ -148,8 +135,8 @@ export function isReconstructed(execution: AgentExecution): boolean {
  * `reconstructed` → the `running` claim is refused: "Recently active", with the
  * hollow ring the low-confidence treatment already carries (no new badge).
  */
-export function displayStatus(execution: AgentExecution): AgentStatusVisual {
-    const visual = AGENT_STATUS_VISUALS[execution.status] ?? AGENT_STATUS_VISUALS.idle;
+export function displayStatus(execution: AgentExecution): AgentStatusEncoding {
+    const visual = AGENT_STATUS_ENCODINGS[execution.status] ?? AGENT_STATUS_ENCODINGS.idle;
     if (isReconstructed(execution) && execution.status === 'running') {
         return { ...visual, label: 'Recently active' };
     }
@@ -200,6 +187,12 @@ export function formatDuration(ms: number): string {
 export function formatTokenCount(value: number): string {
     if (!Number.isFinite(value) || value <= 0) { return '0'; }
     return String(Math.round(value)).replace(/\B(?=(\d{3})+(?!\d))/g, ',');
+}
+
+/** `0.4237` → `$0.42`. One definition, so the card and the strip always agree. */
+export function formatCostUsd(value: number | undefined): string | undefined {
+    if (value === undefined || !Number.isFinite(value) || value < 0) { return undefined; }
+    return `$${value.toFixed(2)}`;
 }
 
 function parseInstant(value: string | undefined): number | undefined {
@@ -325,11 +318,12 @@ const REGION = {
 
 /* ── Card pieces ──────────────────────────────────────────────────────────── */
 
-function renderStatusRing(execution: AgentExecution, status: AgentStatusVisual): string {
+function renderStatusRing(execution: AgentExecution, status: AgentStatusEncoding): string {
     const hollow = isReconstructed(execution) ? ' cw-status-hollow' : '';
     const confidence = `${execution.statusConfidence} confidence`;
     const title = `${status.label} · ${STATUS_BASIS_LABELS[execution.statusBasis] ?? 'unknown basis'} · ${confidence}`;
     return `<span class="cw-status ${status.className}${hollow}"${regionAttribute('status')}`
+        + ` data-shape="${attribute(status.shape)}"`
         + ` aria-hidden="true" title="${attribute(title)}">${status.icon}</span>`;
 }
 
@@ -401,10 +395,10 @@ function renderGoal(execution: AgentExecution, fields: AgentCardFieldSet): strin
 
 function renderOutcomeBadge(execution: AgentExecution): string {
     const outcome = displayOutcome(execution);
-    const visual = AGENT_OUTCOME_VISUALS[outcome.kind];
+    const visual: AgentOutcomeEncoding = AGENT_OUTCOME_ENCODINGS[outcome.kind];
     const basis = OUTCOME_BASIS_LABELS[outcome.basis] ?? 'no evidence';
     const title = `${visual.label} · ${basis} · ${outcome.confidence} confidence`;
-    return `<span class="cw-outcome ${visual.className}" title="${attribute(title)}">`
+    return `<span class="cw-outcome ${visual.className}" data-shape="${attribute(visual.shape)}" title="${attribute(title)}">`
         + `<span class="cw-outcome-icon" aria-hidden="true">${visual.icon}</span>`
         + `<span class="cw-outcome-text">${escapeHtml(visual.label)}</span></span>`;
 }
@@ -424,7 +418,7 @@ function statusSummary(execution: AgentExecution): string {
 
 function outcomeSummary(execution: AgentExecution): string {
     const outcome = displayOutcome(execution);
-    const visual = AGENT_OUTCOME_VISUALS[outcome.kind];
+    const visual = AGENT_OUTCOME_ENCODINGS[outcome.kind];
     const basis = OUTCOME_BASIS_LABELS[outcome.basis] ?? 'no evidence';
     return `${visual.label} (${basis}, ${outcome.confidence} confidence)`;
 }
@@ -678,15 +672,17 @@ export function agentDashboardCss(): string {
   top: 0;
   z-index: 2;
   display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 8px;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 6px;
   padding: 8px 0 10px;
   background: var(--vscode-editor-background);
   border-bottom: 1px solid var(--cw-border, rgba(128,128,128,0.2));
 }
+.cw-agents-header-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; min-width: 0; }
 .cw-mode-switch {
   display: inline-flex;
+  align-self: flex-start;
   border: 1px solid var(--cw-border-strong, rgba(128,128,128,0.4));
   border-radius: var(--cw-radius-sm, 5px);
   overflow: hidden;
@@ -763,12 +759,7 @@ export function agentDashboardCss(): string {
 .cw-status-hollow { border: 1px dashed currentColor; padding: 0 1px; }
 .cw-status-text { font-size: 0.82em; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .cw-status-soft { font-weight: 500; font-style: italic; opacity: 0.85; }
-.cw-status-running { color: var(--vscode-testing-iconPassed, #3fb950); }
-.cw-status-waiting { color: var(--vscode-editorWarning-foreground, #cca700); }
-.cw-status-stuck { color: var(--vscode-editorWarning-foreground, #cca700); opacity: 0.85; }
-.cw-status-failed { color: var(--vscode-errorForeground, #f14c4c); }
-.cw-status-completed { color: var(--cw-accent, #5B8AF5); }
-.cw-status-queued, .cw-status-idle { color: var(--cw-text-muted, rgba(128,128,128,0.8)); }
+/* Status colours are generated from agentStatusEncoding.ts — never duplicated here. */
 .cw-agent-card-metrics { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font-size: 0.85em; }
 .cw-metric { display: inline-flex; align-items: center; gap: 4px; white-space: nowrap; }
 .cw-arc { width: 22px; height: 22px; transform: rotate(-90deg); flex: 0 0 auto; }
@@ -823,10 +814,7 @@ export function agentDashboardCss(): string {
   font-weight: 600;
   white-space: nowrap;
 }
-.cw-outcome-succeeded { color: var(--vscode-testing-iconPassed, #3fb950); }
-.cw-outcome-partial { color: var(--vscode-editorWarning-foreground, #cca700); }
-.cw-outcome-failed { color: var(--vscode-errorForeground, #f14c4c); }
-.cw-outcome-unknown { color: var(--cw-text-muted, rgba(128,128,128,0.8)); border-style: dashed; }
+/* Outcome colours are generated from agentOutcomeEncoding.ts — never duplicated here. */
 .cw-chip {
   padding: 1px 6px;
   border: 1px solid var(--cw-border, rgba(128,128,128,0.2));

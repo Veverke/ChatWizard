@@ -17,6 +17,9 @@
 import { escapeHtml } from '../views/sessionRenderer';
 import { cwThemeCss } from '../webview/cwTheme';
 import { agentDashboardCss } from '../agents/agentCardRenderer';
+import { agentOutcomeEncodingCss } from '../agents/agentOutcomeEncoding';
+import { agentStatusEncodingCss } from '../agents/agentStatusEncoding';
+import { agentSummaryStripCss } from '../agents/agentSummaryStrip';
 import { ChatsRoute, WorkspaceLayoutState, WorkspaceNavEntry, WorkspaceNavGroup, WorkspaceShellContext, WorkspaceViewModel } from './types';
 import { chatsProxyFor } from './chatsWorkspace';
 import { announcementFor, entryLabelFor, groupLabelFor } from './workspaceNavigation';
@@ -533,6 +536,9 @@ export function renderWorkspaceShell(options: WorkspaceShellOptions): string {
 ${cwThemeCss()}
 ${WORKSPACE_CSS}
 ${agentDashboardCss()}
+${agentStatusEncodingCss()}
+${agentOutcomeEncodingCss()}
+${agentSummaryStripCss()}
 </style>
 </head>
 <body>

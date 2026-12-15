@@ -244,9 +244,28 @@ export interface AgentAggregate {
     /** `waiting-input` + `stuck` + `failed` that is not acknowledged (§10.5). */
     problemCount: number;
     acknowledgedCount: number;
-    /** Mean of the executions whose progress is known; `null` when none is (§10.3). */
-    overallProgress: { percent: number | null; knownCount: number };
+    /**
+     * Mean of the executions whose progress is known; `percent` is `null` when
+     * none is (§10.3). `heuristicCount` is how many of those came from the phase
+     * heuristic — the strip marks the mean with `~` when it is above zero.
+     */
+    overallProgress: { percent: number | null; knownCount: number; heuristicCount: number };
+    /**
+     * Present in `completed`/`all` only. `percent` is `null` — never `0 %` —
+     * when nothing has a known outcome; `unknown` outcomes are excluded from
+     * both the numerator and the denominator (they are neither success nor
+     * failure, and counting them either way would be a lie).
+     */
+    successRate?: { percent: number | null; knownCount: number };
+    /** Present in `completed`/`all` only — summed duration of the rows whose end is known. */
+    totalDurationMs?: number;
     tokens: { total: number; estimatedCostUsd?: number };
+    /** Rows whose token counts were derived from text rather than recorded (`est.`). */
+    estimatedTokenCount: number;
+    /** Rows pieced together from persisted artifacts — the legend's "partial record". */
+    reconstructedCount: number;
+    /** Rows produced by the synthetic demo source ("demo data"). */
+    demoCount: number;
 }
 
 /** What the panel renders — one coalesced read-model per refresh (§5.1). */
