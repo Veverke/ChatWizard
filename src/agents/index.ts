@@ -26,3 +26,5 @@ export * from './sources/agentSource';
 export * from './sources/sessionAgentSource';
 export * from './sources/demoAgentSource';
 export * from './agentRegistry';
+export * from './agentCardRenderer';
+export * from './agentDashboardView';

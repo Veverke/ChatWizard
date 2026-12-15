@@ -146,6 +146,36 @@ suite('AgentRegistry â€” collection is consumer-gated', () => {
         }
     });
 
+    test('the snapshot carries the conversations the admission rule rejected', async () => {
+        const source = new StubSource();
+        source.result = { live: [], completed: [], excludedConversations: 14 };
+        const { registry } = makeRegistry([source]);
+        try {
+            const snapshot = await registry.refresh('manual');
+
+            assert.strictEqual(snapshot.excludedConversations, 14, 'the Live empty state quotes this number');
+            assert.strictEqual(snapshot.all.length, 0);
+        } finally {
+            registry.dispose();
+        }
+    });
+
+    test('two sources reporting conversations are summed, and zero is the default', async () => {
+        const first = new StubSource('first');
+        first.result = { live: [], completed: [], excludedConversations: 3 };
+        const second = new StubSource('second');
+        second.result = { live: [], completed: [], excludedConversations: 11 };
+        const quiet = new StubSource('quiet');
+        const { registry } = makeRegistry([first, second, quiet]);
+        try {
+            const snapshot = await registry.refresh('manual');
+
+            assert.strictEqual(snapshot.excludedConversations, 14);
+        } finally {
+            registry.dispose();
+        }
+    });
+
     test('a disabled master switch publishes an empty snapshot without querying a source', async () => {
         const source = new StubSource();
         source.result = { live: [execution({ executionId: 'never' })], completed: [] };

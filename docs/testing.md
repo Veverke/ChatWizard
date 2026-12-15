@@ -127,6 +127,7 @@ variable, so nobody has to remember it.
 | edited a few modules (vs a branch) | `node scripts/fast-tests.mjs --changed main` | proportional |
 | before asking for review | `npm run test:fast` | ~40 s |
 | touched `vscode` wiring / views | `npm run test:host` | one boot + 104 files (minutes — see §6) |
+| verifying the Agents workspace UI (work plan Phase 4/5 manual steps) | `npm run verify:agent-ui` | ~20 s plus `tsc`; needs Chrome or Edge |
 | touching everything | `npm run test:all` | fast tier + host tier |
 
 `test:changed` maps `git diff` + untracked files onto the require graph: a test
@@ -136,6 +137,17 @@ reason "run the affected tests" tools are useless.
 
 Anything after `--` is forwarded to Mocha, so `npm run test:fast -- --grep cache`
 or `--reporter dot` work without a flag of their own.
+
+`npm run verify:agent-ui` is the one non-Mocha check: it loads the **production**
+workspace document (the shipped markup, `WORKSPACE_SCRIPT` and dashboard CSS, driven by
+the real `AgentDashboardView` over the demo source) in headless Chrome or Edge and
+asserts what only a browser engine can answer — layout, computed theme colours,
+`:focus-visible`, arrow-key traversal, hit-testing and native tooltips. It writes a
+Markdown/JSON report plus screenshots; `npm run verify:agent-ui:evidence` additionally
+dumps the live DOM beside each screenshot into `.verify-out/` (git-ignored). It is
+evidence for the work plan's manual UI steps and a fast way to see a rendering
+regression — it is **not** a replacement for the host tier or for a human pass in a real
+window (see work plan §9 item 34).
 
 ## 5. CI
 
