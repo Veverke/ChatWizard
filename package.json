@@ -2363,6 +2363,8 @@
   "scripts": {
     "prepare": "husky",
     "validate:release": "node scripts/validate-release.mjs",
+    "verify:agent-ui": "npm run compile && node scripts/verify-agent-observatory-ui.mjs",
+    "verify:agent-ui:evidence": "npm run compile && node scripts/verify-agent-observatory-ui.mjs --out .verify-out --keep-html",
     "vscode:prepublish": "npm run rebuild:native && npm run bundle && npm run validate:release",
     "compile": "tsc -p ./",
     "watch": "tsc -watch -p ./",

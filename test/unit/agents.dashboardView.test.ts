@@ -182,8 +182,20 @@ suite('AgentDashboardView — activation, refresh and failure', () => {
         const { view, executed, readModel } = harness();
         assert.strictEqual(view.handleMessage({ type: 'activateCard', sessionId: 'session-1' }), true);
 
-        assert.deepStrictEqual(executed, [['chatwizard.openSession', 'session-1']]);
+        // The command takes a summary and reads `summary.id`, so the argument must
+        // be an object — a bare id string resolved to `undefined` and every click
+        // reported `Session not found: undefined` in a real window.
+        assert.deepStrictEqual(executed, [['chatwizard.openSession', { id: 'session-1' }]]);
         assert.deepStrictEqual(readModel.refreshes, [], 'activation never re-queries');
+    });
+
+    test('the activation argument is a summary `chatwizard.openSession` can resolve', () => {
+        const { view, executed } = harness();
+        view.handleMessage({ type: 'activateCard', sessionId: 'session-1' });
+
+        const [, argument] = executed[0];
+        assert.strictEqual(typeof argument, 'object', 'the command reads `summary.id`, so a string never resolves');
+        assert.strictEqual((argument as { id?: unknown }).id, 'session-1');
     });
 
     test('an activation without a session id is ignored and reported once', () => {

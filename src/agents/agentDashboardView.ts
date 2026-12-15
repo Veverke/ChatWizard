@@ -409,7 +409,12 @@ export class AgentDashboardView {
             return true;
         }
         try {
-            const result = this._deps.executeCommand(AGENT_OPEN_SESSION_COMMAND, sessionId);
+            // `chatwizard.openSession` takes a session *summary* and reads
+            // `summary.id` (see `extension.ts`). Passing the bare id string made
+            // the command resolve `undefined`, so every click reported
+            // `Session not found: undefined`. `{ id }` is the minimal summary —
+            // no action-item scroll target in this interim path.
+            const result = this._deps.executeCommand(AGENT_OPEN_SESSION_COMMAND, { id: sessionId });
             if (result && typeof (result as PromiseLike<unknown>).then === 'function') {
                 void Promise.resolve(result).then(undefined, (error: unknown) => {
                     this._log(`"${AGENT_OPEN_SESSION_COMMAND}" failed: ${String(error)}`);

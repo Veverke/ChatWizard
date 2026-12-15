@@ -393,13 +393,22 @@ suite('Workspace shell — interaction honesty', () => {
 // ── 4–5: entry points and persistence ───────────────────────────────────────
 
 suite('Workspace shell — entry points and persistence', () => {
-    setup(async () => {
+    // These are the only hooks in the file that close a real webview tab. When
+    // the host announces itself unresponsive, mocha's timers are starved on the
+    // same thread, so the default 10 s limit fires while the teardown is still
+    // finishing (the work itself is bounded — see closeWorkspaceTabs). Observed
+    // twice on 15 Dec 2026 (`"before/after each" hook … 10000 ms exceeded`
+    // around an `Extension host … is unresponsive` line). 30 s tolerates the
+    // stall; the assertions are untouched.
+    setup(function () {
+        this.timeout(30000);
         ChatWizardWorkspacePanel.close();
-        await closeWorkspaceTabs();
+        return closeWorkspaceTabs();
     });
-    teardown(async () => {
+    teardown(function () {
+        this.timeout(30000);
         ChatWizardWorkspacePanel.close();
-        await closeWorkspaceTabs();
+        return closeWorkspaceTabs();
     });
 
     test('chatwizard.openWorkspace opens the workspace and repeated calls reuse it', async () => {

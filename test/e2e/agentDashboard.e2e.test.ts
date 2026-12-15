@@ -243,8 +243,8 @@ suite('Agent Dashboard — card volume and activation', () => {
 
         panel.handleMessage({ type: 'activateCard', sessionId: 'session-42' });
 
-        assert.deepStrictEqual(harness.executed, [['chatwizard.openSession', 'session-42']],
-            'the same invocation the tree view performs');
+        assert.deepStrictEqual(harness.executed, [['chatwizard.openSession', { id: 'session-42' }]],
+            'the same summary-shaped invocation the tree view performs — the command reads `summary.id`');
         assert.strictEqual(harness.readModel.refreshes, 0, 'activation is not a refresh');
     });
 });

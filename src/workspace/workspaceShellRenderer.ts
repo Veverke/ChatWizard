@@ -149,12 +149,21 @@ body {
   color: var(--vscode-editor-foreground);
   background: var(--vscode-editor-background);
   overflow-x: hidden;
+  overflow-y: hidden;
 }
 * { box-sizing: border-box; }
+/*
+ * The shell is exactly one viewport tall and owns one scroll container per
+ * pane. A fixed height (not min-height) is what makes .cw-main the scroller: a
+ * document that grows with its content scrolls the whole page instead, and an
+ * overflow:auto ancestor that never scrolls also stops position:sticky
+ * descendants (the mode header) from pinning.
+ */
 .cw-workspace {
   display: grid;
   grid-template-columns: clamp(150px, 18vw, 230px) minmax(0, 1fr);
-  min-height: 100vh;
+  grid-template-rows: minmax(0, 1fr);
+  height: 100vh;
 }
 .cw-nav {
   min-width: 0;
@@ -231,7 +240,7 @@ body {
   outline-offset: -2px;
 }
 .cw-nav-empty { margin: 0; padding: 6px; opacity: 0.65; font-size: 0.9em; }
-.cw-main { min-width: 0; overflow: auto; padding: 20px 24px 32px; }
+.cw-main { min-width: 0; min-height: 0; overflow: auto; padding: 20px 24px 32px; }
 .cw-page-heading { margin: 0 0 2px; font-size: 1.3em; font-weight: 600; }
 .cw-page-heading:focus { outline: none; }
 .cw-page-subtitle { margin: 0 0 16px; font-size: 0.85em; letter-spacing: 0.04em; text-transform: uppercase; opacity: 0.55; }
@@ -342,8 +351,9 @@ const WORKSPACE_SCRIPT = `
     if (!el || !el.getAttribute) { return ''; }
     var card = el.getAttribute('data-card-id');
     if (card) { return 'card:' + card; }
-    var mode = el.getAttribute('data-agent-mode');
-    if (mode) { return 'mode:' + mode; }
+    if (el.getAttribute('role') === 'tab' && el.getAttribute('data-agent-mode')) {
+      return 'mode:' + el.getAttribute('data-agent-mode');
+    }
     return '';
   }
 
@@ -357,7 +367,10 @@ const WORKSPACE_SCRIPT = `
       return main.querySelector('[data-card-id="' + escapeValue(key.slice(5)) + '"]');
     }
     if (key.indexOf('mode:') === 0) {
-      return main.querySelector('[data-agent-mode="' + escapeValue(key.slice(5)) + '"]');
+      // The tab, not the .cw-agents-section container: that div carries the same
+      // data-agent-mode value but cannot take focus, so focusing it would
+      // silently drop keyboard focus on the floor after every re-render.
+      return main.querySelector('[role="tab"][data-agent-mode="' + escapeValue(key.slice(5)) + '"]');
     }
     return null;
   }
@@ -425,7 +438,7 @@ const WORKSPACE_SCRIPT = `
 
   main.addEventListener('click', function (event) {
     var target = event.target && event.target.closest
-      ? event.target.closest('[data-agent-mode],[data-card-id],[data-agents-retry],[data-open-chats]')
+      ? event.target.closest('[role="tab"][data-agent-mode],[data-card-id],[data-agents-retry],[data-open-chats]')
       : null;
     if (!target) { return; }
     var mode = target.getAttribute('data-agent-mode');
@@ -441,9 +454,9 @@ const WORKSPACE_SCRIPT = `
     if (!active || !active.getAttribute) { return; }
     var key = event.key;
 
-    if (active.getAttribute('data-agent-mode')) {
+    if (active.getAttribute('role') === 'tab' && active.getAttribute('data-agent-mode')) {
       if (key !== 'ArrowRight' && key !== 'ArrowLeft' && key !== 'Home' && key !== 'End') { return; }
-      var tabs = Array.prototype.slice.call(main.querySelectorAll('[data-agent-mode]'));
+      var tabs = Array.prototype.slice.call(main.querySelectorAll('[role="tab"][data-agent-mode]'));
       if (tabs.length === 0) { return; }
       var index = tabs.indexOf(active);
       var nextIndex = index;

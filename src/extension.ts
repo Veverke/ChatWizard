@@ -3016,9 +3016,22 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     // ------------------------------------------------------------------
     context.subscriptions.push(
         vscode.commands.registerCommand('chatwizard.openSession', (summary, searchTerm?: string, highlightContainer?: boolean) => {
-            const session = index.get(summary.id);
+            // Callers pass a session summary (the tree view, the analytics panels)
+            // or a minimal `{ id }` (the Agents dashboard). Reading `summary.id`
+            // off a bare string used to surface `Session not found: undefined` in a
+            // real window; a wrong argument shape now fails with a message that
+            // says so instead of blaming a session that never existed.
+            const summaryId = summary && typeof summary === 'object' && typeof summary.id === 'string'
+                ? summary.id
+                : undefined;
+            if (!summaryId) {
+                log.warn('chatwizard.openSession called without a session summary `{ id }` — ignored');
+                void vscode.window.showErrorMessage('Cannot open session: the command expects a session summary with an "id".');
+                return;
+            }
+            const session = index.get(summaryId);
             if (!session) {
-                vscode.window.showErrorMessage(`Session not found: ${summary.id}`);
+                vscode.window.showErrorMessage(`Session not found: ${summaryId}`);
                 return;
             }
             telemetry.record('session.opened', { source: session.source });
