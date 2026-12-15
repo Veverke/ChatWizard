@@ -86,6 +86,14 @@ export interface WorkspaceShellContext {
      * unavailable). Empty when there is nothing to report.
      */
     agentsNotice?: string;
+    /**
+     * The Agents section controller's HTML for the active route (Phase 5).
+     *
+     * Absent when the controller is not wired, when the Agents section is
+     * disabled, or when a Chats route is active — the shell then renders its
+     * declared placeholder instead of pretending a grid exists.
+     */
+    agentsSectionHtml?: string;
 }
 
 /** The payload the shell renderer produces for one route. */

@@ -19,6 +19,7 @@ import {
     ToolCallEvent,
 } from '../../../src/logs/types';
 import { AgentExecutionInput } from '../../../src/agents/agentExecutionBuilder';
+import { AgentExecution } from '../../../src/agents/types';
 import { projectSessionToEvents } from '../../../src/logs/projectSessionToEvents';
 import {
     Message,
@@ -313,3 +314,49 @@ export function perfSet(): AgentExecutionInput[] {
     }
     return inputs;
 }
+
+/* ── Executions (renderer + section fixtures, Phase 5) ────────────────────── */
+
+/**
+ * A complete `AgentExecution` with plausible defaults.
+ *
+ * `makeExecution` exists so the card renderer and the section controller are
+ * tested against the *shape the engine produces*, not a hand-written object
+ * that drifts from it.
+ */
+export function makeExecution(overrides: Partial<AgentExecution> = {}): AgentExecution {
+    const id = overrides.executionId ?? nextId('exec');
+    return {
+        executionId: id,
+        agentId: 'source:copilot',
+        attempt: 1,
+        agentKind: 'primary',
+        evidenceGrade: 'observed',
+        admissionBasis: 'provider-context',
+        parentSessionId: overrides.parentSessionId ?? `session-${id}`,
+        source: 'copilot',
+        goal: `Goal for ${id}`,
+        model: 'gpt-4o',
+        startedAt: minutesAgo(12),
+        lastActivityAt: minutesAgo(2),
+        status: 'running',
+        statusBasis: 'in-flight-tool',
+        statusConfidence: 'high',
+        progress: { percent: 40, basis: 'phase-heuristic', confidence: 'low' },
+        tokens: { input: 1_200, output: 800, total: 2_000, level: 'green', estimated: true },
+        outcome: { kind: 'unknown', basis: 'none', confidence: 'low' },
+        activity: [1, 0, 2, 1, 0, 3, 1, 0, 2, 1, 0, 1],
+        isDemo: false,
+        ...overrides,
+    };
+}
+
+/** `n` unnamed executions — the volume fixture for the render cap. */
+export function executionBatch(count: number, prefix = 'batch'): AgentExecution[] {
+    return Array.from({ length: count }, (_value, index) => makeExecution({
+        executionId: `${prefix}-${index + 1}`,
+        parentSessionId: `${prefix}-session-${index + 1}`,
+        goal: `${prefix} task ${index + 1}`,
+    }));
+}
+

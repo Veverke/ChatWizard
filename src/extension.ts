@@ -81,7 +81,7 @@ import { QueryHistoryPrompt, ContinueFromHistoryPrompt, GetPromptsPrompt } from 
 import { isNewerVersion } from './utils/semver';
 import { createLogger, getSharedChannel, type BoundLogger } from './utils/logger';
 import { configureVSCodeLogging } from './utils/vscodeLogger';
-import { loadUiState, saveUiState, loadWorkspaceState, saveWorkspaceState } from './utils/persistedUiState';
+import { loadUiState, saveUiState, loadWorkspaceState, saveWorkspaceState, loadAgentViewState, saveAgentViewState } from './utils/persistedUiState';
 import { ChatWizardWorkspacePanel, ChatWizardWorkspaceDeps, WORKSPACE_VIEW_TYPE } from './workspace/chatWizardWorkspacePanel';
 import { registerChatParticipant } from './mcp/chatParticipant';
 import { NullSemanticIndexer, ISemanticIndexer } from './search/semanticContracts';
@@ -116,6 +116,8 @@ import {
 } from './agents/agentExecutionHistoryStore';
 import { AgentHistoryIngest } from './agents/agentHistoryIngest';
 import { AgentRegistry } from './agents/agentRegistry';
+import { AgentDashboardView } from './agents/agentDashboardView';
+import { DEFAULT_AGENT_MAX_CARDS } from './agents/agentCardRenderer';
 import { AgentSource } from './agents/sources/agentSource';
 import {
     DEFAULT_DEMO_COMPLETED_COUNT,
@@ -1260,9 +1262,8 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
             enabled: cfg.get<boolean>('agents.enabled', true),
             activityWindowMinutes: cfg.get<number>('agents.activityWindowMinutes', 120),
             stuckAfterMinutes: cfg.get<number>('agents.stuckAfterMinutes', 10),
-            // `chatwizard.agents.completedLimit` is contributed in Phase 5; the
-            // documented default keeps the Phase 3 history read bounded.
-            completedLimit: DEFAULT_COMPLETED_LIMIT,
+            // Phase 5's setting: how many stored terminal rows one collect loads.
+            completedLimit: cfg.get<number>('agents.completedLimit', DEFAULT_COMPLETED_LIMIT),
         };
     };
     const readDemoSourceConfig = () => {
@@ -1383,6 +1384,23 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
         })
     );
 
+    // ── Agent Observatory Phase 5: the Agents section controller ──────────────
+    // Mode + density, the in-memory scope switch and the (interim) card
+    // activation. It owns no panel: the workspace asks for the section's HTML
+    // and posts it, so there is exactly one writer on the message channel.
+    const agentDashboardView = new AgentDashboardView({
+        readModel: agentRegistry,
+        maxCards: () => vscode.workspace
+            .getConfiguration('chatwizard')
+            .get<number>('agents.maxCards', DEFAULT_AGENT_MAX_CARDS),
+        loadViewState: () => loadAgentViewState(context),
+        saveViewState: (state) => saveAgentViewState(context, state),
+        executeCommand: (command, ...args) => vscode.commands.executeCommand(command, ...args),
+        now: () => new Date(),
+        log: (line) => channel.appendLine(line),
+    });
+    context.subscriptions.push({ dispose: () => agentDashboardView.dispose() });
+
     // ── Agent Observatory Phase 4: unified editor workspace (§5.2, R29–R31) ──
     // The workspace is the single Webview the product is reached through; the
     // sidebar stays as a bounded fallback until Phase 10 reaches Chats parity.
@@ -1394,6 +1412,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
             .getConfiguration('chatwizard')
             .get<string>('workspace.defaultSection', 'agents'),
         isAgentsEnabled: () => readAgentSourceConfig().enabled,
+        agents: agentDashboardView,
         loadPersistedState: () => loadWorkspaceState(context),
         savePersistedState: (state) => saveWorkspaceState(context, state),
         executeCommand: (command, ...args) => vscode.commands.executeCommand(command, ...args),

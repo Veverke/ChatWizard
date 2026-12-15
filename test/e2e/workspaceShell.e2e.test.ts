@@ -92,8 +92,10 @@ async function closeWorkspaceTabs(): Promise<void> {
     try {
         // Bounded: the workbench can leave this promise pending while it shuts
         // the window down, and a hanging teardown fails the run as a timeout.
+        // `close()` is invoked inside the raced promise so the timer exists even
+        // when the call itself blocks the host for a moment.
         await Promise.race([
-            vscode.window.tabGroups.close(tabs, true),
+            Promise.resolve().then(() => vscode.window.tabGroups.close(tabs, true)),
             new Promise((resolve) => setTimeout(resolve, 750)),
         ]);
     } catch {

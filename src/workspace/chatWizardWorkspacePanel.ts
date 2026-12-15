@@ -16,6 +16,7 @@
  */
 
 import * as vscode from 'vscode';
+import { AgentDashboardView, AgentSnapshotPost } from '../agents/agentDashboardView';
 import { chatsProxyFor } from './chatsWorkspace';
 import {
     deserializeWorkspaceState,
@@ -55,6 +56,11 @@ export interface ChatWizardWorkspaceDeps {
     savePersistedState: (state: PersistedWorkspaceState) => void;
     executeCommand: (command: string, ...args: unknown[]) => unknown;
     /**
+     * The Agents section controller (Phase 5). When absent the Agents region
+     * keeps Phase 4's declared placeholder — the shell never invents a grid.
+     */
+    agents?: AgentDashboardView;
+    /**
      * Capability check used by the Phase 4 gate. Defaults to "does this host
      * expose editor Webviews?", which is the fact R32 requires.
      */
@@ -74,8 +80,8 @@ export interface WorkspaceNavigationMessage {
     mainHtml: string;
     announcement: string;
     agents: { enabled: boolean };
-    /** Reserved: the Agents section controller supplies the snapshot in Phase 5. */
-    snapshot: null;
+    /** The Agents read-model summary; `null` when the section is not rendered. */
+    snapshot: AgentSnapshotPost | null;
 }
 
 function hostSupportsEditorWebviews(): boolean {
@@ -91,6 +97,8 @@ export class ChatWizardWorkspacePanel {
     private readonly _reported: Set<string> = new Set();
     private _state: WorkspaceLayoutState;
     private _disposed = false;
+    /** A payload skipped while the panel was hidden (posted when it returns). */
+    private _pendingPost = false;
 
     private constructor(panel: vscode.WebviewPanel, deps: ChatWizardWorkspaceDeps, state: WorkspaceLayoutState) {
         this._panel = panel;
@@ -99,12 +107,24 @@ export class ChatWizardWorkspacePanel {
         ChatWizardWorkspacePanel._current = this;
 
         panel.webview.options = { enableScripts: true };
+        this._syncAgentsSection();
         panel.webview.html = renderWorkspaceShell({ state, context: this._shellContext() });
 
         this._disposables.push(
             panel.webview.onDidReceiveMessage((message: unknown) => this.handleMessage(message)),
             panel.onDidDispose(() => this._forget()),
+            // A background tab costs nothing (§3.6): the payload that was
+            // skipped while hidden is built once the tab is visible again.
+            panel.onDidChangeViewState((event) => {
+                if (event.webviewPanel.visible && this._pendingPost) { this.postNavigation(); }
+            }),
         );
+        const agents = this._deps.agents;
+        if (agents) {
+            // A snapshot refresh or a mode change re-posts the current page:
+            // the panel stays the single writer on the message channel.
+            this._disposables.push(agents.onDidChange(() => this.postNavigation()));
+        }
         this._log(`opened at ${routeKey(state.route)}`);
     }
 
@@ -192,6 +212,11 @@ export class ChatWizardWorkspacePanel {
             return;
         }
         const message = raw as { type?: unknown; section?: unknown; sub?: unknown; id?: unknown };
+        // The Agents section gets first refusal on its own intents (`setMode`,
+        // `setDensity`, `activateCard`, `refresh`); everything else is routing.
+        if (this._state.route.section === 'agents' && this._deps.agents?.handleMessage(raw)) {
+            return;
+        }
         switch (message.type) {
             case 'ready':
                 this.postNavigation();
@@ -223,12 +248,21 @@ export class ChatWizardWorkspacePanel {
         if (routeKey(this._state.route) !== before) {
             this._persist();
         }
+        this._syncAgentsSection();
         this.postNavigation();
     }
 
     /** Post the rendered navigation + main region (the `ready` answer and every change). */
     postNavigation(): void {
         if (this._disposed) { return; }
+        // Whole-panel work while hidden is 0 (§3.6): a background tab does not
+        // rebuild the grid on every agent refresh. The harness transport
+        // (`deps.post`) is always served, because it is the test's channel.
+        if (!this._deps.post && this._panel.visible === false) {
+            this._pendingPost = true;
+            return;
+        }
+        this._pendingPost = false;
         const context = this._shellContext();
         const view = buildWorkspaceViewModel(this._state, context);
         const payload: WorkspaceNavigationMessage = {
@@ -238,7 +272,9 @@ export class ChatWizardWorkspacePanel {
             mainHtml: view.mainHtml,
             announcement: view.announcement,
             agents: { enabled: context.agentsEnabled },
-            snapshot: null,
+            snapshot: context.agentsEnabled && this._state.route.section === 'agents'
+                ? this._deps.agents?.snapshotPost() ?? null
+                : null,
         };
         if (this._deps.post) {
             this._deps.post(payload);
@@ -270,6 +306,7 @@ export class ChatWizardWorkspacePanel {
                 'navigation target was invalid; stayed on the current page',
             );
         }
+        this._syncAgentsSection();
         this.postNavigation();
     }
 
@@ -313,10 +350,30 @@ export class ChatWizardWorkspacePanel {
 
     private _shellContext(): WorkspaceShellContext {
         const notice = this._deps.getAgentsNotice?.();
+        const agentsEnabled = this._deps.isAgentsEnabled();
+        // The controller renders only the section it owns: a Chats page or a
+        // disabled feature never gets a grid it cannot fill.
+        const agentsSectionHtml = agentsEnabled && this._state.route.section === 'agents'
+            ? this._deps.agents?.renderSection()
+            : undefined;
         return {
-            agentsEnabled: this._deps.isAgentsEnabled(),
+            agentsEnabled,
             agentsNotice: notice && notice.trim() !== '' ? notice : undefined,
+            agentsSectionHtml,
         };
+    }
+
+    /**
+     * Keep the Agents controller in step with the route: the route selects the
+     * mode, and the visibility gate is what lets the registry collect at all
+     * (§3.6 "whole-panel work while hidden = 0").
+     */
+    private _syncAgentsSection(): void {
+        const agents = this._deps.agents;
+        if (!agents) { return; }
+        const onAgents = this._state.route.section === 'agents';
+        if (onAgents) { agents.setRoute(String(this._state.route.sub)); }
+        agents.setVisible(onAgents);
     }
 
     private _persist(): void {
@@ -331,6 +388,8 @@ export class ChatWizardWorkspacePanel {
     private _forget(): void {
         if (this._disposed) { return; }
         this._disposed = true;
+        // The controller outlives the panel; it must stop observing for it.
+        this._deps.agents?.setVisible(false);
         if (ChatWizardWorkspacePanel._current === this) {
             ChatWizardWorkspacePanel._current = undefined;
         }

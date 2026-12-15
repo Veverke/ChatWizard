@@ -7,6 +7,7 @@ import { SortStack } from '../views/sessionTreeProvider';
 import { GroupMode } from '../views/sessionTreeProvider';
 import { CbGroupMode } from '../views/codeBlockTreeProvider';
 import type { PersistedWorkspaceState } from '../workspace/types';
+import type { PersistedAgentViewState } from '../agents/agentDashboardView';
 
 export interface PersistedUiState {
     sortStack: SortStack;
@@ -93,5 +94,32 @@ export function saveWorkspaceState(context: vscode.ExtensionContext, state: Pers
         void context.globalState.update(WORKSPACE_STORAGE_KEY, state);
     } catch {
         // Persistence is best effort; the in-memory route stays correct.
+    }
+}
+
+// ── Agents section view state (Phase 5) ─────────────────────────────────────
+//
+// `agents.mode` + `agents.density` (§5.4 UI state). The payload is untrusted on
+// read: `AgentDashboardView` validates it through its own pure helpers, so a
+// stored mode that no longer exists falls back instead of breaking the panel.
+
+const AGENT_VIEW_STORAGE_KEY = 'chatwizard.agentsViewState';
+
+/** Load `{ mode, density }`; `undefined` when nothing usable was stored. */
+export function loadAgentViewState(context: vscode.ExtensionContext): PersistedAgentViewState | undefined {
+    try {
+        const raw = context.globalState.get<PersistedAgentViewState>(AGENT_VIEW_STORAGE_KEY);
+        return raw && typeof raw === 'object' ? raw : undefined;
+    } catch {
+        return undefined;
+    }
+}
+
+/** Persist the Agents mode/density. One write per change. */
+export function saveAgentViewState(context: vscode.ExtensionContext, state: PersistedAgentViewState): void {
+    try {
+        void context.globalState.update(AGENT_VIEW_STORAGE_KEY, state);
+    } catch {
+        // Best effort: the in-memory mode stays correct.
     }
 }
