@@ -16,10 +16,6 @@
 
 import { escapeHtml } from '../views/sessionRenderer';
 import { cwThemeCss } from '../webview/cwTheme';
-import { agentDashboardCss } from '../agents/agentCardRenderer';
-import { agentOutcomeEncodingCss } from '../agents/agentOutcomeEncoding';
-import { agentStatusEncodingCss } from '../agents/agentStatusEncoding';
-import { agentSummaryStripCss } from '../agents/agentSummaryStrip';
 import { ChatsRoute, WorkspaceLayoutState, WorkspaceNavEntry, WorkspaceNavGroup, WorkspaceShellContext, WorkspaceViewModel } from './types';
 import { chatsProxyFor } from './chatsWorkspace';
 import { announcementFor, entryLabelFor, groupLabelFor } from './workspaceNavigation';
@@ -88,14 +84,10 @@ function pageHeading(state: WorkspaceLayoutState, label: string): string {
 
 function renderAgentsRegion(state: WorkspaceLayoutState, context: WorkspaceShellContext): string {
     const feature = String(state.route.sub);
-    const heading = pageHeading(state, entryLabelFor(state.route)) + renderAgentsNotices(context);
-    // Phase 5: the Agents section controller owns this region's body.
-    if (context.agentsSectionHtml) {
-        return heading + context.agentsSectionHtml;
-    }
     const placeholder = AGENTS_PLACEHOLDER[feature]
         ?? 'This Agents page is declared by the workspace route model but has no view yet.';
-    return heading
+    return pageHeading(state, entryLabelFor(state.route))
+        + renderAgentsNotices(context)
         + `<section class="cw-panel"><p class="cw-panel-text">${escapeHtml(placeholder)}</p>`
         + '<p class="cw-note">Shell, navigation and persisted route are in place; this section is wired to its controller in Phase 5.</p>'
         + '</section>';
@@ -152,21 +144,12 @@ body {
   color: var(--vscode-editor-foreground);
   background: var(--vscode-editor-background);
   overflow-x: hidden;
-  overflow-y: hidden;
 }
 * { box-sizing: border-box; }
-/*
- * The shell is exactly one viewport tall and owns one scroll container per
- * pane. A fixed height (not min-height) is what makes .cw-main the scroller: a
- * document that grows with its content scrolls the whole page instead, and an
- * overflow:auto ancestor that never scrolls also stops position:sticky
- * descendants (the mode header) from pinning.
- */
 .cw-workspace {
   display: grid;
   grid-template-columns: clamp(150px, 18vw, 230px) minmax(0, 1fr);
-  grid-template-rows: minmax(0, 1fr);
-  height: 100vh;
+  min-height: 100vh;
 }
 .cw-nav {
   min-width: 0;
@@ -243,7 +226,7 @@ body {
   outline-offset: -2px;
 }
 .cw-nav-empty { margin: 0; padding: 6px; opacity: 0.65; font-size: 0.9em; }
-.cw-main { min-width: 0; min-height: 0; overflow: auto; padding: 20px 24px 32px; }
+.cw-main { min-width: 0; overflow: auto; padding: 20px 24px 32px; }
 .cw-page-heading { margin: 0 0 2px; font-size: 1.3em; font-weight: 600; }
 .cw-page-heading:focus { outline: none; }
 .cw-page-subtitle { margin: 0 0 16px; font-size: 0.85em; letter-spacing: 0.04em; text-transform: uppercase; opacity: 0.55; }
@@ -341,88 +324,12 @@ const WORKSPACE_SCRIPT = `
     return null;
   }
 
-  // ── Agents section: density, focus and activation (Phase 5) ────────────
-  function currentDensity() {
-    if (!main) { return ''; }
-    var grid = main.querySelector('.cw-agent-grid');
-    return grid ? (grid.getAttribute('data-density') || '') : '';
-  }
-
-  var lastDensity = currentDensity();
-
-  function mainFocusKey(el) {
-    if (!el || !el.getAttribute) { return ''; }
-    var card = el.getAttribute('data-card-id');
-    if (card) { return 'card:' + card; }
-    if (el.getAttribute('role') === 'tab' && el.getAttribute('data-agent-mode')) {
-      return 'mode:' + el.getAttribute('data-agent-mode');
-    }
-    return '';
-  }
-
-  function captureMainFocus() {
-    return main && main.contains(document.activeElement) ? mainFocusKey(document.activeElement) : '';
-  }
-
-  function findMainByKey(key) {
-    if (!key || !main) { return null; }
-    if (key.indexOf('card:') === 0) {
-      return main.querySelector('[data-card-id="' + escapeValue(key.slice(5)) + '"]');
-    }
-    if (key.indexOf('mode:') === 0) {
-      // The tab, not the .cw-agents-section container: that div carries the same
-      // data-agent-mode value but cannot take focus, so focusing it would
-      // silently drop keyboard focus on the floor after every re-render.
-      return main.querySelector('[role="tab"][data-agent-mode="' + escapeValue(key.slice(5)) + '"]');
-    }
-    return null;
-  }
-
-  /**
-   * One observation point for every card width (Appendix F).
-   *
-   * The tier is decided here and applied by the extension, so the card markup
-   * and the CSS never disagree about what a tier shows. A small hysteresis band
-   * keeps a card that sits exactly on a boundary (220/180/140 px) from flipping
-   * between two tiers on every render — the flip would change the card's own
-   * height and could toggle the scrollbar, which changes the measured width
-   * again: a layout feedback loop, not a feature.
-   */
-  function densityForWidth(width, current) {
-    var hysteresis = 8;
-    if (current === 'xl' && width >= 220 - hysteresis) { return 'xl'; }
-    if (current === 'l' && width >= 180 - hysteresis && width < 220 + hysteresis) { return 'l'; }
-    if (current === 'm' && width >= 140 - hysteresis && width < 180 + hysteresis) { return 'm'; }
-    if (current === 's' && width < 140 + hysteresis) { return 's'; }
-    return width >= 220 ? 'xl' : (width >= 180 ? 'l' : (width >= 140 ? 'm' : 's'));
-  }
-
-  function measureDensity() {
-    if (!main) { return; }
-    var card = main.querySelector('.cw-agent-card');
-    if (!card) { return; }
-    var width = card.getBoundingClientRect().width;
-    if (!width) { return; }
-    var density = densityForWidth(width, lastDensity);
-    if (density === lastDensity) { return; }
-    lastDensity = density;
-    post({ type: 'setDensity', density: density });
-  }
-
   function render(payload) {
     var previous = captureFocus();
-    var previousMain = captureMainFocus();
-    var scrollTop = main ? main.scrollTop : 0;
     nav.innerHTML = payload.navHtml;
-    if (main) {
-      main.innerHTML = payload.mainHtml;
-      main.scrollTop = scrollTop;
-    }
-    lastDensity = currentDensity();
+    main.innerHTML = payload.mainHtml;
     var target = findByKey(previous);
     if (target && typeof target.focus === 'function') { target.focus(); }
-    var mainTarget = findMainByKey(previousMain);
-    if (mainTarget && typeof mainTarget.focus === 'function') { mainTarget.focus(); }
     var status = document.getElementById('cw-status');
     if (status) { status.textContent = payload.announcement || ''; }
   }
@@ -440,44 +347,8 @@ const WORKSPACE_SCRIPT = `
   });
 
   main.addEventListener('click', function (event) {
-    var target = event.target && event.target.closest
-      ? event.target.closest('[role="tab"][data-agent-mode],[data-card-id],[data-agents-retry],[data-open-chats]')
-      : null;
-    if (!target) { return; }
-    var mode = target.getAttribute('data-agent-mode');
-    if (mode) { post({ type: 'setMode', mode: mode }); return; }
-    var sessionId = target.getAttribute('data-session-id');
-    if (sessionId) { post({ type: 'activateCard', sessionId: sessionId }); return; }
-    if (target.hasAttribute('data-agents-retry')) { post({ type: 'refresh' }); return; }
-    post({ type: 'openChatsFeature', sub: target.getAttribute('data-open-chats') });
-  });
-
-  main.addEventListener('keydown', function (event) {
-    var active = document.activeElement;
-    if (!active || !active.getAttribute) { return; }
-    var key = event.key;
-
-    if (active.getAttribute('role') === 'tab' && active.getAttribute('data-agent-mode')) {
-      if (key !== 'ArrowRight' && key !== 'ArrowLeft' && key !== 'Home' && key !== 'End') { return; }
-      var tabs = Array.prototype.slice.call(main.querySelectorAll('[role="tab"][data-agent-mode]'));
-      if (tabs.length === 0) { return; }
-      var index = tabs.indexOf(active);
-      var nextIndex = index;
-      if (key === 'ArrowRight') { nextIndex = index < 0 ? 0 : (index + 1) % tabs.length; }
-      if (key === 'ArrowLeft') { nextIndex = index <= 0 ? tabs.length - 1 : index - 1; }
-      if (key === 'Home') { nextIndex = 0; }
-      if (key === 'End') { nextIndex = tabs.length - 1; }
-      event.preventDefault();
-      var nextTab = tabs[nextIndex];
-      nextTab.focus();
-      post({ type: 'setMode', mode: nextTab.getAttribute('data-agent-mode') });
-      return;
-    }
-
-    if ((key === 'Enter' || key === ' ' || key === 'Spacebar') && active.getAttribute('data-card-id')) {
-      event.preventDefault();
-      post({ type: 'activateCard', sessionId: active.getAttribute('data-session-id') });
-    }
+    var target = event.target && event.target.closest ? event.target.closest('[data-open-chats]') : null;
+    if (target) { post({ type: 'openChatsFeature', sub: target.getAttribute('data-open-chats') }); }
   });
 
   nav.addEventListener('keydown', function (event) {
@@ -501,11 +372,6 @@ const WORKSPACE_SCRIPT = `
     if (!message || message.type !== 'navigation') { return; }
     render(message);
   });
-
-  if (typeof window.ResizeObserver === 'function' && main) {
-    var densityObserver = new window.ResizeObserver(function () { measureDensity(); });
-    densityObserver.observe(main);
-  }
 
   post({ type: 'ready' });
 })();
@@ -535,10 +401,6 @@ export function renderWorkspaceShell(options: WorkspaceShellOptions): string {
 <style>
 ${cwThemeCss()}
 ${WORKSPACE_CSS}
-${agentDashboardCss()}
-${agentStatusEncodingCss()}
-${agentOutcomeEncodingCss()}
-${agentSummaryStripCss()}
 </style>
 </head>
 <body>

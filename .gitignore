@@ -6,4 +6,3 @@ node_modules/
 .claude/settings.local.json
 coverage/
 .husky/_
-.verify-out/

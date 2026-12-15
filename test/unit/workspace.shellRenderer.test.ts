@@ -87,16 +87,6 @@ suite('workspaceShellRenderer — main region', () => {
         assert.ok(!html.includes('cw-note-warning'), 'no warning when the feature is enabled');
     });
 
-    test('a wired Agents section replaces the placeholder with its own markup', () => {
-        const html = renderMainRegion(stateAt('agents', 'live'), {
-            agentsEnabled: true,
-            agentsSectionHtml: '<div class="cw-agents-section" data-agent-mode="live"></div>',
-        });
-        assert.ok(html.includes('cw-agents-section'));
-        assert.ok(html.includes('Live Dashboard'), 'the shell still owns the page heading');
-        assert.ok(!html.includes('Phase 5'), 'the placeholder is gone once the controller is wired');
-    });
-
     test('a disabled Agent Observatory is explained, not hidden', () => {
         const html = renderMainRegion(stateAt('agents', 'completed'), { agentsEnabled: false });
         assert.ok(html.includes('The Agent Observatory is disabled'));
@@ -173,22 +163,6 @@ suite('workspaceShellRenderer — the document', () => {
         }
     });
 
-    test('the script posts the Agents intents and measures density without oscillating', () => {
-        const html = renderWorkspaceShell({ state: createWorkspaceState(), context: ENABLED });
-
-        for (const intent of ["type: 'setMode'", "type: 'activateCard'", "type: 'setDensity'", "type: 'refresh'"]) {
-            assert.ok(html.includes(intent), `the section must post ${intent}`);
-        }
-        assert.ok(html.includes('ResizeObserver'), 'one observer supplies the density tier');
-        assert.ok(html.includes('hysteresis'), 'a card on a tier boundary must not flip between tiers');
-        for (const boundary of ['220', '180', '140']) {
-            assert.ok(html.includes(boundary), `the ${boundary}px tier boundary is part of the measurement`);
-        }
-        for (const key of ['ArrowRight', 'ArrowLeft']) {
-            assert.ok(html.includes(key), `the mode switch must be arrow-key reachable (${key})`);
-        }
-    });
-
     test('the narrow layout keeps labels truncating instead of scrolling sideways', () => {
         const html = renderWorkspaceShell({ state: createWorkspaceState(), context: ENABLED });
 
@@ -196,30 +170,6 @@ suite('workspaceShellRenderer — the document', () => {
         assert.ok(html.includes('text-overflow: ellipsis'));
         assert.ok(html.includes('overflow-x: hidden'));
         assert.ok(html.includes('grid-template-columns: 124px minmax(0, 1fr)'));
-    });
-
-    test('the main region is the only scroll container, so the mode header can pin', () => {
-        const html = renderWorkspaceShell({ state: createWorkspaceState(), context: ENABLED });
-
-        assert.ok(/\.cw-workspace \{[^}]*grid-template-rows: minmax\(0, 1fr\)[^}]*height: 100vh/.test(html),
-            'the shell must be exactly one viewport tall, or the document scrolls instead of the main region');
-        assert.ok(!html.includes('min-height: 100vh'),
-            'a shell that grows with its content scrolls the page, which stops position: sticky from pinning');
-        assert.ok(/\.cw-main \{[^}]*min-height: 0;[^}]*overflow: auto/.test(html),
-            'the main region owns the scroll');
-        assert.ok(/body \{[^}]*overflow-y: hidden/.test(html),
-            'the document itself never scrolls');
-    });
-
-    test('focus restore targets the mode tab, not the section container sharing data-agent-mode', () => {
-        const html = renderWorkspaceShell({ state: createWorkspaceState(), context: ENABLED });
-
-        assert.ok(html.includes('main.querySelector(\'[role="tab"][data-agent-mode="\''),
-            'the re-render must find the tab button; `.cw-agents-section` is a div and cannot take focus');
-        assert.ok(html.includes('main.querySelectorAll(\'[role="tab"][data-agent-mode]\')'),
-            'arrow keys must cycle the three tabs, not the section container');
-        assert.ok(!html.includes('querySelectorAll(\'[data-agent-mode]\')'),
-            'an unscoped query also picks up `.cw-agents-section` and breaks the roving tabindex');
     });
 
     test('the posted view model carries the route announcement', () => {

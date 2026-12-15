@@ -1,5 +1,5 @@
 import * as assert from 'assert';
-import { loadAgentViewState, saveAgentViewState, loadUiState, saveUiState, PersistedUiState } from '../../src/utils/persistedUiState';
+import { loadUiState, saveUiState, PersistedUiState } from '../../src/utils/persistedUiState';
 
 /** Minimal ExtensionContext stub that stores one key in memory. */
 function makeCtx(initial?: string) {
@@ -77,50 +77,4 @@ suite('persistedUiState', () => {
         saveUiState(ctx, state);
         assert.strictEqual(callCount, 1);
     });
-
-suite('persistedUiState — Agents view state (Phase 5)', () => {
-    function ctxWith(value: unknown, present = true) {
-        const store = new Map<string, unknown>();
-        if (present) { store.set('chatwizard.agentsViewState', value); }
-        return {
-            store,
-            context: {
-                globalState: {
-                    get<T>(key: string): T | undefined { return store.get(key) as T | undefined; },
-                    update(key: string, next: unknown): Thenable<void> {
-                        store.set(key, next);
-                        return Promise.resolve();
-                    },
-                },
-            } as unknown as import('vscode').ExtensionContext,
-        };
-    }
-
-    test('round-trips the mode and the density in one payload', () => {
-        const { context, store } = ctxWith(undefined, false);
-
-        saveAgentViewState(context, { mode: 'completed', density: 's' });
-
-        assert.deepStrictEqual(store.get('chatwizard.agentsViewState'), { mode: 'completed', density: 's' });
-        assert.deepStrictEqual(loadAgentViewState(context), { mode: 'completed', density: 's' });
-    });
-
-    test('nothing stored means undefined, not a guessed default', () => {
-        const { context } = ctxWith(undefined, false);
-        assert.strictEqual(loadAgentViewState(context), undefined);
-    });
-
-    test('a corrupt payload is refused rather than trusted', () => {
-        assert.strictEqual(loadAgentViewState(ctxWith('not-an-object').context), undefined);
-        assert.strictEqual(loadAgentViewState(ctxWith(null).context), undefined);
-    });
-
-    test('the controller — not this module — decides whether a stored mode still exists', () => {
-        const { context } = ctxWith({ mode: 'retired-mode', density: 'xl' });
-        const stored = loadAgentViewState(context);
-        assert.deepStrictEqual(stored, { mode: 'retired-mode', density: 'xl' },
-            'the payload is returned verbatim; validation lives with the view');
-    });
-});
-
 });

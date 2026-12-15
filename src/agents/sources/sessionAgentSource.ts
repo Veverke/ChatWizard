@@ -164,17 +164,11 @@ export class SessionAgentSource implements AgentSource {
         // de-duplicated: a finished chat whose clean conclusion the event
         // projection cannot see is the history row's card, not a stale
         // "running" observation (see `mergeAgentScopes`).
-        const live = this._collectLive(now, windowMs, thresholds);
         const merged = mergeAgentScopes([{
-            live: live.executions,
+            live: this._collectLive(now, windowMs, thresholds),
             completed: this._collectCompleted(config),
-            excludedConversations: live.excludedConversations,
         }]);
-        const result: AgentSourceResult = { live: merged.live, completed: merged.completed };
-        if ((merged.excludedConversations ?? 0) > 0) {
-            result.excludedConversations = merged.excludedConversations;
-        }
-        return result;
+        return { live: merged.live, completed: merged.completed };
     }
 
     /* ── Live: index + one event read + tracker ───────────────────────────── */
@@ -183,29 +177,21 @@ export class SessionAgentSource implements AgentSource {
         now: Date,
         windowMs: number,
         thresholds: AgentStatusThresholds
-    ): { executions: AgentSourceResult['live']; excludedConversations: number } {
+    ): AgentSourceResult['live'] {
         try {
             const nowMs = now.getTime();
             const candidates: SessionSummary[] = [];
-            let excludedConversations = 0;
             for (const summary of this._options.getSummaries()) {
                 if (!summary || typeof summary.id !== 'string' || summary.id.length === 0) { continue; }
                 // An archived session's source file is gone; it belongs to history.
                 if (summary.archived === true) { continue; }
                 // Admission first: the persisted flag decides, the log store never does.
                 const admission = admit({ hasActionBlock: summary.hasActionBlock }, capabilityFor(summary.source));
-                if (!admission.admitted) {
-                    // Counted for the Live empty state ("14 chats used no tools"),
-                    // and never for a source the artifact cannot describe at all.
-                    if (admission.basis === 'conversation' && withinActivityWindow(summary, nowMs, windowMs)) {
-                        excludedConversations++;
-                    }
-                    continue;
-                }
+                if (!admission.admitted) { continue; }
                 if (!withinActivityWindow(summary, nowMs, windowMs)) { continue; }
                 candidates.push(summary);
             }
-            if (candidates.length === 0) { return { executions: [], excludedConversations }; }
+            if (candidates.length === 0) { return []; }
 
             // Exactly one log query per collect (§3.6), bounded to the window.
             const windowStart = new Date(nowMs - windowMs).toISOString();
@@ -226,10 +212,10 @@ export class SessionAgentSource implements AgentSource {
             );
 
             this._reported.delete('live');
-            return { executions, excludedConversations };
+            return executions;
         } catch (error) {
             this._reportFailure('live', error);
-            return { executions: [], excludedConversations: 0 };
+            return [];
         }
     }
 

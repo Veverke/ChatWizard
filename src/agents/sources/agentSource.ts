@@ -43,15 +43,6 @@ export interface AgentSourceResult {
     live: AgentExecution[];
     /** Executions the source knows are finished (history rows, never live rows). */
     completed: AgentExecution[];
-    /**
-     * Chats inside the activity window that the admission rule rejected as
-     * conversations (§3.7). Present only when non-zero, so an empty result stays
-     * exactly `{ live: [], completed: [] }`.
-     *
-     * This is the number the Live empty state quotes ("14 chats used no tools")
-     * — it comes from the same collect, never from a second query.
-     */
-    excludedConversations?: number;
 }
 
 /** A source failure, published so the UI can say *why* a section is empty. */
@@ -176,14 +167,7 @@ export function mergeAgentScopes(results: readonly AgentSourceResult[]): AgentSc
         }
     }
 
-    const excludedConversations = results.reduce(
-        (total, result) => total + Math.max(0, Math.floor(result.excludedConversations ?? 0)),
-        0
-    );
-
-    return excludedConversations > 0
-        ? { live, completed, all: [...all.values()], excludedConversations }
-        : { live, completed, all: [...all.values()] };
+    return { live, completed, all: [...all.values()] };
 }
 
 /** Parse an ISO timestamp, tolerating garbage. */

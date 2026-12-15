@@ -92,10 +92,8 @@ async function closeWorkspaceTabs(): Promise<void> {
     try {
         // Bounded: the workbench can leave this promise pending while it shuts
         // the window down, and a hanging teardown fails the run as a timeout.
-        // `close()` is invoked inside the raced promise so the timer exists even
-        // when the call itself blocks the host for a moment.
         await Promise.race([
-            Promise.resolve().then(() => vscode.window.tabGroups.close(tabs, true)),
+            vscode.window.tabGroups.close(tabs, true),
             new Promise((resolve) => setTimeout(resolve, 750)),
         ]);
     } catch {
@@ -393,22 +391,13 @@ suite('Workspace shell — interaction honesty', () => {
 // ── 4–5: entry points and persistence ───────────────────────────────────────
 
 suite('Workspace shell — entry points and persistence', () => {
-    // These are the only hooks in the file that close a real webview tab. When
-    // the host announces itself unresponsive, mocha's timers are starved on the
-    // same thread, so the default 10 s limit fires while the teardown is still
-    // finishing (the work itself is bounded — see closeWorkspaceTabs). Observed
-    // twice on 15 Dec 2026 (`"before/after each" hook … 10000 ms exceeded`
-    // around an `Extension host … is unresponsive` line). 30 s tolerates the
-    // stall; the assertions are untouched.
-    setup(function () {
-        this.timeout(30000);
+    setup(async () => {
         ChatWizardWorkspacePanel.close();
-        return closeWorkspaceTabs();
+        await closeWorkspaceTabs();
     });
-    teardown(function () {
-        this.timeout(30000);
+    teardown(async () => {
         ChatWizardWorkspacePanel.close();
-        return closeWorkspaceTabs();
+        await closeWorkspaceTabs();
     });
 
     test('chatwizard.openWorkspace opens the workspace and repeated calls reuse it', async () => {

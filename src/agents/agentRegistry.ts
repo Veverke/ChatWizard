@@ -64,13 +64,6 @@ export interface AgentRegistrySnapshot {
     generation: number;
     /** Sources that failed during this refresh — the UI says why a scope is empty. */
     failures: readonly AgentSourceFailure[];
-    /**
-     * Chats the admission rule rejected inside the activity window (§3.7).
-     *
-     * The Live empty state quotes it ("14 chats used no tools"), so the reason a
-     * scope is empty is explainable without a second query.
-     */
-    excludedConversations: number;
 }
 
 export interface AgentRegistryOptions {
@@ -94,8 +87,8 @@ interface CollectOutcome {
 }
 
 /** Build the published snapshot from a merged union. */
-export function buildAgentSnapshot(
-    merged: { live: AgentExecution[]; completed: AgentExecution[]; all: AgentExecution[]; excludedConversations?: number },
+function buildSnapshot(
+    merged: { live: AgentExecution[]; completed: AgentExecution[]; all: AgentExecution[] },
     generatedAt: string,
     generation: number,
     failures: readonly AgentSourceFailure[]
@@ -114,7 +107,6 @@ export function buildAgentSnapshot(
         generatedAt,
         generation,
         failures: [...failures],
-        excludedConversations: Math.max(0, Math.floor(merged.excludedConversations ?? 0)),
     };
 }
 
@@ -123,13 +115,7 @@ function normaliseResult(result: AgentSourceResult | undefined): AgentSourceResu
     if (!result) { return emptySourceResult(); }
     const live = Array.isArray(result.live) ? result.live.filter(isExecution) : [];
     const completed = Array.isArray(result.completed) ? result.completed.filter(isExecution) : [];
-    const rawExcluded = result.excludedConversations;
-    const excluded = typeof rawExcluded === 'number' && Number.isFinite(rawExcluded)
-        ? Math.max(0, Math.floor(rawExcluded))
-        : 0;
-    // Kept out of the object unless non-zero, so an empty result stays exactly
-    // `{ live: [], completed: [] }` for every caller and every test.
-    return excluded > 0 ? { live, completed, excludedConversations: excluded } : { live, completed };
+    return { live, completed };
 }
 
 function isExecution(value: unknown): value is AgentExecution {
@@ -160,7 +146,7 @@ export class AgentRegistry {
 
     constructor(options: AgentRegistryOptions) {
         this._options = options;
-        this._snapshot = buildAgentSnapshot({ live: [], completed: [], all: [] }, this._safeIsoNow(), 0, []);
+        this._snapshot = buildSnapshot({ live: [], completed: [], all: [] }, this._safeIsoNow(), 0, []);
     }
 
     /** How many consumers are observing; 0 means `requestRefresh` is a no-op. */
@@ -308,7 +294,7 @@ export class AgentRegistry {
             const now = this._now();
             if (!this._enabled()) {
                 // Master switch off: publish an honest empty state without a query.
-                this._publish(buildAgentSnapshot(
+                this._publish(buildSnapshot(
                     { live: [], completed: [], all: [] },
                     now.toISOString(),
                     ++this._generation,
@@ -335,7 +321,7 @@ export class AgentRegistry {
             }
 
             const merged = mergeAgentScopes(results);
-            this._publish(buildAgentSnapshot(merged, now.toISOString(), ++this._generation, failures));
+            this._publish(buildSnapshot(merged, now.toISOString(), ++this._generation, failures));
         } catch (error) {
             // The registry itself failing is the one thing worse than a source
             // failing: log it once, keep the last good snapshot.

@@ -2323,20 +2323,6 @@
             "default": 0,
             "minimum": 0,
             "description": "Optional age cap for completed agent executions, in days. Rows that ended longer ago than this are pruned on startup and whenever the execution cap is enforced. 0 disables the age cap."
-          },
-          "chatwizard.agents.completedLimit": {
-            "type": "integer",
-            "default": 200,
-            "minimum": 1,
-            "maximum": 5000,
-            "description": "How many completed executions the Agents workspace loads per refresh into the Completed and All views. History beyond this limit is not hidden — it is simply not loaded until the limit is raised."
-          },
-          "chatwizard.agents.maxCards": {
-            "type": "integer",
-            "default": 500,
-            "minimum": 1,
-            "maximum": 5000,
-            "description": "Maximum number of agent cards rendered in one view. When a scope matches more, the grid says \"Showing N of M\" instead of rendering an unbounded page."
           }
         }
       },
@@ -2363,8 +2349,6 @@
   "scripts": {
     "prepare": "husky",
     "validate:release": "node scripts/validate-release.mjs",
-    "verify:agent-ui": "npm run compile && node scripts/verify-agent-observatory-ui.mjs",
-    "verify:agent-ui:evidence": "npm run compile && node scripts/verify-agent-observatory-ui.mjs --out .verify-out --keep-html",
     "vscode:prepublish": "npm run rebuild:native && npm run bundle && npm run validate:release",
     "compile": "tsc -p ./",
     "watch": "tsc -watch -p ./",
