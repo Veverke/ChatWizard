@@ -1428,6 +1428,15 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
             .get<number>('agents.details.eventLimit', DEFAULT_AGENT_DETAILS_EVENT_LIMIT),
         executeCommand: (command, ...args) => vscode.commands.executeCommand(command, ...args),
         now: () => new Date(),
+        // Phase 9: the tick's one time-only status transition reads the same
+        // thresholds a collect does, so `running → stuck` flips on time alone.
+        getThresholds: () => {
+            const config = readAgentSourceConfig();
+            return {
+                activityWindowMinutes: config.activityWindowMinutes,
+                stuckAfterMinutes: config.stuckAfterMinutes,
+            };
+        },
         log: (line) => channel.appendLine(line),
     });
     context.subscriptions.push({ dispose: () => agentDashboardView.dispose() });

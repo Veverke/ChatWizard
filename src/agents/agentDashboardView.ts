@@ -28,6 +28,14 @@
  * `agentDetailsProvider` (one scoped log read per open and generation), and its
  * markup comes from `agentDetailsRenderer`.
  *
+ * **Live refresh (Phase 9):** `renderSection()` records a manifest of what it put
+ * on screen, and `tick()` diffs the next second against **that** — never against
+ * a fresh query. A tick is `idle` (nothing moved), `patch` (some cards' visible
+ * values and/or the drawer's elapsed text moved, computed by `agentLiveTick`) or
+ * `rebuild` (a status transition moved the aggregates, so only a full render
+ * keeps the strip truthful). The 1 Hz timer itself lives outside this file
+ * (`agentTickScheduler`), so this class stays free of timers.
+ *
  * Pure: no `vscode`, no DOM, no timers. The clock, the read model and the
  * command runner are injected.
  */
@@ -43,7 +51,17 @@ import {
 } from './agentCardRenderer';
 import { buildAgentDetails, detailsEventLimit } from './agentDetailsModel';
 import { IAgentDetailsProvider } from './agentDetailsProvider';
-import { renderAgentDrawer } from './agentDetailsRenderer';
+import { elapsedText, renderAgentDrawer } from './agentDetailsRenderer';
+import {
+    AgentStatusTick,
+    AgentTickDrawerValue,
+    AgentTickOutcome,
+    applyLiveStatusUpdates,
+    buildAgentTickFrame,
+    cardTickSignatures,
+    tickLiveStatus,
+} from './agentLiveTick';
+import { AgentStatusThresholds } from './agentStatusClassifier';
 import {
     closeDrawer,
     drawerForViewChange,
@@ -126,6 +144,12 @@ export interface AgentDashboardViewDeps {
     executeCommand: (command: string, ...args: unknown[]) => unknown;
     /** Injected clock for the elapsed badge, the drawer and the time presets. */
     now?: () => Date;
+    /**
+     * `chatwizard.agents.stuckAfterMinutes` / `.activityWindowMinutes`, read per
+     * tick. Phase 9 uses them for the one time-only status transition a tick can
+     * prove (`running → stuck`); a missing reader falls back to the defaults.
+     */
+    getThresholds?: () => AgentStatusThresholds | undefined;
     log?: (line: string) => void;
 }
 
@@ -205,6 +229,25 @@ export interface AgentDrawerPost {
     returnFocusTo?: string;
     /** One-line notice to announce once (`Drawer closed — the view changed`). */
     notice?: string;
+}
+
+/**
+ * What the last `renderSection()` actually put on screen (Phase 9).
+ *
+ * A tick diffs against **this**, never against a fresh query: the visible
+ * executions, the mode/density they were drawn at, the snapshot generation they
+ * belong to, and each card's visible fingerprint. It is the reason a tick can
+ * never add, remove or reorder a card — membership only changes through a
+ * refresh, which re-renders (and re-records) the manifest.
+ */
+interface AgentRenderManifest {
+    mode: AgentViewMode;
+    density: AgentCardDensity;
+    generation: number;
+    executions: AgentExecution[];
+    signatures: Record<string, string>;
+    /** The drawer's elapsed value as rendered, so a tick compares against it. */
+    drawer?: AgentTickDrawerValue;
 }
 
 
@@ -326,6 +369,11 @@ export class AgentDashboardView {
     private _drawerDetails: AgentDetails | undefined;
     /** A one-line notice owed to the announcement region (G.5). */
     private _drawerNotice: string | undefined;
+    /**
+     * What the last render put on screen (Phase 9). A 1 Hz tick diffs against
+     * it; `undefined` until the section has rendered at least once.
+     */
+    private _renderManifest: AgentRenderManifest | undefined;
 
     constructor(deps: AgentDashboardViewDeps) {
         this._deps = deps;
@@ -442,20 +490,77 @@ export class AgentDashboardView {
     /** The section's HTML (mode switch + filter bar + strip + legend + grid + drawer). */
     renderSection(): string {
         const matching = this._matchingExecutions();
+        const now = this._now();
         const summary = summarise(matching, this._mode);
         const header = `<div class="cw-agents-header-row">${renderModeSwitch(this._mode, this._snapshot)}</div>`
             + this._renderFilterBar(matching.length)
             + this._renderStrip(summary, matching)
             + (matching.length > 0 ? renderAgentLegend(this._mode) : '');
-        const body = this._renderBody(matching);
-        const drawer = this._renderDrawer();
+        const body = this._renderBody(matching, now);
+        const drawer = this._renderDrawer(now);
         // Narrow: the drawer *replaces* the grid (G.3) — never a squeezed grid.
         const content = drawer && this._drawer.layout === 'narrow'
             ? drawer
             : `<div class="cw-agents-body${drawer ? ' cw-agents-body-wide' : ''}">${body}${drawer}</div>`;
+        this._recordRender(matching, now);
         return `<div class="cw-agents-section" data-agent-mode="${this._mode}" data-density="${this._density}"`
             + ` data-layout="${this._drawer.layout}" data-drawer-open="${this._drawer.open ? 'true' : 'false'}">`
             + `<div class="cw-agents-header">${header}</div>${content}</div>`;
+    }
+
+    /**
+     * One 1 Hz tick (Phase 9) — the only work a visible dashboard does between
+     * refreshes.
+     *
+     * - `idle`: nothing it may change has changed (or the section is hidden);
+     * - `patch`: some cards' visible values moved (and/or the drawer's elapsed
+     *   text); the caller posts the changed cells only;
+     * - `rebuild`: a status transition moved an aggregate — the summary strip must
+     *   be re-rendered too, and only a full section render keeps it truthful.
+     *
+     * It never reads a log store, a history store, a source or the details
+     * provider: `tickLiveStatus`/`buildAgentTickFrame` are pure functions over the
+     * executions the grid already renders. **Zero** queries, asserted on stubs in
+     * `agents.refresh.test.ts` and `agentsPerf.e2e.test.ts`.
+     */
+    tick(): AgentTickOutcome {
+        const manifest = this._renderManifest;
+        if (this._disposed || !this._visible || !manifest) { return { kind: 'idle' }; }
+        const now = this._now();
+        // A refresh landed without a render (a consumer re-posted nothing): the
+        // grid on screen describes the previous snapshot, so re-render it.
+        if (manifest.generation !== this._snapshot.generation) { return { kind: 'rebuild' }; }
+
+        const updates = new Map<string, AgentStatusTick>();
+        for (const execution of manifest.executions) {
+            const next = tickLiveStatus(execution, now, this._thresholds());
+            if (next && next.status !== execution.status) { updates.set(execution.executionId, next); }
+        }
+        if (updates.size > 0) {
+            // A status change moves the strip's counts; a patched card with a
+            // stale summary would contradict itself.
+            this._snapshot = applyLiveStatusUpdates(this._snapshot, updates);
+            return { kind: 'rebuild' };
+        }
+
+        const drawer = this._drawerValue(now);
+        const drawerChanged = drawer !== undefined
+            && (manifest.drawer === undefined
+                || manifest.drawer.executionId !== drawer.executionId
+                || manifest.drawer.elapsed !== drawer.elapsed);
+        const frame = buildAgentTickFrame({
+            previous: manifest.signatures,
+            executions: manifest.executions,
+            mode: manifest.mode,
+            density: manifest.density,
+            generation: manifest.generation,
+            now,
+            drawer: drawerChanged ? drawer : undefined,
+        });
+        manifest.drawer = drawer;
+        if (frame.cards.length === 0 && frame.drawer === undefined) { return { kind: 'idle' }; }
+        manifest.signatures = frame.signatures;
+        return { kind: 'patch', frame };
     }
 
     /** The reserved `snapshot` slot of the navigation payload. */
@@ -495,6 +600,7 @@ export class AgentDashboardView {
         this._drawer = initialAgentDrawerState(this._drawer.layout);
         this._drawerDetails = undefined;
         this._drawerNotice = undefined;
+        this._renderManifest = undefined;
         this._listeners.clear();
     }
 
@@ -550,7 +656,7 @@ export class AgentDashboardView {
         });
     }
 
-    private _renderBody(matching: readonly AgentExecution[] = this._matchingExecutions()): string {
+    private _renderBody(matching: readonly AgentExecution[] = this._matchingExecutions(), now: Date = this._now()): string {
         if (this._lastError !== undefined) {
             return renderState('Agent data could not be loaded', this._lastError, { error: true, retry: true });
         }
@@ -580,7 +686,7 @@ export class AgentDashboardView {
             executions: matching,
             mode: this._mode,
             density: this._density,
-            now: this._now(),
+            now,
             maxCards: maxCardsOf(safeCall(() => this._deps.maxCards?.())),
             totalMatching: matching.length,
         });
@@ -870,14 +976,52 @@ export class AgentDashboardView {
         }
     }
 
-    private _renderDrawer(): string {
+    private _renderDrawer(now: Date = this._now()): string {
         if (!this._drawer.open || !this._drawerDetails) { return ''; }
         if (this._drawerDetails.executionId !== this._drawer.executionId) { return ''; }
         try {
-            return renderAgentDrawer({ state: this._drawer, details: this._drawerDetails, now: this._now() });
+            return renderAgentDrawer({ state: this._drawer, details: this._drawerDetails, now });
         } catch (error) {
             this._log(`could not render the details drawer: ${String(error)}`);
             return '';
+        }
+    }
+
+    /**
+     * Record what went on screen, so the next tick diffs against reality rather
+     * than against a guess. Called by every `renderSection()`; the manifests of
+     * the loading/empty/error states are recorded too (no cards, no diff).
+     */
+    private _recordRender(executions: readonly AgentExecution[], now: Date): void {
+        this._renderManifest = {
+            mode: this._mode,
+            density: this._density,
+            generation: this._snapshot.generation,
+            executions: [...executions],
+            signatures: cardTickSignatures(executions, this._mode, this._density, now),
+            drawer: this._drawerValue(now),
+        };
+    }
+
+    /** The open drawer's one live value (elapsed text), or `undefined` when closed. */
+    private _drawerValue(now: Date): AgentTickDrawerValue | undefined {
+        const id = this._drawer.executionId;
+        if (!this._drawer.open || id === undefined || !this._drawerDetails) { return undefined; }
+        if (this._drawerDetails.executionId !== id) { return undefined; }
+        try {
+            return { executionId: id, elapsed: elapsedText(this._drawerDetails, now) };
+        } catch {
+            return undefined;
+        }
+    }
+
+    /** `chatwizard.agents.*` thresholds, with the classifier's documented defaults. */
+    private _thresholds(): AgentStatusThresholds | undefined {
+        try {
+            return this._deps.getThresholds?.();
+        } catch {
+            // A broken setting read must not stop the elapsed tick.
+            return undefined;
         }
     }
 

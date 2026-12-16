@@ -240,6 +240,29 @@ function createScene({ completedCount = 12, liveCount = 27, viewState } = {}) {
 
     const unsubscribe = agents.onDidChange(() => postNavigation());
 
+    /**
+     * Phase 9: one tick, posted exactly the way `ChatWizardWorkspacePanel` posts
+     * it — a `patch` becomes an `agentsTick` message, a `rebuild` re-posts the
+     * navigation payload, and an `idle` post nothing at all.
+     */
+    function tick() {
+        const outcome = agents.tick();
+        if (!outcome || outcome.kind === 'idle') { return 'idle'; }
+        if (outcome.kind === 'rebuild') {
+            postNavigation();
+            return 'rebuild';
+        }
+        posts.push({
+            type: 'agentsTick',
+            mode: outcome.frame.mode,
+            density: outcome.frame.density,
+            generation: outcome.frame.generation,
+            cards: outcome.frame.cards,
+            drawer: outcome.frame.drawer,
+        });
+        return 'patch';
+    }
+
     function syncAgentsSection() {
         const onAgents = state.route.section === 'agents';
         if (onAgents) { agents.setRoute(String(state.route.sub)); }
@@ -301,6 +324,7 @@ function createScene({ completedCount = 12, liveCount = 27, viewState } = {}) {
         logs,
         handle,
         postNavigation,
+        tick,
         syncAgentsSection,
         dispose() { unsubscribe.dispose(); agents.dispose(); details.dispose(); },
         lastPost() { return posts[posts.length - 1]; },
@@ -2117,7 +2141,197 @@ phase8Checks.push(
     },
 );
 
-/* ── Runner ───────────────────────────────────────────────────────────────── */
+
+/* ── Phase 9: live refresh, patching & hardening ──────────────────────────── */
+
+const phase9Checks = [
+    {
+        id: 'step-1',
+        title: 'A tick posts nothing when nothing moved; only changed cards are replaced; scroll is kept',
+        async run({ page, scene, pumpState, shot }) {
+            await goTo(page, scene, pumpState, 'agents', 'live');
+            await clickMode(page, scene, pumpState, 'all');
+            const before = await dom(page);
+            assertEqual(before.cardCount, 39, 'All renders the live and completed cards');
+
+            // 1) An unchanged tick is not posted at all.
+            const postsBefore = scene.posts.length;
+            const idle = scene.tick();
+            assertEqual(idle, 'idle', 'a tick with no clock movement does nothing');
+            assertEqual(scene.posts.length, postsBefore, 'an idle tick posts nothing');
+
+            // 2) Mark every cell, move the clock, tick, and check node identity.
+            await page.evaluate(`(() => {
+                const main = document.getElementById('cw-main');
+                const cells = Array.from(main.querySelectorAll('[data-card-cell]'));
+                window.__cwCellsBefore = new Map();
+                for (const cell of cells) { window.__cwCellsBefore.set(cell.getAttribute('data-card-cell'), cell); }
+                const live = main.querySelector('.cw-agent-card-live');
+                const done = main.querySelector('.cw-agent-card-completed');
+                window.__cwLiveCell = live ? live.closest('[data-card-cell]').getAttribute('data-card-cell') : '';
+                window.__cwDoneCell = done ? done.closest('[data-card-cell]').getAttribute('data-card-cell') : '';
+                main.scrollTop = 120;
+            })()`);
+            const scrollBefore = await page.evaluate('document.getElementById("cw-main").scrollTop');
+
+            scene.clock.now = new Date(scene.clock.now.getTime() + 3 * 60_000);
+            const outcome = scene.tick();
+            assertEqual(outcome, 'patch', 'a clock jump patches the elapsed values');
+            await pump(page, scene, pumpState);
+
+            const identity = await page.evaluate(`(() => {
+                const main = document.getElementById('cw-main');
+                const before = window.__cwCellsBefore;
+                const current = (id) => main.querySelector('[data-card-cell="' + id + '"]');
+                return {
+                    doneKept: before.get(window.__cwDoneCell) === current(window.__cwDoneCell),
+                    liveReplaced: before.get(window.__cwLiveCell) !== current(window.__cwLiveCell),
+                    scrollTop: main.scrollTop,
+                };
+            })()`);
+            assertEqual(identity.doneKept, true, 'a completed card (constant duration) keeps its DOM node');
+            assertEqual(identity.liveReplaced, true, 'a running card whose elapsed moved is replaced in place');
+            assertEqual(identity.scrollTop, scrollBefore, 'the tick preserves the scroll position');
+            await shot('phase9-step1-tick-patch');
+            return 'unchanged tick → 0 posts · completed node kept · live node patched · scroll kept';
+        },
+    },
+    {
+        id: 'step-2',
+        title: 'With a drawer open, a tick updates the elapsed value only — 0 reads, sections keep identity',
+        async run({ page, scene, pumpState, shot }) {
+            await goTo(page, scene, pumpState, 'agents', 'live');
+            const opened = await activateFirstCard(page, scene, pumpState);
+            const reads = scene.detailReads.length;
+            await page.evaluate(`(() => {
+                const drawer = document.getElementById('cw-agent-drawer');
+                window.__cwDrawerBefore = drawer;
+                window.__cwPanelBefore = drawer.querySelector('[data-drawer-panel="execution"]');
+            })()`);
+
+            scene.clock.now = new Date(scene.clock.now.getTime() + 4 * 60_000);
+            const outcome = scene.tick();
+            assertEqual(outcome, 'patch', 'the open drawer makes a tick worth posting');
+            await pump(page, scene, pumpState);
+
+            const after = await dom(page);
+            const identity = await page.evaluate(`(() => {
+                const drawer = document.getElementById('cw-agent-drawer');
+                return {
+                    drawerKept: window.__cwDrawerBefore === drawer,
+                    panelKept: drawer && window.__cwPanelBefore === drawer.querySelector('[data-drawer-panel="execution"]'),
+                    drawers: document.querySelectorAll('#cw-agent-drawer').length,
+                };
+            })()`);
+            assert(after.drawer, 'the drawer stays open');
+            assert(after.drawer.elapsed !== opened.drawer.elapsed,
+                `the elapsed value moved (${opened.drawer.elapsed} → ${after.drawer.elapsed})`);
+            assertEqual(identity.drawerKept, true, 'the drawer node is patched, not replaced');
+            assertEqual(identity.panelKept, true, 'the event-derived sections are untouched');
+            assertEqual(identity.drawers, 1, 'exactly one drawer exists');
+            assertEqual(scene.detailReads.length, reads, '0 log reads during the tick');
+            await shot('phase9-step2-drawer-tick');
+            return `${opened.drawer.elapsed} → ${after.drawer.elapsed} · 0 reads · sections kept`;
+        },
+    },
+    {
+        id: 'step-3',
+        title: '30 s of mode switches, ticks and resizes: no collect, one grid, no duplicate nodes',
+        async run({ page, scene, pumpState, shot }) {
+            await goTo(page, scene, pumpState, 'agents', 'live');
+            const refreshes = scene.refreshes.length;
+            for (let iteration = 0; iteration < 30; iteration++) {
+                await clickMode(page, scene, pumpState, iteration % 2 === 0 ? 'completed' : 'all');
+                scene.clock.now = new Date(scene.clock.now.getTime() + 1_000);
+                assert(scene.tick() !== 'rebuild', 'demo statuses cannot transition on a tick');
+                if (iteration % 6 === 0) {
+                    await page.setViewport(iteration % 12 === 0 ? 600 : 1280, 900);
+                }
+                await pump(page, scene, pumpState);
+            }
+            const shape = await page.evaluate(`(() => ({
+                sections: document.querySelectorAll('.cw-agents-section').length,
+                grids: document.querySelectorAll('.cw-agent-grid').length,
+                drawers: document.querySelectorAll('#cw-agent-drawer').length,
+                cards: document.querySelectorAll('.cw-agent-card').length,
+            }))()`);
+            assertEqual(shape.sections, 1, 'one section');
+            assertEqual(shape.grids, 1, 'one grid — a re-render replaces, never appends');
+            assert(shape.drawers <= 1, 'at most one drawer');
+            assertEqual(shape.cards, 39, 'All still shows every card exactly once');
+            assertEqual(scene.refreshes.length, refreshes, 'mode switches, ticks and resizes never collect');
+            await page.setViewport(1280, 900);
+            await pump(page, scene, pumpState);
+            await shot('phase9-step3-modes-ticks');
+            return `30 mode switches + ticks: 0 collects · 1 grid · ${shape.cards} cards`;
+        },
+    },
+    {
+        id: 'step-4',
+        title: 'A tick aimed at another generation is ignored; the matching one is applied',
+        async run({ page, scene, pumpState }) {
+            await goTo(page, scene, pumpState, 'agents', 'live');
+            const payload = scene.lastPost();
+            const shape = await page.evaluate(`(() => {
+                const main = document.getElementById('cw-main');
+                const section = main.querySelector('.cw-agents-section');
+                return {
+                    generation: Number(main.getAttribute('data-agent-generation')),
+                    mode: section.getAttribute('data-agent-mode'),
+                    density: section.getAttribute('data-density'),
+                    firstCard: main.querySelector('.cw-agent-card').getAttribute('data-card-id'),
+                };
+            })()`);
+            assert(shape.firstCard, 'a card is on screen');
+            assertEqual(shape.generation, payload.snapshot.generation, 'the document is stamped with the payload generation');
+            assertEqual(shape.mode, payload.snapshot.mode, 'the section records the rendered mode');
+            assertEqual(shape.density, payload.snapshot.density, 'the section records the rendered density');
+            const first = shape.firstCard;
+            const injected = `<div class="cw-card-cell" data-card-cell="${first}">`
+                + `<article class="cw-agent-card" data-card-id="${first}">INJECTED</article></div>`;
+            const post = (generation) => page.evaluate(`window.postMessage(JSON.parse(${JSON.stringify(JSON.stringify({
+                type: 'agentsTick',
+                mode: shape.mode,
+                density: shape.density,
+                generation,
+                cards: [{ cellId: first, html: injected }],
+            }))}), '*')`);
+
+            await post(shape.generation + 1);
+            await page.settle();
+            const ignored = await page.evaluate(
+                `document.getElementById('cw-main').textContent.indexOf('INJECTED')`,
+            );
+            assertEqual(ignored, -1, 'a tick from another generation is refused');
+
+            await post(shape.generation);
+            await page.settle();
+            const applied = await page.evaluate(
+                `document.getElementById('cw-main').textContent.indexOf('INJECTED')`,
+            );
+            assert(applied >= 0, 'the matching generation is applied');
+            return `generation ${shape.generation}: stale refused, current applied`;
+        },
+    },
+    {
+        id: 'step-5',
+        title: 'Completed mode: a clock jump is idle — durations are recorded, not ticking',
+        async run({ page, scene, pumpState, shot }) {
+            await goTo(page, scene, pumpState, 'agents', 'completed');
+            const postsBefore = scene.posts.length;
+            scene.clock.now = new Date(scene.clock.now.getTime() + 5 * 60_000);
+            const outcome = scene.tick();
+            assertEqual(outcome, 'idle', 'a completed-only grid has nothing to tick');
+            assertEqual(scene.posts.length, postsBefore, 'an idle tick posts nothing');
+            const view = await dom(page);
+            assertEqual(view.cardCount, 12, 'the Completed grid is intact');
+            await shot('phase9-step5-completed-idle');
+            return 'Completed: 12 cards · +5 min → 0 posts';
+        },
+    },
+];
+
+
 
 
 async function runChecks(browser, checks, createSession, outDir, keepHtml) {
@@ -2173,7 +2387,7 @@ function writeReport(outDir, extra) {
     const passed = results.filter((result) => result.ok).length;
     const failed = results.length - passed;
     const lines = [
-        '# Agent Observatory — Phase 4, 5 & 6 manual-step verification',
+        '# Agent Observatory — Phases 4–9 manual-step verification (browser-rendered)',
         '',
         `Generated: ${new Date().toISOString()}`,
         '',
@@ -2240,6 +2454,7 @@ async function main() {
         ...phase6Checks.map((check) => ({ ...check, phase: 'phase6' })),
         ...phase7Checks.map((check) => ({ ...check, phase: 'phase7' })),
         ...phase8Checks.map((check) => ({ ...check, phase: 'phase8' })),
+        ...phase9Checks.map((check) => ({ ...check, phase: 'phase9' })),
     ].filter((check) => !options.only || `${check.phase}/${check.id}`.includes(options.only));
 
     try {

@@ -37,4 +37,6 @@ export * from './agentDetailsModel';
 export * from './agentDetailsProvider';
 export * from './agentDrawerState';
 export * from './agentDetailsRenderer';
+export * from './agentLiveTick';
+export * from './agentTickScheduler';
 export * from './agentDashboardView';

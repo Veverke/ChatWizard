@@ -459,4 +459,102 @@ suite('Agent Dashboard — regression guards', () => {
         assert.ok(!/<script/i.test(post.mainHtml), 'the agent section ships no script of its own');
         assert.ok(!post.mainHtml.includes('onclick'), 'no inline event handler attributes');
     });
+
+/* ── Phase 9: refresh model, signature guard & the 1 Hz ticker ────────────── */
+
+function sleep(ms: number): Promise<void> {
+    return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+/**
+ * Poll until `predicate` holds. A real 1 Hz timer (here 5 ms) runs on the host's
+ * event loop, so a fixed sleep is a flake waiting to happen on a loaded machine;
+ * this waits for the observable outcome and still fails on a genuine hang.
+ */
+async function waitFor(predicate: () => boolean, timeoutMs = 3_000): Promise<boolean> {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+        if (predicate()) { return true; }
+        await sleep(10);
+    }
+    return predicate();
+}
+
+suite('Agent Dashboard — Phase 9 refresh & ticker', () => {
+    setup(() => { ChatWizardWorkspacePanel.close(); });
+    teardown(() => { ChatWizardWorkspacePanel.close(); });
+
+    test('an identical snapshot is not posted again; one changed execution is posted once', () => {
+        const harness = createHarness();
+        openHarness(harness);
+        const baseline = harness.posts.length;
+
+        harness.readModel.publish(canonicalSnapshot());
+        assert.strictEqual(harness.posts.length, baseline, 'an unchanged payload is skipped');
+
+        const changed = canonicalSnapshot();
+        // A Live page renders live executions only: change a row the grid shows.
+        const target = changed.all.findIndex((execution) => execution.endedAt === undefined);
+        assert.ok(target >= 0, 'the fixture has a live execution');
+        changed.all = changed.all.map((execution, index) => index === target
+            ? { ...execution, goal: 'A goal that changed' }
+            : execution);
+        harness.readModel.publish(changed);
+        assert.strictEqual(harness.posts.length, baseline + 1, 'one changed execution → exactly one post');
+        assert.ok(lastPost(harness).mainHtml.includes('A goal that changed'));
+    });
+
+    test('the 1 Hz ticker posts a patch only when a visible value moved, and stops on dispose', async () => {
+        const clock = { now: NOW_DATE };
+        const readModel = new StubReadModel(canonicalSnapshot());
+        const posts: unknown[] = [];
+        const view = new AgentDashboardView({
+            readModel,
+            maxCards: () => 500,
+            loadViewState: () => undefined,
+            saveViewState: () => undefined,
+            executeCommand: () => Promise.resolve(),
+            now: () => clock.now,
+            getThresholds: () => ({ activityWindowMinutes: 120, stuckAfterMinutes: 10 }),
+        });
+        const panel = ChatWizardWorkspacePanel.show({
+            defaultSection: () => 'agents',
+            isAgentsEnabled: () => true,
+            agents: view,
+            loadPersistedState: () => undefined,
+            savePersistedState: () => undefined,
+            executeCommand: () => Promise.resolve(),
+            post: (message) => { posts.push(message); },
+            tickMs: 5,
+            log: () => undefined,
+            onUnsupported: () => undefined,
+        });
+        assert.ok(panel, 'the workspace opens in this host');
+        panel!.handleMessage({ type: 'ready' });
+        const baseline = posts.length;
+
+        await sleep(40);
+        assert.strictEqual(posts.length, baseline, 'an unmoving clock ticks without posting');
+
+        const tickMessages = () => posts.slice(baseline)
+            .filter((message) => (message as { type?: string }).type === 'agentsTick');
+        clock.now = new Date(clock.now.getTime() + 3 * 60_000);
+        assert.ok(await waitFor(() => tickMessages().length > 0), 'a moved clock produces one patch');
+        await sleep(60);
+        const ticks = tickMessages();
+        assert.strictEqual(ticks.length, 1, 'one elapsed change → one patch; later ticks are idle');
+        const tick = ticks[0] as { cards: Array<{ cellId: string; html: string }>; generation: number };
+        assert.ok(tick.cards.length > 0, 'the patch carries the changed cards');
+        assert.ok(tick.cards[0].html.includes('data-card-cell='));
+        assert.strictEqual(tick.generation, readModel.snapshot.generation);
+
+        panel!.dispose();
+        const afterDispose = posts.length;
+        clock.now = new Date(clock.now.getTime() + 10 * 60_000);
+        await sleep(120);
+        assert.strictEqual(posts.length, afterDispose, 'dispose stops the ticker');
+        view.dispose();
+    });
+});
+
 });

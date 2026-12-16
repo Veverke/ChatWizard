@@ -13,10 +13,18 @@
  * if the host cannot present an editor Webview, the workspace is **not** opened
  * and the reason is reported (R32) instead of shipping a command that pretends
  * to work.
+ *
+ * Phase 9 adds exactly two responsibilities: the **render-signature guard** (an
+ * unchanged payload is not posted) and the **1 Hz ticker** (`AgentTickScheduler`
+ * → `AgentDashboardView.tick()` → an `agentsTick` patch, a full re-post on a
+ * rebuild, or nothing). Both stop with the panel, and both are gated on the
+ * Agents route **and** tab visibility, so a hidden workspace costs zero work.
  */
 
 import * as vscode from 'vscode';
 import { AgentDashboardView, AgentSnapshotPost } from '../agents/agentDashboardView';
+import { AgentTickFrame, agentPayloadSignature } from '../agents/agentLiveTick';
+import { AgentTickScheduler } from '../agents/agentTickScheduler';
 import { chatsProxyFor } from './chatsWorkspace';
 import {
     deserializeWorkspaceState,
@@ -67,6 +75,12 @@ export interface ChatWizardWorkspaceDeps {
     isSupported?: () => boolean;
     /** Transport seam: the host E2E collects posts; production posts to the webview. */
     post?: (message: unknown) => void;
+    /**
+     * Phase 9: the 1 Hz recompute cadence. Defaults to
+     * `AGENT_TICK_INTERVAL_MS` (1 000 ms); `<= 0` disables the timer (tests that
+     * drive `tick()` themselves, or an operator opt-out).
+     */
+    tickMs?: number;
     log?: (line: string) => void;
     /** Called once with the reason when the host cannot show the workspace. */
     onUnsupported?: (reason: string) => void;
@@ -99,6 +113,10 @@ export class ChatWizardWorkspacePanel {
     private _disposed = false;
     /** A payload skipped while the panel was hidden (posted when it returns). */
     private _pendingPost = false;
+    /** Phase 9: the signature of the last payload that was actually posted. */
+    private _lastPostSignature: string | undefined;
+    /** Phase 9: the one timer of the section (visible + agents route only). */
+    private readonly _ticker: AgentTickScheduler | undefined;
 
     private constructor(panel: vscode.WebviewPanel, deps: ChatWizardWorkspaceDeps, state: WorkspaceLayoutState) {
         this._panel = panel;
@@ -107,6 +125,13 @@ export class ChatWizardWorkspacePanel {
         ChatWizardWorkspacePanel._current = this;
 
         panel.webview.options = { enableScripts: true };
+        this._ticker = deps.agents
+            ? new AgentTickScheduler({
+                tick: () => this._tick(),
+                intervalMs: deps.tickMs,
+                log: (line) => this._log(line),
+            })
+            : undefined;
         this._syncAgentsSection();
         panel.webview.html = renderWorkspaceShell({ state, context: this._shellContext() });
 
@@ -114,8 +139,10 @@ export class ChatWizardWorkspacePanel {
             panel.webview.onDidReceiveMessage((message: unknown) => this.handleMessage(message)),
             panel.onDidDispose(() => this._forget()),
             // A background tab costs nothing (§3.6): the payload that was
-            // skipped while hidden is built once the tab is visible again.
+            // skipped while hidden is built once the tab is visible again, and
+            // the 1 Hz ticker stops for as long as the tab is not visible.
             panel.onDidChangeViewState((event) => {
+                this._syncTicker();
                 if (event.webviewPanel.visible && this._pendingPost) { this.postNavigation(); }
             }),
         );
@@ -267,6 +294,21 @@ export class ChatWizardWorkspacePanel {
         this._pendingPost = false;
         const context = this._shellContext();
         const view = buildWorkspaceViewModel(this._state, context);
+        const snapshot = context.agentsEnabled && this._state.route.section === 'agents'
+            ? this._deps.agents?.snapshotPost() ?? null
+            : null;
+        // Render-signature guard (Phase 9): an unchanged payload is not posted.
+        // Without it, a refresh that changed nothing would repaint the grid and
+        // could move scroll or steal focus every second the dashboard is open.
+        const signature = agentPayloadSignature({
+            route: routeKey(this._state.route),
+            navHtml: view.navHtml,
+            mainHtml: view.mainHtml,
+            announcement: view.announcement,
+            snapshot,
+        });
+        if (signature === this._lastPostSignature) { return; }
+        this._lastPostSignature = signature;
         const payload: WorkspaceNavigationMessage = {
             type: 'navigation',
             route: { section: this._state.route.section, sub: this._state.route.sub },
@@ -274,21 +316,79 @@ export class ChatWizardWorkspacePanel {
             mainHtml: view.mainHtml,
             announcement: view.announcement,
             agents: { enabled: context.agentsEnabled },
-            snapshot: context.agentsEnabled && this._state.route.section === 'agents'
-                ? this._deps.agents?.snapshotPost() ?? null
-                : null,
+            snapshot,
         };
-        if (this._deps.post) {
-            this._deps.post(payload);
-            return;
-        }
-        void this._panel.webview.postMessage(payload);
+        this._post(payload);
     }
 
     dispose(): void {
         if (this._disposed) { return; }
         this._forget();
         this._panel.dispose();
+    }
+
+    // ── Phase 9: the tick ───────────────────────────────────────────────────
+
+    /**
+     * One tick, as the timer runs it.
+     *
+     * `patch` posts only the changed cells (plus the drawer's elapsed value);
+     * `rebuild` posts the full navigation payload because a status transition
+     * moved the summary strip; `idle` posts nothing at all.
+     */
+    private _tick(): void {
+        const outcome = this._deps.agents?.tick();
+        if (!outcome || outcome.kind === 'idle') { return; }
+        if (outcome.kind === 'rebuild') {
+            this.postNavigation();
+            return;
+        }
+        this._postTick(outcome.frame);
+    }
+
+    /** The tick payload: no signatures, no section HTML — only what moved. */
+    private _postTick(frame: AgentTickFrame): void {
+        if (this._disposed) { return; }
+        if (!this._deps.post && this._panel.visible === false) { return; }
+        this._post({
+            type: 'agentsTick',
+            mode: frame.mode,
+            density: frame.density,
+            generation: frame.generation,
+            cards: frame.cards,
+            drawer: frame.drawer,
+        });
+    }
+
+    /**
+     * The timer runs only while the Agents section is on screen **and** the tab
+     * itself is visible. Everything else costs zero work (§3.6).
+     */
+    private _syncTicker(): void {
+        if (!this._ticker) { return; }
+        const active = !this._disposed
+            && this._state.route.section === 'agents'
+            && this._isAgentsEnabled()
+            && (this._deps.post !== undefined || this._panel.visible !== false);
+        this._ticker.setActive(active);
+    }
+
+    /** A broken settings read must not stop the panel from working. */
+    private _isAgentsEnabled(): boolean {
+        try {
+            return this._deps.isAgentsEnabled();
+        } catch {
+            return true;
+        }
+    }
+
+    /** The one transport (Facade): the harness collector, or the panel's webview. */
+    private _post(message: unknown): void {
+        if (this._deps.post) {
+            this._deps.post(message);
+            return;
+        }
+        void this._panel.webview.postMessage(message);
     }
 
     // ── Internals ───────────────────────────────────────────────────────────
@@ -362,6 +462,9 @@ export class ChatWizardWorkspacePanel {
             agentsEnabled,
             agentsNotice: notice && notice.trim() !== '' ? notice : undefined,
             agentsSectionHtml,
+            // The manifest the tick is allowed to patch: stamped on `<main>` so
+            // the webview refuses a patch aimed at a grid it no longer shows.
+            agentsGeneration: agentsSectionHtml ? this._deps.agents?.snapshot.generation : undefined,
         };
     }
 
@@ -372,10 +475,12 @@ export class ChatWizardWorkspacePanel {
      */
     private _syncAgentsSection(): void {
         const agents = this._deps.agents;
-        if (!agents) { return; }
-        const onAgents = this._state.route.section === 'agents';
-        if (onAgents) { agents.setRoute(String(this._state.route.sub)); }
-        agents.setVisible(onAgents);
+        if (agents) {
+            const onAgents = this._state.route.section === 'agents';
+            if (onAgents) { agents.setRoute(String(this._state.route.sub)); }
+            agents.setVisible(onAgents);
+        }
+        this._syncTicker();
     }
 
     private _persist(): void {
@@ -390,6 +495,10 @@ export class ChatWizardWorkspacePanel {
     private _forget(): void {
         if (this._disposed) { return; }
         this._disposed = true;
+        this._lastPostSignature = undefined;
+        // The tick must stop before anything else: a timer surviving dispose is
+        // the leak class Phase 9's guards exist for.
+        this._ticker?.dispose();
         // The controller outlives the panel; it must stop observing for it.
         this._deps.agents?.setVisible(false);
         if (ChatWizardWorkspacePanel._current === this) {

@@ -94,6 +94,12 @@ export interface WorkspaceShellContext {
      * declared placeholder instead of pretending a grid exists.
      */
     agentsSectionHtml?: string;
+    /**
+     * The snapshot generation the section's HTML was rendered from (Phase 9).
+     * The shell stamps it on `<main>`; a `agentsTick` patch is applied only when
+     * it matches, so a tick can never repaint a grid a later refresh replaced.
+     */
+    agentsGeneration?: number;
 }
 
 /** The payload the shell renderer produces for one route. */
