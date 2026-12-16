@@ -238,34 +238,39 @@ suite('AgentDashboardView — modes', () => {
 });
 
 
-suite('AgentDashboardView — activation, refresh and failure', () => {
-    test('activating a card opens the parent session (the documented interim behaviour)', () => {
+suite('AgentDashboardView — the details drawer supersedes card activation (Phase 8)', () => {
+    test('a card click opens the drawer and never navigates', () => {
         const { view, executed, readModel } = harness();
-        assert.strictEqual(view.handleMessage({ type: 'activateCard', sessionId: 'session-1' }), true);
+        assert.strictEqual(view.handleMessage({ type: 'openAgentDetails', executionId: 'live-running-0', region: 'card' }), true);
 
-        // The command takes a summary and reads `summary.id`, so the argument must
-        // be an object — a bare id string resolved to `undefined` and every click
-        // reported `Session not found: undefined` in a real window.
-        assert.deepStrictEqual(executed, [['chatwizard.openSession', { id: 'session-1' }]]);
-        assert.deepStrictEqual(readModel.refreshes, [], 'activation never re-queries');
+        assert.strictEqual(view.drawer.open, true);
+        assert.strictEqual(view.drawer.executionId, 'live-running-0');
+        assert.strictEqual(view.drawer.focus, 'overview');
+        assert.deepStrictEqual(executed, [], 'inspection is not navigation (G.1)');
+        assert.deepStrictEqual(readModel.refreshes, [], 'opening details never re-queries');
     });
 
-    test('the activation argument is a summary `chatwizard.openSession` can resolve', () => {
+    test('`openSession` is the drawer\'s one navigation action and passes a summary', () => {
         const { view, executed } = harness();
-        view.handleMessage({ type: 'activateCard', sessionId: 'session-1' });
+        view.handleMessage({ type: 'openAgentDetails', executionId: 'live-running-0', region: 'card' });
+        view.handleMessage({ type: 'openSession', sessionId: 'session-1' });
 
+        // `chatwizard.openSession` reads `summary.id`, so a string never resolves.
+        assert.deepStrictEqual(executed, [['chatwizard.openSession', { id: 'session-1' }]]);
         const [, argument] = executed[0];
-        assert.strictEqual(typeof argument, 'object', 'the command reads `summary.id`, so a string never resolves');
+        assert.strictEqual(typeof argument, 'object');
         assert.strictEqual((argument as { id?: unknown }).id, 'session-1');
     });
 
-    test('an activation without a session id is ignored and reported once', () => {
-        const { view, executed, logs } = harness();
-        view.handleMessage({ type: 'activateCard' });
-        view.handleMessage({ type: 'activateCard', sessionId: '   ' });
+    test('opening details without an id, or for a row outside the grid, is ignored and reported once', () => {
+        const { view, logs } = harness();
+        view.handleMessage({ type: 'openAgentDetails' });
+        view.handleMessage({ type: 'openAgentDetails', executionId: '   ' });
+        view.handleMessage({ type: 'openAgentDetails', executionId: 'not-in-this-grid' });
 
-        assert.deepStrictEqual(executed, []);
-        assert.strictEqual(logs.filter((line) => line.includes('without a session id')).length, 1);
+        assert.strictEqual(view.drawer.open, false, 'a drawer never describes a card nobody can see');
+        assert.strictEqual(logs.filter((line) => line.includes('without an execution id')).length, 1);
+        assert.strictEqual(logs.filter((line) => line.includes('not in the grid')).length, 1);
     });
 
     test('a command that throws is logged and never escapes the message loop', () => {
@@ -278,10 +283,21 @@ suite('AgentDashboardView — activation, refresh and failure', () => {
             log: (line) => { logs.push(line); },
         });
 
-        assert.strictEqual(view.handleMessage({ type: 'activateCard', sessionId: 'session-1' }), true);
+        assert.strictEqual(view.handleMessage({ type: 'openSession', sessionId: 'session-1' }), true);
         assert.ok(logs.some((line) => line.includes('command missing')));
     });
 
+    test('the retired `activateCard` intent does nothing at all', () => {
+        const { view, executed, readModel } = harness();
+        assert.strictEqual(view.handleMessage({ type: 'activateCard', sessionId: 'session-1' }), false,
+            'the superseded intent is not recognised');
+        assert.deepStrictEqual(executed, []);
+        assert.strictEqual(readModel.refreshes.length, 0);
+        assert.strictEqual(view.drawer.open, false);
+    });
+});
+
+suite('AgentDashboardView — refresh and failure', () => {
     test('refresh asks the read model once and re-renders the new snapshot', async () => {
         const { view, readModel } = harness(emptySnapshot());
         readModel.refreshImpl = () => {

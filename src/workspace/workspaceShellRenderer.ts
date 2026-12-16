@@ -17,6 +17,7 @@
 import { escapeHtml } from '../views/sessionRenderer';
 import { cwThemeCss } from '../webview/cwTheme';
 import { agentDashboardCss } from '../agents/agentCardRenderer';
+import { agentDrawerCss } from '../agents/agentDetailsRenderer';
 import { agentFilterBarCss } from '../agents/agentFilterBar';
 import { agentOutcomeEncodingCss } from '../agents/agentOutcomeEncoding';
 import { agentStatusEncodingCss } from '../agents/agentStatusEncoding';
@@ -350,6 +351,18 @@ const WORKSPACE_SCRIPT = `
   }
 
   var lastDensity = currentDensity();
+  /** Wide is 700 px or more, otherwise narrow (Appendix G.3): one observer, one decision. */
+  var lastLayout = '';
+
+  function measureLayout() {
+    if (!main) { return; }
+    var width = main.getBoundingClientRect().width;
+    if (!width) { return; }
+    var layout = width >= 700 ? 'wide' : 'narrow';
+    if (layout === lastLayout) { return; }
+    lastLayout = layout;
+    post({ type: 'setLayout', layout: layout });
+  }
 
   /**
    * What a focused element is, across a re-render (Phase 5 + Phase 7).
@@ -367,6 +380,14 @@ const WORKSPACE_SCRIPT = `
     if (ack) { return 'ack:' + ack; }
     var filterStatus = el.getAttribute('data-filter-status');
     if (filterStatus) { return 'status:' + filterStatus; }
+    // Drawer (Phase 8): the tab, its heading and its actions keep focus.
+    var drawerTab = el.getAttribute('data-drawer-section');
+    if (drawerTab) { return 'dt:' + drawerTab; }
+    var drawerHeading = el.getAttribute('data-drawer-heading');
+    if (drawerHeading) { return 'dh:' + drawerHeading; }
+    if (el.hasAttribute('data-drawer-back')) { return 'dback'; }
+    if (el.hasAttribute('data-drawer-close')) { return 'dclose'; }
+    if (el.hasAttribute('data-open-session')) { return 'dsession'; }
     var card = el.getAttribute('data-card-id');
     if (card) { return 'card:' + card; }
     if (el.getAttribute('role') === 'tab' && el.getAttribute('data-agent-mode')) {
@@ -389,6 +410,11 @@ const WORKSPACE_SCRIPT = `
     if (!key || !main) { return null; }
     var selector = '';
     if (key.indexOf('card:') === 0) { selector = '[data-card-id="' + escapeValue(key.slice(5)) + '"]'; }
+    else if (key.indexOf('dt:') === 0) { selector = '[data-drawer-section="' + escapeValue(key.slice(3)) + '"]'; }
+    else if (key.indexOf('dh:') === 0) { selector = '[data-drawer-heading="' + escapeValue(key.slice(3)) + '"]'; }
+    else if (key === 'dback') { selector = '[data-drawer-back]'; }
+    else if (key === 'dclose') { selector = '[data-drawer-close]'; }
+    else if (key === 'dsession') { selector = '[data-open-session]'; }
     else if (key.indexOf('mode:') === 0) {
       // The tab, not the .cw-agents-section container: that div carries the same
       // data-agent-mode value but cannot take focus, so focusing it would
@@ -458,6 +484,10 @@ const WORKSPACE_SCRIPT = `
     var previous = captureFocus();
     var previousMain = captureMainFocus();
     var scrollTop = main ? main.scrollTop : 0;
+    // The drawer's focus contract (G.4) survives a re-render: remember whether
+    // it was open and which card opened it.
+    var previousDrawer = main ? main.querySelector('#cw-agent-drawer') : null;
+    var drawerReturn = previousDrawer ? previousDrawer.getAttribute('data-drawer-return') : '';
     nav.innerHTML = payload.navHtml;
     if (main) {
       main.innerHTML = payload.mainHtml;
@@ -466,12 +496,34 @@ const WORKSPACE_SCRIPT = `
     lastDensity = currentDensity();
     var target = findByKey(previous);
     if (target && typeof target.focus === 'function') { target.focus(); }
-    var mainTarget = findMainByKey(previousMain.key);
-    if (mainTarget && typeof mainTarget.focus === 'function') {
-      mainTarget.focus();
-      // A re-render must not move the caret out of the middle of a typed goal.
-      if (previousMain.start !== null && typeof mainTarget.setSelectionRange === 'function') {
-        try { mainTarget.setSelectionRange(previousMain.start, previousMain.end); } catch (error) { /* not a text input */ }
+    var drawer = main ? main.querySelector('#cw-agent-drawer') : null;
+    if (drawer) {
+      if (!previousDrawer || previousMain.key === '') {
+        // Opened: focus moves to the selected section's heading (G.4).
+        var heading = drawer.querySelector('[data-drawer-heading]:not([hidden])')
+          || drawer.querySelector('[data-drawer-section][aria-selected="true"]');
+        if (heading && typeof heading.focus === 'function') { heading.focus(); }
+      } else {
+        var drawerTarget = findMainByKey(previousMain.key);
+        if (drawerTarget && typeof drawerTarget.focus === 'function') { drawerTarget.focus(); }
+      }
+    } else if (previousDrawer && drawerReturn) {
+      // Closed: focus returns to the card that opened it, scrolled into view (G.4).
+      var origin = main.querySelector('[data-card-id="' + escapeValue(drawerReturn) + '"]');
+      if (origin && typeof origin.focus === 'function') {
+        origin.focus();
+        if (typeof origin.scrollIntoView === 'function') {
+          origin.scrollIntoView({ block: 'nearest' });
+        }
+      }
+    } else {
+      var mainTarget = findMainByKey(previousMain.key);
+      if (mainTarget && typeof mainTarget.focus === 'function') {
+        mainTarget.focus();
+        // A re-render must not move the caret out of the middle of a typed goal.
+        if (previousMain.start !== null && typeof mainTarget.setSelectionRange === 'function') {
+          try { mainTarget.setSelectionRange(previousMain.start, previousMain.end); } catch (error) { /* not a text input */ }
+        }
       }
     }
     var status = document.getElementById('cw-status');
@@ -492,13 +544,28 @@ const WORKSPACE_SCRIPT = `
 
   main.addEventListener('click', function (event) {
     var target = event.target && event.target.closest
-      ? event.target.closest('[role="tab"][data-agent-mode],[data-card-id],[data-agents-retry],[data-open-chats],'
+      ? event.target.closest('[role="tab"][data-agent-mode],[data-card-id],[data-region],[data-drawer-section],'
+        + '[data-drawer-close],[data-drawer-back],[data-open-session],[data-agents-retry],[data-open-chats],'
         + '[data-ack-id],[data-filter-status],[data-filter-problematic],[data-filter-conversations],'
         + '[data-filter-clear],[data-filter-widen],[data-filter-session]')
       : null;
     if (!target) { return; }
 
-    // ── Acknowledgement (Phase 7) ────────────────────────────────────────
+    // Drawer controls (Phase 8).
+    var drawerSection = target.getAttribute('data-drawer-section');
+    if (drawerSection) { post({ type: 'setDetailsFocus', section: drawerSection }); return; }
+    if (target.hasAttribute('data-drawer-close') || target.hasAttribute('data-drawer-back')) {
+      var drawer = main.querySelector('#cw-agent-drawer');
+      post({
+        type: 'closeDetails',
+        returnFocusTo: drawer ? drawer.getAttribute('data-drawer-return') : null
+      });
+      return;
+    }
+    var openSessionId = target.getAttribute('data-open-session');
+    if (openSessionId) { post({ type: 'openSession', sessionId: openSessionId }); return; }
+
+    // Acknowledgement (Phase 7).
     var ackId = target.getAttribute('data-ack-id');
     if (ackId) {
       post({
@@ -536,8 +603,16 @@ const WORKSPACE_SCRIPT = `
 
     var mode = target.getAttribute('data-agent-mode');
     if (mode) { post({ type: 'setMode', mode: mode }); return; }
-    var sessionIdForCard = target.getAttribute('data-session-id');
-    if (sessionIdForCard) { post({ type: 'activateCard', sessionId: sessionIdForCard }); return; }
+
+    // Card regions (Phase 8, G.1): a click opens the drawer at the region's
+    // section. It no longer opens the session — that lives in Open session.
+    var card = target.closest('[data-card-id]');
+    if (card) {
+      var regionEl = target.closest('[data-region]');
+      var region = regionEl && card.contains(regionEl) ? regionEl.getAttribute('data-region') : 'card';
+      post({ type: 'openAgentDetails', executionId: card.getAttribute('data-card-id'), region: region });
+      return;
+    }
     if (target.hasAttribute('data-agents-retry')) { post({ type: 'refresh' }); return; }
     post({ type: 'openChatsFeature', sub: target.getAttribute('data-open-chats') });
   });
@@ -623,7 +698,49 @@ const WORKSPACE_SCRIPT = `
 
     if ((key === 'Enter' || key === ' ' || key === 'Spacebar') && active.getAttribute('data-card-id')) {
       event.preventDefault();
-      post({ type: 'activateCard', sessionId: active.getAttribute('data-session-id') });
+      // G.1: Enter/Space activates the card's default region (Overview).
+      post({ type: 'openAgentDetails', executionId: active.getAttribute('data-card-id'), region: 'card' });
+      return;
+    }
+
+    if (active.getAttribute('data-drawer-section')
+      && (key === 'ArrowRight' || key === 'ArrowLeft' || key === 'Home' || key === 'End')) {
+      var drawerTabs = Array.prototype.slice.call(main.querySelectorAll('[data-drawer-section]'));
+      if (drawerTabs.length === 0) { return; }
+      var drawerIndex = drawerTabs.indexOf(active);
+      var nextDrawerIndex = drawerIndex;
+      if (key === 'ArrowRight') { nextDrawerIndex = drawerIndex < 0 ? 0 : (drawerIndex + 1) % drawerTabs.length; }
+      if (key === 'ArrowLeft') { nextDrawerIndex = drawerIndex <= 0 ? drawerTabs.length - 1 : drawerIndex - 1; }
+      if (key === 'Home') { nextDrawerIndex = 0; }
+      if (key === 'End') { nextDrawerIndex = drawerTabs.length - 1; }
+      event.preventDefault();
+      var nextDrawerTab = drawerTabs[nextDrawerIndex];
+      post({ type: 'setDetailsFocus', section: nextDrawerTab.getAttribute('data-drawer-section') });
+      nextDrawerTab.focus();
+      return;
+    }
+
+    if (key === 'Escape') {
+      var openDrawerEl = main.querySelector('#cw-agent-drawer');
+      if (openDrawerEl) {
+        event.preventDefault();
+        post({ type: 'closeDetails', returnFocusTo: openDrawerEl.getAttribute('data-drawer-return') });
+      }
+      return;
+    }
+
+    if (key === 'Tab') {
+      // Only narrow traps focus: in wide the grid must stay usable (G.4).
+      var trap = main.querySelector('#cw-agent-drawer[data-drawer-layout="narrow"]');
+      if (!trap) { return; }
+      var focusables = Array.prototype.slice.call(trap.querySelectorAll(
+        'button, [href], input, select, textarea, [tabindex]:not([tabindex="-1"])'
+      )).filter(function (el) { return el.offsetParent !== null; });
+      if (focusables.length === 0) { return; }
+      var firstFocusable = focusables[0];
+      var lastFocusable = focusables[focusables.length - 1];
+      if (!event.shiftKey && active === lastFocusable) { event.preventDefault(); firstFocusable.focus(); }
+      if (event.shiftKey && active === firstFocusable) { event.preventDefault(); lastFocusable.focus(); }
     }
   });
 
@@ -649,11 +766,17 @@ const WORKSPACE_SCRIPT = `
     render(message);
   });
 
+  // One observation point drives both the density tier (Appendix F) and the
+  // drawer layout (Appendix G.3) — never a second observer.
   if (typeof window.ResizeObserver === 'function' && main) {
-    var densityObserver = new window.ResizeObserver(function () { measureDensity(); });
-    densityObserver.observe(main);
+    var sizeObserver = new window.ResizeObserver(function () {
+      measureDensity();
+      measureLayout();
+    });
+    sizeObserver.observe(main);
   }
 
+  measureLayout();
   post({ type: 'ready' });
 })();
 `;
@@ -683,6 +806,7 @@ export function renderWorkspaceShell(options: WorkspaceShellOptions): string {
 ${cwThemeCss()}
 ${WORKSPACE_CSS}
 ${agentDashboardCss()}
+${agentDrawerCss()}
 ${agentFilterBarCss()}
 ${agentStatusEncodingCss()}
 ${agentOutcomeEncodingCss()}

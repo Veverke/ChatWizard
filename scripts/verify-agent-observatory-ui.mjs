@@ -2,7 +2,7 @@
 /**
  * scripts/verify-agent-observatory-ui.mjs
  *
- * Executes the **Phase 4, Phase 5, Phase 6 and Phase 7 manual steps** of
+ * Executes the **Phase 4, Phase 5, Phase 6, Phase 7 and Phase 8 manual steps** of
  * `docs/chat-wizard/planned/priority/work-plan-agent-observatory-mvp.md` as
  * repeatable, observable checks — without a hand-driven VS Code window.
  *
@@ -54,6 +54,8 @@ function fromOut(relative) {
 }
 
 const { AgentDashboardView } = fromOut('src/agents/agentDashboardView.js');
+const { sessionAgentDetailsProvider } = fromOut('src/agents/agentDetailsProvider.js');
+const { DRAWER_VIEW_CHANGED_NOTICE } = fromOut('src/agents/agentDrawerState.js');
 const { buildAgentSnapshot, applyAcknowledgement } = fromOut('src/agents/agentRegistry.js');
 const { mergeAgentScopes } = fromOut('src/agents/sources/agentSource.js');
 const { DemoAgentSource } = fromOut('src/agents/sources/demoAgentSource.js');
@@ -116,6 +118,53 @@ function createScene({ completedCount = 12, liveCount = 27, viewState } = {}) {
     const listeners = new Set();
     const acknowledged = new Set();
     let failNextRefresh = null;
+    /** Phase 8: the drawer's clock (a tick moves it without a data read). */
+    const clock = { now: NOW };
+    /** Phase 8: sessions whose source record is "pruned" (the log store throws). */
+    const pruned = new Set();
+    const detailReads = [];
+
+    /** A deterministic DEMO event slice, at the times a drawer wants to show. */
+    function demoEvents(fromIso) {
+        const from = Date.parse(fromIso) || NOW.getTime();
+        const at = (minutes) => new Date(from + minutes * 60_000).toISOString();
+        return [
+            {
+                id: 'demo-tool-1', timestamp: at(2), tool: 'copilot', type: 'toolCall',
+                toolName: 'readFile', arguments: { file_path: 'src/agents/agentRegistry.ts' },
+                success: true, durationMs: 1_200,
+            },
+            {
+                id: 'demo-cmd-1', timestamp: at(4), tool: 'copilot', type: 'command',
+                commandText: 'npm run test:fast', exitCode: 0, shell: 'pwsh',
+            },
+            {
+                id: 'demo-tool-2', timestamp: at(6), tool: 'copilot', type: 'toolCall',
+                toolName: 'readFile', arguments: { file_path: 'src/agents/agentRegistry.ts' },
+                success: true, durationMs: 800,
+            },
+            {
+                id: 'demo-err-1', timestamp: at(7), tool: 'copilot', type: 'error',
+                message: 'Command failed: npm run test:perf (exit 1)', severity: 'error',
+            },
+            {
+                id: 'demo-step-1', timestamp: at(8), tool: 'copilot', type: 'plannerStep',
+                description: 'Read the registry', stepType: 'execute', status: 'completed',
+            },
+            {
+                id: 'demo-step-2', timestamp: at(9), tool: 'copilot', type: 'plannerStep',
+                description: 'Add the drawer state machine', stepType: 'execute', status: 'in-progress',
+            },
+        ];
+    }
+
+    const detailLog = {
+        getEvents(filter) {
+            detailReads.push(filter);
+            if (pruned.has(filter.sessionId)) { throw new Error('source record pruned'); }
+            return demoEvents(filter.from);
+        },
+    };
 
     const readModel = {
         getSnapshot: () => snapshot,
@@ -137,6 +186,15 @@ function createScene({ completedCount = 12, liveCount = 27, viewState } = {}) {
         },
     };
 
+    /** Phase 8: the drawer's provider — real class, DEMO event slice. */
+    const details = sessionAgentDetailsProvider({
+        readModel,
+        logSource: detailLog,
+        eventLimit: () => 50,
+        now: () => clock.now,
+        log: (line) => { logs.push(line); },
+    });
+
     const agents = new AgentDashboardView({
         readModel,
         maxCards: () => 500,
@@ -146,8 +204,12 @@ function createScene({ completedCount = 12, liveCount = 27, viewState } = {}) {
             acknowledge: (id) => { acknowledged.add(id); },
             unacknowledge: (id) => { acknowledged.delete(id); },
         },
+        // Phase 8: the drawer's real provider, reading a deterministic DEMO slice
+        // (the demo source is synthetic, so its events are too — `DEMO` is shown).
+        details,
+        eventLimit: () => 50,
         executeCommand: (command, ...args) => { commands.push([command, ...args]); return Promise.resolve(); },
-        now: () => NOW,
+        now: () => clock.now,
         log: (line) => { logs.push(line); },
     });
 
@@ -224,6 +286,10 @@ function createScene({ completedCount = 12, liveCount = 27, viewState } = {}) {
         get snapshot() { return snapshot; },
         setSnapshot(next) { snapshot = next; },
         failNextRefresh(message) { failNextRefresh = message; },
+        clock,
+        detailReads,
+        pruneSession(sessionId) { pruned.add(sessionId); },
+        details,
         agents,
         readModel,
         listeners,
@@ -236,7 +302,7 @@ function createScene({ completedCount = 12, liveCount = 27, viewState } = {}) {
         handle,
         postNavigation,
         syncAgentsSection,
-        dispose() { unsubscribe.dispose(); agents.dispose(); },
+        dispose() { unsubscribe.dispose(); agents.dispose(); details.dispose(); },
         lastPost() { return posts[posts.length - 1]; },
         shellHtml() { return renderWorkspaceShell({ state, context: shellContext() }); },
     };
@@ -683,6 +749,63 @@ async function dom(page) {
                     label: text(button),
                 }))
                 : [],
+            onDensity: cards.length > 0 ? cards[0].getAttribute('data-density') : null,
+            regions: cards.length > 0
+                ? [cards[0], ...Array.from(cards[0].querySelectorAll('[data-region]'))]
+                    .filter((el) => el.getAttribute('data-region'))
+                    .map((el) => ({
+                        region: el.getAttribute('data-region'),
+                        title: el.getAttribute('title') || '',
+                        ariaLabel: el.getAttribute('aria-label') || '',
+                    }))
+                    .filter((entry, index, all) => all.findIndex((other) => other.region === entry.region) === index)
+                : [],
+            drawer: (() => {
+                const drawer = main && main.querySelector('#cw-agent-drawer');
+                if (!drawer) { return null; }
+                const tabs = Array.from(drawer.querySelectorAll('[role="tab"]'));
+                return {
+                    id: drawer.getAttribute('data-drawer-id'),
+                    layout: drawer.getAttribute('data-drawer-layout'),
+                    returnFocus: drawer.getAttribute('data-drawer-return'),
+                    width: drawer.getBoundingClientRect().width,
+                    back: !!drawer.querySelector('[data-drawer-back]'),
+                    close: !!drawer.querySelector('[data-drawer-close]'),
+                    title: text(drawer.querySelector('[data-drawer-title]')),
+                    selected: tabs.filter((tab) => tab.getAttribute('aria-selected') === 'true')
+                        .map((tab) => tab.getAttribute('data-drawer-section')),
+                    tabCount: tabs.length,
+                    elapsed: text(drawer.querySelector('[data-drawer-elapsed]')),
+                    status: meta(drawer.querySelector('[data-drawer-status]'), 'data-drawer-status'),
+                    outcome: meta(drawer.querySelector('[data-drawer-outcome]'), 'data-drawer-outcome'),
+                    session: text(drawer.querySelector('[data-drawer-session] code')),
+                    evidence: text(drawer.querySelector('[data-drawer-evidence]')),
+                    openSession: !!drawer.querySelector('[data-open-session]'),
+                    acknowledge: Array.from(drawer.querySelectorAll('[data-ack-id]')).map((button) => ({
+                        id: button.getAttribute('data-ack-id'),
+                        acknowledged: button.getAttribute('data-ack-acknowledged'),
+                        label: text(button),
+                    })),
+                    pruned: !!drawer.querySelector('[data-drawer-unavailable]'),
+                    toolStatuses: Array.from(drawer.querySelectorAll('[data-tool-status]'))
+                        .map((row) => row.getAttribute('data-tool-status')),
+                    stepStates: Array.from(drawer.querySelectorAll('[data-step-state]'))
+                        .map((row) => row.getAttribute('data-step-state')),
+                    demo: !!drawer.querySelector('.cw-badge-demo'),
+                    operation: text(drawer.querySelector('[data-drawer-operation]')),
+                    stall: meta(drawer.querySelector('[data-drawer-stall]'), 'data-drawer-stall'),
+                    tabTitles: Array.from(drawer.querySelectorAll('[data-region]')).map((el) => el.getAttribute('title') || ''),
+                    activeElement: document.activeElement && drawer.contains(document.activeElement)
+                        ? {
+                            drawerSection: document.activeElement.getAttribute('data-drawer-section'),
+                            drawerHeading: document.activeElement.getAttribute('data-drawer-heading'),
+                            back: document.activeElement.hasAttribute('data-drawer-back'),
+                            close: document.activeElement.hasAttribute('data-drawer-close'),
+                        }
+                        : null,
+                };
+            })(),
+            activeCard: active && active.getAttribute ? active.getAttribute('data-card-id') : null,
             proxyButton: meta(main && main.querySelector('[data-open-chats]'), 'data-open-chats'),
             proxyNote: text(main && main.querySelector('.cw-note')),
             panelTitle: text(main && main.querySelector('.cw-panel-title')),
@@ -1183,7 +1306,7 @@ const phase5Checks = [
     },
     {
         id: 'step-5',
-        title: 'Hover facts are on every card, and clicking a card opens the parent session (the recorded interim)',
+        title: 'Hover facts are on every card, and clicking a card opens the details drawer (Phase 8 supersedes the interim)',
         async run({ page, scene, pumpState }) {
             const before = await dom(page);
             const target = before.cards[0];
@@ -1194,11 +1317,14 @@ const phase5Checks = [
 
             await page.clickSelector('.cw-agent-card');
             await pump(page, scene, pumpState);
-            assertEqual(scene.commands.length, 1, 'clicking a card runs exactly one command');
-            assertEqual(scene.commands[0][0], 'chatwizard.openSession', 'the interim activation opens the parent session');
-            assertEqual(scene.commands[0][1] && scene.commands[0][1].id, target.sessionId,
-                'the command takes a summary and reads `summary.id`, so a bare string would resolve to undefined');
+            // Phase 8 rewrote this assertion: a card click inspects, it does not navigate.
+            assertEqual(scene.commands.length, 0, 'clicking a card runs no command');
+            const opened = await dom(page);
+            assert(opened.drawer, 'the drawer opens instead');
+            assertEqual(opened.drawer.id, target.cardId, 'and describes the card that was clicked');
             assertEqual(scene.refreshes.length, 0, 'activation is not a refresh');
+            await page.pressKey('Escape', 'Escape', 27);
+            await pump(page, scene, pumpState);
 
             await clickMode(page, scene, pumpState, 'completed');
             const completedTooltip = await page.evaluate(`(() => {
@@ -1215,7 +1341,7 @@ const phase5Checks = [
             assert(completedTooltip.badge.length > 0, 'the completed card shows an outcome badge');
             await clickMode(page, scene, pumpState, 'live');
             await pump(page, scene, pumpState);
-            return `interim activation: ${scene.commands[0][0]}({ id: ${scene.commands[0][1].id} })`;
+            return `click a card → drawer ${opened.drawer.id} · no command run`;
         },
     },
     {
@@ -1255,17 +1381,36 @@ const phase5Checks = [
 
             await page.pressKey('Enter', 'Enter', 13);
             await pump(page, scene, pumpState);
-            assertEqual(scene.commands.length, 1, 'Enter activates the focused card');
-            assertEqual(scene.commands[0][1].id, secondCard.session, 'Enter opens the focused card’s session');
+            // Phase 8: Enter opens the drawer for the focused card (no navigation).
+            const activated = await dom(page);
+            assert(activated.drawer, 'Enter opens the drawer for the focused card');
+            assertEqual(activated.drawer.id, secondCard.id, 'and describes that card');
+            assertEqual(scene.commands.length, 0, 'Enter runs no command');
+            await page.pressKey('Escape', 'Escape', 27);
+            await pump(page, scene, pumpState);
+            await page.evaluate(`(() => {
+                const el = document.querySelector('[data-card-id="${secondCard.id}"]');
+                if (el) { el.focus(); }
+            })()`);
 
             await page.pressKey('Tab', 'Tab', 9);
-            const thirdSession = await page.evaluate('document.activeElement.getAttribute("data-session-id")');
-            assert(thirdSession && thirdSession !== secondCard.session, 'the third card is focused');
+            const thirdCard = await page.evaluate(`(() => {
+                const el = document.activeElement;
+                return {
+                    id: el ? el.getAttribute('data-card-id') : null,
+                    session: el ? el.getAttribute('data-session-id') : null,
+                };
+            })()`);
+            assert(thirdCard.session && thirdCard.session !== secondCard.session, 'the third card is focused');
             await page.pressKey(' ', 'Space', 32);
             await pump(page, scene, pumpState);
-            assertEqual(scene.commands.length, 2, 'Space activates too');
-            assertEqual(scene.commands[1][1].id, thirdSession, 'Space opens the focused card’s session');
-            return 'Tab → mode switch → cards, Enter and Space both activate, focus ring 2 px';
+            const spaced = await dom(page);
+            assert(spaced.drawer, 'Space opens the drawer too');
+            assertEqual(spaced.drawer.id, thirdCard.id, 'and describes the focused card');
+            assertEqual(scene.commands.length, 0, 'Space runs no command either');
+            await page.pressKey('Escape', 'Escape', 27);
+            await pump(page, scene, pumpState);
+            return 'Tab → mode switch → cards, Enter and Space both open the drawer, focus ring 2 px';
         },
     },
     {
@@ -1702,6 +1847,276 @@ const phase7Checks = [
     },
 ];
 
+/* ── Phase 8 checks: the details drawer (Addition II, Appendix G) ─────────── */
+
+/** Focus the first card and activate it with the keyboard (G.1 default region). */
+async function activateFirstCard(page, scene, pumpState) {
+    await page.evaluate(`(() => {
+        const card = document.querySelector('.cw-agent-card');
+        if (card) { card.focus(); }
+        return !!card;
+    })()`);
+    await page.pressKey('Enter', 'Enter', 13);
+    await pump(page, scene, pumpState);
+    return dom(page);
+}
+
+const phase8Checks = [
+    {
+        id: 'step-1',
+        title: 'Click a card: the drawer opens on Overview beside the grid, scroll and cards untouched',
+        async run({ page, scene, pumpState, shot }) {
+            const before = await dom(page);
+            assertEqual(before.cardCount, 27, '27 live cards before the click');
+            assertEqual(before.drawer, null, 'no drawer before the click');
+
+            const opened = await activateFirstCard(page, scene, pumpState);
+            assert(opened.drawer, 'Enter on a focused card opens the drawer');
+            assertEqual(opened.drawer.layout, 'wide', 'wide beside the grid');
+            assertEqual(opened.drawer.selected.join(','), 'overview', 'Overview is the default region');
+            assertEqual(opened.drawer.tabCount, 4, 'four sections');
+            assertEqual(opened.cardCount, 27, 'the grid keeps every card');
+            assert(opened.drawer.width >= 300 && opened.drawer.width <= 430,
+                `the drawer sits at 320–420 px (was ${opened.drawer.width})`);
+            assertEqual(opened.drawer.id, before.cards[0].cardId, 'it describes the card that was activated');
+            assertEqual(opened.drawer.returnFocus, before.cards[0].cardId, 'focus returns to that card');
+            assert(opened.drawer.elapsed.length > 0, 'the elapsed value is present');
+            assertEqual(scene.detailReads.length, 1, 'one scoped log read for the open');
+            await shot('phase8-step1-wide-overview');
+
+            const detail = `drawer ${Math.round(opened.drawer.width)} px beside ${opened.cardCount} cards · ${opened.drawer.elapsed}`;
+            await page.pressKey('Escape', 'Escape', 27);
+            await pump(page, scene, pumpState);
+            const closed = await dom(page);
+            assertEqual(closed.drawer, null, 'Esc closes it');
+            assertEqual(closed.activeCard, before.cards[0].cardId, 'focus is back on the originating card');
+            return detail;
+        },
+    },
+    {
+        id: 'step-2',
+        title: 'Each region opens its own section: tokens → Resources, status → Health, elapsed → Execution',
+        async run({ page, scene, pumpState, shot }) {
+            await activateFirstCard(page, scene, pumpState);
+            const cases = [
+                ['tokens', 'resources'],
+                ['status', 'health'],
+                ['elapsed', 'execution'],
+                ['progress', 'execution'],
+                ['goal', 'overview'],
+            ];
+            const observed = [];
+            for (const [region, section] of cases) {
+                await page.clickSelector(`[data-card-id] [data-region="${region}"]`);
+                await pump(page, scene, pumpState);
+                const view = await dom(page);
+                assertEqual(view.drawer?.selected.join(','), section, `${region} → ${section}`);
+                observed.push(`${region}→${section}`);
+            }
+            assertEqual(scene.detailReads.length, 1, 'switching sections reads nothing new');
+            await shot('phase8-step2-region-focus');
+            return observed.join(' · ');
+        },
+    },
+    {
+        id: 'step-3',
+        title: 'Every region carries a native tooltip and the same facts in its accessible name',
+        async run({ page, scene, pumpState, shot }) {
+            const view = await dom(page);
+            const byRegion = Object.fromEntries(view.regions.map((entry) => [entry.region, entry]));
+            for (const region of ['card', 'status', 'elapsed', 'progress', 'tokens', 'goal']) {
+                assert(byRegion[region], `the card exposes the ${region} region`);
+                assert(byRegion[region].title.length > 0, `${region} has a title`);
+            }
+            assert(byRegion.tokens.title.includes('total'), 'the token tooltip states the exact count');
+            assert(byRegion.status.title.includes('confidence'), 'the status tooltip states its confidence');
+            assert(byRegion.goal.title.length > 0, 'the goal tooltip is the goal');
+            assert(byRegion.status.ariaLabel.includes('confidence'), 'the same facts are in the accessible name');
+            await shot('phase8-step3-region-tooltips');
+            return `${view.regions.length} regions · status: “${byRegion.status.title}”`;
+        },
+    },
+];
+
+
+phase8Checks.push(
+    {
+        id: 'step-4',
+        title: 'Completed mode: outcome, duration, end time, and Open session runs the tree-view command',
+        async run({ page, scene, pumpState, shot }) {
+            await page.clickSelector('[data-agent-mode="completed"]');
+            await pump(page, scene, pumpState);
+            const completed = await activateFirstCard(page, scene, pumpState);
+            assert(completed.drawer, 'the drawer opens over Completed');
+            assert(completed.drawer.outcome && completed.drawer.outcome.length > 0, 'the outcome is stated');
+            assert(completed.drawer.elapsed.length > 0, 'duration is shown for a terminal run');
+            assertEqual(completed.drawer.acknowledge.length, 0, 'a completed run is not acknowledged');
+            await shot('phase8-step4-completed-drawer');
+
+            await page.clickSelector('[data-open-session]');
+            await pump(page, scene, pumpState);
+            const command = scene.commands[scene.commands.length - 1];
+            assert(command && command[0] === 'chatwizard.openSession', 'Open session runs the tree-view command');
+            assert(command[1] && typeof command[1] === 'object' && command[1].id === completed.drawer.session,
+                'and passes a summary the command can resolve');
+            return `${completed.drawer.outcome} · ${completed.drawer.elapsed} · ${command[0]}(${command[1].id})`;
+        },
+    },
+    {
+        id: 'step-5',
+        title: 'A pruned source record states its unavailability and shows no fabricated tool calls',
+        async run({ page, scene, pumpState, shot }) {
+            await page.clickSelector('[data-agent-mode="live"]');
+            await pump(page, scene, pumpState);
+            const before = await dom(page);
+            const card = before.cards[0];
+            scene.pruneSession(card.sessionId);
+            await page.clickSelector(`[data-card-id="${card.cardId}"]`);
+            await pump(page, scene, pumpState);
+            const view = await dom(page);
+            assert(view.drawer, 'the drawer still opens — Overview and Health are populated');
+            assertEqual(view.drawer.pruned, true, 'Execution/Resources state the honest unavailability');
+            assertEqual(view.drawer.toolStatuses.length, 0, 'no fabricated tool call');
+            assert(view.drawer.elapsed.length > 0, 'the row still proves its own elapsed value');
+            await shot('phase8-step5-pruned-record');
+            return `${card.cardId}: pruned → Overview + Health only`;
+        },
+    },
+);
+
+
+phase8Checks.push(
+    {
+        id: 'step-6',
+        title: 'A 600 px panel: the drawer replaces the grid, Back restores it, re-widening keeps the selection',
+        async run({ page, scene, pumpState, shot }) {
+            const wide = await activateFirstCard(page, scene, pumpState);
+            assertEqual(wide.drawer.layout, 'wide');
+
+            await page.setViewport(600, 900);
+            await pump(page, scene, pumpState);
+            const narrow = await dom(page);
+            assertEqual(narrow.drawer?.layout, 'narrow', 'below 700 px the drawer takes the main region');
+            assertEqual(narrow.drawer.back, true, 'Back is offered');
+            assertEqual(narrow.cardCount, 0, 'the grid is not rendered behind it');
+            assert(narrow.mainScrollWidth <= narrow.mainClientWidth + 1, 'no horizontal scrollbar');
+            await shot('phase8-step6-narrow-600px');
+
+            await page.clickSelector('[data-drawer-back]');
+            await pump(page, scene, pumpState);
+            const back = await dom(page);
+            assertEqual(back.drawer, null, 'Back closes the drawer');
+            assertEqual(back.cardCount, 27, 'the grid is back');
+            assertEqual(back.activeCard, wide.drawer.id, 'and focus is on the card that opened it');
+
+            await page.setViewport(1200, 900);
+            await pump(page, scene, pumpState);
+            await activateFirstCard(page, scene, pumpState);
+            const rewide = await dom(page);
+            assertEqual(rewide.drawer?.layout, 'wide', 're-widening puts it beside the grid again');
+            assertEqual(rewide.drawer.selected.join(','), 'overview', 'the same selection');
+            await shot('phase8-step6-wide-1200px');
+            return 'wide → narrow(600) → back → wide(1200)';
+        },
+    },
+    {
+        id: 'step-7',
+        title: 'Keyboard only: Enter opens, arrow keys move between sections, Esc closes and restores focus',
+        async run({ page, scene, pumpState, shot }) {
+            const opened = await activateFirstCard(page, scene, pumpState);
+            assertEqual(opened.drawer.activeElement?.drawerHeading, 'overview', 'focus lands on the section heading');
+
+            await page.clickSelector('[data-drawer-section="overview"]');
+            await pump(page, scene, pumpState);
+            await page.pressKey('ArrowRight', 'ArrowRight', 39);
+            await pump(page, scene, pumpState);
+            const moved = await dom(page);
+            assertEqual(moved.drawer.selected.join(','), 'execution', 'ArrowRight moves to the next section');
+            assertEqual(moved.drawer.activeElement?.drawerSection, 'execution', 'and focus follows it');
+            await shot('phase8-step7-keyboard');
+
+            await page.pressKey('Escape', 'Escape', 27);
+            await pump(page, scene, pumpState);
+            const closed = await dom(page);
+            assertEqual(closed.drawer, null);
+            assertEqual(closed.activeCard, opened.drawer.id, 'focus returns to the originating card');
+            return 'Enter → heading · → Execution · Esc → card';
+        },
+    },
+);
+
+
+phase8Checks.push(
+    {
+        id: 'step-8',
+        title: 'A mode switch or a filter change closes the drawer and says why',
+        async run({ page, scene, pumpState, shot }) {
+            await activateFirstCard(page, scene, pumpState);
+            await page.clickSelector('[data-agent-mode="completed"]');
+            await pump(page, scene, pumpState);
+            const afterMode = await dom(page);
+            assertEqual(afterMode.drawer, null, 'a mode switch closes the drawer');
+            assertEqual(scene.lastPost().snapshot.drawer.notice, DRAWER_VIEW_CHANGED_NOTICE,
+                'the posted payload carries the one-line notice');
+
+            await page.clickSelector('[data-agent-mode="live"]');
+            await pump(page, scene, pumpState);
+            await activateFirstCard(page, scene, pumpState);
+            await page.clickSelector('[data-filter-problematic]');
+            await pump(page, scene, pumpState);
+            const afterFilter = await dom(page);
+            assertEqual(afterFilter.drawer, null, 'a filter change closes it too');
+            assertEqual(scene.lastPost().snapshot.drawer.notice, DRAWER_VIEW_CHANGED_NOTICE);
+            await shot('phase8-step8-view-change-notice');
+
+            await page.clickSelector('[data-filter-problematic]');
+            await pump(page, scene, pumpState);
+            return 'mode + filter both closed it with “Drawer closed — the view changed”';
+        },
+    },
+    {
+        id: 'step-9',
+        title: 'A tick: the elapsed value moves and nothing is read again',
+        async run({ page, scene, pumpState, shot }) {
+            const opened = await activateFirstCard(page, scene, pumpState);
+            const reads = scene.detailReads.length;
+            const before = opened.drawer.elapsed;
+            scene.clock.now = new Date(scene.clock.now.getTime() + 2 * 60_000);
+            scene.handle({ type: 'setDetailsFocus', section: 'health' });
+            await pump(page, scene, pumpState);
+            const after = await dom(page);
+            assert(after.drawer, 'the drawer stays open');
+            assert(after.drawer.elapsed !== before, `the elapsed value moved (${before} → ${after.drawer.elapsed})`);
+            assertEqual(scene.detailReads.length, reads, '0 additional log reads during the tick');
+            await shot('phase8-step9-tick');
+            return `${before} → ${after.drawer.elapsed} · 0 reads`;
+        },
+    },
+    {
+        id: 'step-10',
+        title: 'Both themes at both layouts: no clipped numbers, no horizontal scrollbar',
+        async run({ page, scene, pumpState, shot }) {
+            await activateFirstCard(page, scene, pumpState);
+            for (const theme of ['dark', 'light']) {
+                await applyTheme(page, theme);
+                await pump(page, scene, pumpState);
+                const wide = await dom(page);
+                assert(wide.mainScrollWidth <= wide.mainClientWidth + 1, `${theme}/wide: no horizontal scrollbar`);
+                await shot(`phase8-step10-${theme}-wide`);
+
+                await page.setViewport(600, 900);
+                await pump(page, scene, pumpState);
+                const narrow = await dom(page);
+                assert(narrow.mainScrollWidth <= narrow.mainClientWidth + 1, `${theme}/narrow: no horizontal scrollbar`);
+                await shot(`phase8-step10-${theme}-narrow`);
+                await page.setViewport(1280, 900);
+                await pump(page, scene, pumpState);
+            }
+            return 'dark + light × wide + narrow';
+        },
+    },
+);
+
 /* ── Runner ───────────────────────────────────────────────────────────────── */
 
 
@@ -1824,6 +2239,7 @@ async function main() {
         ...phase5Checks.map((check) => ({ ...check, phase: 'phase5' })),
         ...phase6Checks.map((check) => ({ ...check, phase: 'phase6' })),
         ...phase7Checks.map((check) => ({ ...check, phase: 'phase7' })),
+        ...phase8Checks.map((check) => ({ ...check, phase: 'phase8' })),
     ].filter((check) => !options.only || `${check.phase}/${check.id}`.includes(options.only));
 
     try {

@@ -2342,6 +2342,13 @@
             "type": "boolean",
             "default": false,
             "description": "Default for the Agents workspace's \"Include conversations\" toggle. When on, chats that only exchanged text are listed (labelled conversation) — they are never counted as agent runs and never acknowledged. Off by default: a chat that only exchanged text is not an agent run."
+          },
+          "chatwizard.agents.details.eventLimit": {
+            "type": "integer",
+            "default": 50,
+            "minimum": 1,
+            "maximum": 500,
+            "description": "Maximum log events read and rendered per details-drawer open (tool invocations, planner steps, errors, timeline points). The drawer reads at most this many events, once per open and per snapshot refresh — never per tick."
           }
         }
       },

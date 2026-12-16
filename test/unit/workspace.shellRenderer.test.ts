@@ -176,16 +176,23 @@ suite('workspaceShellRenderer — the document', () => {
     test('the script posts the Agents intents and measures density without oscillating', () => {
         const html = renderWorkspaceShell({ state: createWorkspaceState(), context: ENABLED });
 
-        for (const intent of ["type: 'setMode'", "type: 'activateCard'", "type: 'setDensity'", "type: 'refresh'"]) {
+        // Phase 8: card activation posts `openAgentDetails` (with its region), the
+        // drawer owns the rest of the interaction contract, and `activateCard` is gone.
+        for (const intent of [
+            "type: 'setMode'", "type: 'openAgentDetails'", "type: 'setDetailsFocus'",
+            "type: 'closeDetails'", "type: 'openSession'", "type: 'setLayout'",
+            "type: 'setDensity'", "type: 'refresh'",
+        ]) {
             assert.ok(html.includes(intent), `the section must post ${intent}`);
         }
+        assert.ok(!html.includes("type: 'activateCard'"), 'the superseded intent is gone');
         assert.ok(html.includes('ResizeObserver'), 'one observer supplies the density tier');
         assert.ok(html.includes('hysteresis'), 'a card on a tier boundary must not flip between tiers');
-        for (const boundary of ['220', '180', '140']) {
-            assert.ok(html.includes(boundary), `the ${boundary}px tier boundary is part of the measurement`);
+        for (const boundary of ['220', '180', '140', '700']) {
+            assert.ok(html.includes(boundary), `the ${boundary}px boundary is part of the measurement`);
         }
-        for (const key of ['ArrowRight', 'ArrowLeft']) {
-            assert.ok(html.includes(key), `the mode switch must be arrow-key reachable (${key})`);
+        for (const key of ['ArrowRight', 'ArrowLeft', 'Escape']) {
+            assert.ok(html.includes(key), `the keyboard contract must include ${key}`);
         }
     });
 

@@ -213,7 +213,9 @@ export class ChatWizardWorkspacePanel {
         }
         const message = raw as { type?: unknown; section?: unknown; sub?: unknown; id?: unknown };
         // The Agents section gets first refusal on its own intents (`setMode`,
-        // `setDensity`, `activateCard`, `refresh`); everything else is routing.
+        // `setDensity`, `setFilter`, `refresh`, and the Phase 8 drawer protocol
+        // `openAgentDetails` / `setDetailsFocus` / `setLayout` / `closeDetails` /
+        // `openSession`); everything else is routing.
         if (this._state.route.section === 'agents' && this._deps.agents?.handleMessage(raw)) {
             return;
         }
