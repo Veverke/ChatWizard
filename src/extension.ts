@@ -117,6 +117,8 @@ import {
 import { AgentHistoryIngest } from './agents/agentHistoryIngest';
 import { AgentRegistry } from './agents/agentRegistry';
 import { AgentDashboardView } from './agents/agentDashboardView';
+import { DEFAULT_AGENT_DETAILS_EVENT_LIMIT } from './agents/agentDetailsModel';
+import { sessionAgentDetailsProvider } from './agents/agentDetailsProvider';
 import { DEFAULT_AGENT_MAX_CARDS } from './agents/agentCardRenderer';
 import { AgentSource } from './agents/sources/agentSource';
 import {
@@ -1388,6 +1390,21 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     // Mode + density, the in-memory scope switch and the (interim) card
     // activation. It owns no panel: the workspace asks for the section's HTML
     // and posts it, so there is exactly one writer on the message channel.
+    const agentDetails = sessionAgentDetailsProvider({
+        readModel: agentRegistry,
+        // No log store means no event detail — the drawer says so rather than
+        // pretending the session had no tool calls.
+        logSource: logService ?? {
+            getEvents: () => { throw new Error('the agent-log store is unavailable'); },
+        },
+        eventLimit: () => vscode.workspace
+            .getConfiguration('chatwizard')
+            .get<number>('agents.details.eventLimit', DEFAULT_AGENT_DETAILS_EVENT_LIMIT),
+        now: () => new Date(),
+        log: (line) => channel.appendLine(line),
+    });
+    context.subscriptions.push({ dispose: () => agentDetails.dispose() });
+
     const agentDashboardView = new AgentDashboardView({
         readModel: agentRegistry,
         maxCards: () => vscode.workspace
@@ -1405,6 +1422,10 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
             acknowledge: (executionId) => agentAcknowledgements.acknowledge(executionId),
             unacknowledge: (executionId) => agentAcknowledgements.unacknowledge(executionId),
         },
+        details: agentDetails,
+        eventLimit: () => vscode.workspace
+            .getConfiguration('chatwizard')
+            .get<number>('agents.details.eventLimit', DEFAULT_AGENT_DETAILS_EVENT_LIMIT),
         executeCommand: (command, ...args) => vscode.commands.executeCommand(command, ...args),
         now: () => new Date(),
         log: (line) => channel.appendLine(line),

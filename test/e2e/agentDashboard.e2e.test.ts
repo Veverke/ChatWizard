@@ -269,15 +269,23 @@ suite('Agent Dashboard — card volume and activation', () => {
         assert.ok(post.mainHtml.includes('Showing 100 of 250'));
     });
 
-    test('activating a card opens the parent session (the interim Phase 5 behaviour)', () => {
+    test('activating a card opens the details drawer — Phase 8 supersedes the interim session open', () => {
         const harness = createHarness();
         const panel = openHarness(harness);
 
-        panel.handleMessage({ type: 'activateCard', sessionId: 'session-42' });
+        // Phase 5 opened the parent session here. Phase 8 rewrote that assertion:
+        // a card click inspects, it does not navigate (Appendix G.1).
+        panel.handleMessage({ type: 'openAgentDetails', executionId: 'live-running-0', region: 'card' });
 
-        assert.deepStrictEqual(harness.executed, [['chatwizard.openSession', { id: 'session-42' }]],
-            'the same summary-shaped invocation the tree view performs — the command reads `summary.id`');
-        assert.strictEqual(harness.readModel.refreshes, 0, 'activation is not a refresh');
+        assert.deepStrictEqual(harness.executed, [], 'a card click no longer runs chatwizard.openSession');
+        assert.strictEqual(harness.readModel.refreshes, 0, 'opening details is not a refresh');
+        assert.strictEqual(lastPost(harness).snapshot!.drawer.open, true, 'the drawer is open instead');
+
+        // The retired message is not a second activation path.
+        const postsBefore = harness.posts.length;
+        panel.handleMessage({ type: 'activateCard', sessionId: 'session-42' });
+        assert.deepStrictEqual(harness.executed, [], 'the superseded intent does nothing at all');
+        assert.strictEqual(harness.posts.length, postsBefore, 'and it is not even acknowledged');
     });
 });
 

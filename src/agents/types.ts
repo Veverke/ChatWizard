@@ -169,6 +169,12 @@ export interface AgentExecution {
      * exchanged text is not work in flight.
      */
     conversation?: boolean;
+    /**
+     * Context-window utilisation, **only** when the provider artifact records
+     * the window (Appendix A column **l**). No source records it today, so the
+     * drawer omits the row instead of estimating it from token counts (§3.3).
+     */
+    contextWindow?: { usedTokens: number; windowTokens: number };
     isDemo: boolean;
     /** Bucketed event counts for the activity sparkline. */
     activity: number[];
@@ -303,12 +309,12 @@ export interface AgentSnapshot {
     generation: number;
 }
 
-/* ── Addition II: interaction & drawer (finalised in Phase 7) ─────────────── */
+/* ── Addition II: interaction & drawer (finalised in Phase 8) ─────────────── */
 
 /** The drawer's four sections. `overview` is the default focus. */
 export type AgentDetailsSection = 'overview' | 'execution' | 'resources' | 'health';
 
-/** Individually clickable card regions — one mapping, five entry points. */
+/** Individually clickable card regions — one mapping, six entry points (G.1). */
 export type AgentCardRegion = 'card' | 'status' | 'elapsed' | 'progress' | 'tokens' | 'goal';
 
 /** Wide puts the drawer beside the grid; narrow replaces the grid with the drawer. */
@@ -324,28 +330,107 @@ export interface AgentToolInvocation {
     status: 'ok' | 'error' | 'in-flight';
 }
 
-/** What the drawer renders. Everything here is derived; `undefined` means "not observable". */
-export interface AgentDetails {
-    executionId: string;
-    focus: AgentDetailsSection;
-    /** Overview — resolved from the snapshot alone (0 queries). */
-    currentOperation?: string;
-    /** Execution — from one bounded, scoped event read. */
+/** One planner step as the drawer lists it (Appendix G.6: `pending` says so). */
+export interface AgentPlannerStep {
+    label: string;
+    state: 'done' | 'active' | 'pending';
+}
+
+/** Overview — everything the persisted row alone proves (0 queries). */
+export interface AgentDetailsOverview {
+    goal: string;
+    status: AgentStatus;
+    statusBasis: AgentStatusBasis;
+    statusConfidence: AgentConfidence;
+    /** The status as the drawer may word it (`reconstructed` refuses `running`). */
+    statusLabel: string;
+    parentSessionId: string;
+    model?: string;
+    /** Who/what performed the work; never invented (§3.7). */
+    actor: { id: string; label: string; kind: 'primary' | 'delegated' };
+    startedAt: string;
+    lastActivityAt?: string;
+    endedAt?: string;
+    /** `now − startedAt`, clamped at 0 (clock skew never produces a negative). */
+    elapsedMs?: number;
+    /** `endedAt − startedAt` for a terminal row, clamped at 0. */
+    durationMs?: number;
+    attempt: number;
+    filesTouched: number;
+    evidenceGrade: AgentEvidenceGrade;
+    admissionBasis: AdmissionOutcome['basis'];
+    /** One sentence: "observed — GitHub Copilot session" (§3.7). */
+    evidenceNote: string;
+    /** The outcome as the drawer may show it (never stronger than `unknown`). */
+    outcome: AgentOutcome;
+    acknowledged: boolean;
+    conversation: boolean;
+}
+
+/** Execution — built from one bounded, scoped event read. */
+export interface AgentDetailsExecution {
+    progress: AgentProgress;
+    plannerSteps?: AgentPlannerStep[];
+    /** Bucketed activity between start and end — same resolution as the card's sparkline. */
     timeline: Array<{ at: string; count: number }>;
+    currentOperation?: string;
     /** ≤ `details.eventLimit`, newest first. */
     toolInvocations: AgentToolInvocation[];
-    /** Events dropped by the limit ("+N more"). */
+    /** Invocations dropped by the limit ("+N more"). */
     truncatedCount: number;
-    plannerSteps?: Array<{ label: string; state: 'done' | 'active' | 'pending' }>;
-    /** Health. */
-    errors: Array<{ at: string; message: string }>;
-    /** Same tool + target repeated — a stall smell. */
-    repeatedOperations: Array<{ signature: string; count: number }>;
-    /** Resources — present only when the source records a context window (§3.3). */
+}
+
+/** Resources — token accounting plus the two series the drawer draws. */
+export interface AgentDetailsResources {
+    tokens: AgentTokenUsage;
+    estimatedCostUsd?: number;
+    /**
+     * Per-bucket token estimate derived from the activity buckets — always
+     * marked `est.`, because providers record totals, not a per-bucket split.
+     */
+    tokenSeries: number[];
+    tokenSeriesEstimated: boolean;
+    /** Present only when the artifact records a context window (§3.3, Appendix A **l**). */
     contextUtilization?: { usedTokens: number; windowTokens: number };
+}
+
+/** Health — what is wrong, or the explicit statement that nothing is recorded. */
+export interface AgentDetailsHealth {
+    sinceLastActivityMs?: number;
+    /** Present only when the status is `stuck`, with the basis that produced it. */
+    stall?: { basis: AgentStatusBasis; detail: string };
+    /** Same tool + target repeated consecutively — a stall smell. */
+    repeatedOperations: Array<{ signature: string; count: number }>;
+    /** Newest first, bounded by `details.eventLimit`. */
+    errors: Array<{ at: string; message: string; severity?: string }>;
+    /** Errors dropped by the limit. */
+    errorsTruncated: number;
+    acknowledged: boolean;
+    conversation: boolean;
+}
+
+/**
+ * What the drawer renders. Everything here is derived; `undefined` means
+ * "not observable" and is rendered as an explicit neutral state — never as a
+ * zero, a guess or a blank (Appendix G.6).
+ */
+export interface AgentDetails {
+    executionId: string;
+    /** The section the drawer was opened at (the live selection lives in `AgentDrawerState`). */
+    focus: AgentDetailsSection;
+    overview: AgentDetailsOverview;
+    execution: AgentDetailsExecution;
+    resources: AgentDetailsResources;
+    health: AgentDetailsHealth;
     /** Sections that could not be built because the source record is gone. */
     unavailable: AgentDetailsSection[];
     isDemo: boolean;
+}
+
+/** The resolved bound on one drawer open (`chatwizard.agents.details.eventLimit`, §5.4). */
+export interface AgentDetailsLimits {
+    /** Max events read and rendered (tool invocations, errors, planner steps, timeline). */
+    eventLimit: number;
 }
 
 export interface AgentDrawerState {
@@ -353,6 +438,6 @@ export interface AgentDrawerState {
     executionId?: string;
     focus: AgentDetailsSection;
     layout: AgentDashboardLayout;
-    /** DOM id of the card that opened the drawer — focus returns here on close. */
+    /** The card that opened the drawer (its `data-card-id`) — focus returns here on close. */
     returnFocusTo?: string;
 }

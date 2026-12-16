@@ -21,12 +21,12 @@
  * and a mode change describe the same page. `agents.mode` is persisted beside
  * `agents.density` (§5.4) and mirrored from the route on open.
  *
- * **Interim interaction (recorded on purpose):** activating a card opens the
- * parent session (`chatwizard.openSession`). `Addition II` wants the details
- * drawer instead; Phase 8 replaces this behaviour and rewrites the assertion.
- * The message slot is therefore named `activateCard { sessionId }` today;
- * `openAgentDetails` / `setDetailsFocus` / `closeDetails` are reserved names
- * for Phase 8 and are deliberately **not** stubbed with dead handlers.
+ * **Interaction (Phase 8):** activating a card — or any of its five regions —
+ * opens the in-panel **details drawer** (`Addition II`), never a second window;
+ * session navigation is the drawer's **Open session** action. The drawer's state
+ * lives in `agentDrawerState` (one region→section mapping), its details come from
+ * `agentDetailsProvider` (one scoped log read per open and generation), and its
+ * markup comes from `agentDetailsRenderer`.
  *
  * Pure: no `vscode`, no DOM, no timers. The clock, the read model and the
  * command runner are injected.
@@ -41,6 +41,17 @@ import {
     maxCardsOf,
     renderGrid,
 } from './agentCardRenderer';
+import { buildAgentDetails, detailsEventLimit } from './agentDetailsModel';
+import { IAgentDetailsProvider } from './agentDetailsProvider';
+import { renderAgentDrawer } from './agentDetailsRenderer';
+import {
+    closeDrawer,
+    drawerForViewChange,
+    initialAgentDrawerState,
+    openDrawer,
+    setDrawerFocus,
+    setDrawerLayout,
+} from './agentDrawerState';
 import { applyAcknowledgement, AgentRegistrySnapshot } from './agentRegistry';
 import { applyFilter, facetsForMode } from './agentFilterEngine';
 import { renderFilterBar, zeroMatchCopy } from './agentFilterBar';
@@ -57,7 +68,16 @@ import {
 } from './agentFilterState';
 import { emptyAggregate, summarise } from './agentSummaryModel';
 import { renderAgentLegend, renderSummaryStrip } from './agentSummaryStrip';
-import { AgentAggregate, AgentExecution, AgentFacets, AgentViewMode } from './types';
+import {
+    AgentAggregate,
+    AgentDashboardLayout,
+    AgentDetails,
+    AgentDetailsSection,
+    AgentDrawerState,
+    AgentExecution,
+    AgentFacets,
+    AgentViewMode,
+} from './types';
 
 /* ── Ports & persisted state ──────────────────────────────────────────────── */
 
@@ -94,9 +114,17 @@ export interface AgentDashboardViewDeps {
     saveViewState?: (state: PersistedAgentViewState) => void;
     /** Phase 7: the durable acknowledgement store (R21). */
     acknowledgements?: AgentAcknowledgementActions;
-    /** Runs `chatwizard.openSession` (interim card activation — Phase 8 supersedes). */
+    /**
+     * Phase 8: the on-demand details provider. When absent, the drawer still
+     * opens from the published snapshot and marks the event-derived sections
+     * unavailable — it never invents a tool call.
+     */
+    details?: IAgentDetailsProvider;
+    /** `chatwizard.agents.details.eventLimit`, read per open (fallback path). */
+    eventLimit?: () => unknown;
+    /** Runs `chatwizard.openSession` (the drawer's **Open session** action). */
     executeCommand: (command: string, ...args: unknown[]) => unknown;
-    /** Injected clock for the elapsed badge and the time presets. */
+    /** Injected clock for the elapsed badge, the drawer and the time presets. */
     now?: () => Date;
     log?: (line: string) => void;
 }
@@ -160,6 +188,23 @@ export interface AgentSnapshotPost {
     failures: string[];
     /** Chats the admission rule rejected in the activity window (§3.7). */
     excludedConversations: number;
+    /**
+     * The details drawer (Phase 8). Posted here — not as a second message — so
+     * the panel keeps exactly one writer on the channel.
+     */
+    drawer: AgentDrawerPost;
+}
+
+/** The drawer state the panel and the tests read (Appendix G.5). */
+export interface AgentDrawerPost {
+    open: boolean;
+    executionId?: string;
+    focus: AgentDetailsSection;
+    layout: AgentDashboardLayout;
+    /** The card that must receive focus when the drawer closes (G.4). */
+    returnFocusTo?: string;
+    /** One-line notice to announce once (`Drawer closed — the view changed`). */
+    notice?: string;
 }
 
 
@@ -275,6 +320,12 @@ export class AgentDashboardView {
     private _visible = false;
     private _disposed = false;
     private _lastError: string | undefined;
+    /** Phase 8: the drawer's single state (never persisted, Appendix G.5). */
+    private _drawer: AgentDrawerState;
+    /** The details behind the open drawer; `undefined` while none is open. */
+    private _drawerDetails: AgentDetails | undefined;
+    /** A one-line notice owed to the announcement region (G.5). */
+    private _drawerNotice: string | undefined;
 
     constructor(deps: AgentDashboardViewDeps) {
         this._deps = deps;
@@ -286,6 +337,8 @@ export class AgentDashboardView {
         this._filter = restored.state;
         for (const warning of restored.warnings) { this._log(`[filter] ${warning}`); }
         this._snapshot = safeSnapshot(deps.readModel);
+        // A restored panel starts closed and wide; the observer reports the width.
+        this._drawer = initialAgentDrawerState('wide');
     }
 
     get mode(): AgentViewMode { return this._mode; }
@@ -297,6 +350,10 @@ export class AgentDashboardView {
     get isDisposed(): boolean { return this._disposed; }
     /** The last refresh failure, when the sources could not be read at all. */
     get lastError(): string | undefined { return this._lastError; }
+    /** The drawer's state (a copy; the reducer owns changes). */
+    get drawer(): AgentDrawerState { return { ...this._drawer }; }
+    /** The details currently backing the drawer (`undefined` when closed). */
+    get drawerDetails(): AgentDetails | undefined { return this._drawerDetails; }
 
     /** Subscribe to state changes (snapshot, mode, density). */
     onDidChange(listener: () => void): { dispose(): void } {
@@ -314,6 +371,7 @@ export class AgentDashboardView {
         const mode = modeForRoute(sub);
         if (!mode || mode === this._mode) { return; }
         this._mode = mode;
+        this._closeDrawerForViewChange();
         this._persist();
     }
 
@@ -353,11 +411,22 @@ export class AgentDashboardView {
             filter?: unknown;
             executionId?: unknown;
             acknowledged?: unknown;
+            region?: unknown;
+            section?: unknown;
+            layout?: unknown;
+            returnFocusTo?: unknown;
         };
         switch (message.type) {
             case 'setMode': return this._applyMode(message.mode);
             case 'setDensity': return this._applyDensity(message.density);
-            case 'activateCard': return this._activateCard(message.sessionId);
+            // Phase 8 supersedes Phase 5's `activateCard`: a card click opens
+            // the drawer; session navigation lives in its `Open session` action.
+            case 'openAgentDetails':
+                return this._openDetails(message.executionId, message.region);
+            case 'setDetailsFocus': return this._setDetailsFocus(message.section);
+            case 'setLayout': return this._setLayout(message.layout);
+            case 'closeDetails': return this._closeDetails(message.returnFocusTo);
+            case 'openSession': return this._openSession(message.sessionId);
             case 'setFilter': return this._applyFilterPatch(message.filter);
             case 'clearFilters': return this._clearFilters();
             case 'acknowledgeExecution':
@@ -370,7 +439,7 @@ export class AgentDashboardView {
         }
     }
 
-    /** The section's HTML (mode switch + filter bar + summary strip + legend + grid). */
+    /** The section's HTML (mode switch + filter bar + strip + legend + grid + drawer). */
     renderSection(): string {
         const matching = this._matchingExecutions();
         const summary = summarise(matching, this._mode);
@@ -378,8 +447,15 @@ export class AgentDashboardView {
             + this._renderFilterBar(matching.length)
             + this._renderStrip(summary, matching)
             + (matching.length > 0 ? renderAgentLegend(this._mode) : '');
-        return `<div class="cw-agents-section" data-agent-mode="${this._mode}" data-density="${this._density}">`
-            + `<div class="cw-agents-header">${header}</div>${this._renderBody(matching)}</div>`;
+        const body = this._renderBody(matching);
+        const drawer = this._renderDrawer();
+        // Narrow: the drawer *replaces* the grid (G.3) — never a squeezed grid.
+        const content = drawer && this._drawer.layout === 'narrow'
+            ? drawer
+            : `<div class="cw-agents-body${drawer ? ' cw-agents-body-wide' : ''}">${body}${drawer}</div>`;
+        return `<div class="cw-agents-section" data-agent-mode="${this._mode}" data-density="${this._density}"`
+            + ` data-layout="${this._drawer.layout}" data-drawer-open="${this._drawer.open ? 'true' : 'false'}">`
+            + `<div class="cw-agents-header">${header}</div>${content}</div>`;
     }
 
     /** The reserved `snapshot` slot of the navigation payload. */
@@ -400,6 +476,14 @@ export class AgentDashboardView {
             filteredSummary: summarise(matching, this._mode),
             failures: this._snapshot.failures.map((failure) => `${failure.sourceId}: ${failure.message}`),
             excludedConversations: this._snapshot.excludedConversations,
+            drawer: {
+                open: this._drawer.open,
+                executionId: this._drawer.executionId,
+                focus: this._drawer.focus,
+                layout: this._drawer.layout,
+                returnFocusTo: this._drawer.returnFocusTo,
+                notice: this._drawerNotice,
+            },
         };
     }
 
@@ -408,6 +492,9 @@ export class AgentDashboardView {
         this._disposed = true;
         this._subscription?.dispose();
         this._subscription = undefined;
+        this._drawer = initialAgentDrawerState(this._drawer.layout);
+        this._drawerDetails = undefined;
+        this._drawerNotice = undefined;
         this._listeners.clear();
     }
 
@@ -417,6 +504,20 @@ export class AgentDashboardView {
         if (this._disposed) { return; }
         this._snapshot = safeSnapshot(this._deps.readModel);
         this._lastError = undefined;
+        // A refresh keeps the drawer open while its execution still exists (G.5);
+        // if it vanished from the grid, the drawer closes instead of describing
+        // a card nobody can see.
+        if (this._drawer.open) {
+            const id = this._drawer.executionId;
+            const stillThere = id !== undefined
+                && this._matchingExecutions().some((execution) => execution.executionId === id);
+            if (!stillThere) {
+                this._applyDrawerTransition(drawerForViewChange(this._drawer));
+            } else {
+                // New generation → exactly one new scoped read (memoised per pair).
+                this._refreshDetails();
+            }
+        }
         this._notify();
     }
 
@@ -542,6 +643,7 @@ export class AgentDashboardView {
         }
         if (mode === this._mode) { return true; }
         this._mode = mode;
+        this._closeDrawerForViewChange();
         this._persist();
         this._notify();
         return true;
@@ -569,6 +671,7 @@ export class AgentDashboardView {
         for (const warning of applied.warnings) { this._reportOnce(`filter:${warning}`, `[filter] ${warning}`); }
         if (!applied.changed) { return true; }
         this._filter = applied.state;
+        this._closeDrawerForViewChange();
         this._persist();
         this._notify();
         return true;
@@ -584,6 +687,7 @@ export class AgentDashboardView {
     private _clearFilters(): boolean {
         if (!isAgentFilterActive(this._filter)) { return true; }
         this._filter = emptyAgentFilterState(false);
+        this._closeDrawerForViewChange();
         this._persist();
         this._notify();
         return true;
@@ -628,28 +732,85 @@ export class AgentDashboardView {
             return true;
         }
         this._snapshot = applyAcknowledgement(this._snapshot, id, acknowledged);
+        // The drawer stays open and shows the new state immediately — the
+        // acknowledgement is a Phase 7 store write, not a drawer close (G.5).
+        if (this._drawerDetails && this._drawerDetails.executionId === id) {
+            const details = this._drawerDetails;
+            this._drawerDetails = {
+                ...details,
+                overview: { ...details.overview, acknowledged },
+                health: { ...details.health, acknowledged },
+            };
+        }
         this._notify();
         this._refresh('acknowledge');
         return true;
     }
 
+    /* ── The details drawer (Phase 8) ─────────────────────────────────────── */
+
     /**
-     * **Interim** (Phase 5): activation opens the parent session. Phase 8 makes
-     * the same message open the details drawer instead and moves session
-     * navigation into the drawer's `Open session` action.
+     * `openAgentDetails` — a card region was activated.
+     *
+     * The execution must be **in the grid**: a drawer never describes a row the
+     * current scope does not contain (G.5), and an unknown id reads nothing.
      */
-    private _activateCard(sessionId: unknown): boolean {
+    private _openDetails(executionId: unknown, region: unknown): boolean {
+        if (typeof executionId !== 'string' || executionId.trim().length === 0) {
+            this._reportOnce('details:no-id', 'ignored a details request without an execution id');
+            return true;
+        }
+        const id = executionId.trim();
+        const inGrid = this._matchingExecutions().some((execution) => execution.executionId === id);
+        if (!inGrid) {
+            this._reportOnce(`details:unknown:${id}`, `ignored a details request for an execution not in the grid (${id})`);
+            return true;
+        }
+        this._applyDrawerTransition(openDrawer(this._drawer, id, region, id));
+        this._drawerNotice = undefined;
+        this._refreshDetails();
+        this._notify();
+        return true;
+    }
+
+    /** `setDetailsFocus` — a tab was selected (0 reads: the details are memoised). */
+    private _setDetailsFocus(section: unknown): boolean {
+        const transition = setDrawerFocus(this._drawer, section);
+        if (transition.state === this._drawer) { return true; }
+        this._drawer = transition.state;
+        this._notify();
+        return true;
+    }
+
+    /** `setLayout` — the one `ResizeObserver` reports the panel width (G.3). */
+    private _setLayout(layout: unknown): boolean {
+        const transition = setDrawerLayout(this._drawer, layout);
+        if (transition.state === this._drawer) { return true; }
+        this._drawer = transition.state;
+        this._notify();
+        return true;
+    }
+
+    /** `closeDetails` — Esc/Back/close; focus goes back to the originating card. */
+    private _closeDetails(returnFocusTo: unknown): boolean {
+        const transition = closeDrawer(this._drawer);
+        if (transition.state === this._drawer) { return true; }
+        this._applyDrawerTransition(transition);
+        void returnFocusTo;
+        this._notify();
+        return true;
+    }
+
+    /** `openSession` — the drawer's only navigation action (§G.1). */
+    private _openSession(sessionId: unknown): boolean {
         if (typeof sessionId !== 'string' || sessionId.trim().length === 0) {
-            this._reportOnce('activate:no-session', 'ignored a card activation without a session id');
+            this._reportOnce('session:no-id', 'ignored an open-session request without a session id');
             return true;
         }
         try {
-            // `chatwizard.openSession` takes a session *summary* and reads
-            // `summary.id` (see `extension.ts`). Passing the bare id string made
-            // the command resolve `undefined`, so every click reported
-            // `Session not found: undefined`. `{ id }` is the minimal summary —
-            // no action-item scroll target in this interim path.
-            const result = this._deps.executeCommand(AGENT_OPEN_SESSION_COMMAND, { id: sessionId });
+            // `chatwizard.openSession` reads `summary.id` (see `extension.ts`), so
+            // the drawer passes the same summary shape the tree view does.
+            const result = this._deps.executeCommand(AGENT_OPEN_SESSION_COMMAND, { id: sessionId.trim() });
             if (result && typeof (result as PromiseLike<unknown>).then === 'function') {
                 void Promise.resolve(result).then(undefined, (error: unknown) => {
                     this._log(`"${AGENT_OPEN_SESSION_COMMAND}" failed: ${String(error)}`);
@@ -661,6 +822,65 @@ export class AgentDashboardView {
         }
         return true;
     }
+
+    /** A mode switch, a filter change or a vanished execution: close and say why. */
+    private _closeDrawerForViewChange(): void {
+        if (!this._drawer.open) { return; }
+        this._applyDrawerTransition(drawerForViewChange(this._drawer));
+    }
+
+    private _applyDrawerTransition(transition: { state: AgentDrawerState; notice?: string }): void {
+        this._drawer = transition.state;
+        if (transition.state.open !== true) { this._drawerDetails = undefined; }
+        if (transition.notice !== undefined) { this._drawerNotice = transition.notice; }
+    }
+
+    /**
+     * Rebuild the open drawer's details (0 reads when the provider memo hits at
+     * the same generation; exactly 1 when the snapshot moved on).
+     */
+    private _refreshDetails(): void {
+        const id = this._drawer.executionId;
+        if (!this._drawer.open || id === undefined) {
+            this._drawerDetails = undefined;
+            return;
+        }
+        const execution = this._matchingExecutions().find((candidate) => candidate.executionId === id);
+        if (!execution) {
+            this._drawerDetails = undefined;
+            return;
+        }
+        if (this._deps.details) {
+            try {
+                this._drawerDetails = this._deps.details.getDetails(id);
+                if (this._drawerDetails) { return; }
+            } catch (error) {
+                this._log(`could not read details for ${id}: ${String(error)}`);
+            }
+        }
+        // No provider (or it failed): snapshot-only details, honestly labelled.
+        try {
+            const limit = safeCall(() => this._deps.eventLimit?.());
+            this._drawerDetails = buildAgentDetails(execution, undefined, this._now(), {
+                eventLimit: detailsEventLimit(limit),
+            });
+        } catch (error) {
+            this._drawerDetails = undefined;
+            this._log(`could not build details for ${id}: ${String(error)}`);
+        }
+    }
+
+    private _renderDrawer(): string {
+        if (!this._drawer.open || !this._drawerDetails) { return ''; }
+        if (this._drawerDetails.executionId !== this._drawer.executionId) { return ''; }
+        try {
+            return renderAgentDrawer({ state: this._drawer, details: this._drawerDetails, now: this._now() });
+        } catch (error) {
+            this._log(`could not render the details drawer: ${String(error)}`);
+            return '';
+        }
+    }
+
 
     private _refresh(reason: string): void {
         let pending: Promise<AgentRegistrySnapshot>;

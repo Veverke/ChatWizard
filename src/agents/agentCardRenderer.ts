@@ -28,16 +28,32 @@
  */
 
 import { escapeHtml } from '../views/sessionRenderer';
+import {
+    cardinality,
+    displayOutcome,
+    displayStatus,
+    formatClock,
+    formatDateClock,
+    formatDuration,
+    formatPercent,
+    formatTokenCount,
+    GRADE_NOTE,
+    isReconstructed,
+    OUTCOME_BASIS_LABELS,
+    outcomeSummary,
+    parseInstant,
+    PROGRESS_BASIS_LABELS,
+    progressSummary,
+    STATUS_BASIS_LABELS,
+    statusSummary,
+    tokensSummary,
+} from './agentFormat';
 import { AGENT_OUTCOME_ENCODINGS, AgentOutcomeEncoding } from './agentOutcomeEncoding';
 import { AGENT_STATUS_ENCODINGS, AgentStatusEncoding } from './agentStatusEncoding';
 import {
     AgentExecution,
     AgentOutcome,
-    AgentOutcomeBasis,
-    AgentOutcomeKind,
-    AgentProgressBasis,
     AgentStatus,
-    AgentStatusBasis,
     AgentTokenLevel,
     AgentViewMode,
 } from './types';
@@ -91,131 +107,35 @@ export {
 } from './agentOutcomeEncoding';
 
 
-const STATUS_BASIS_LABELS: Readonly<Record<AgentStatusBasis, string>> = {
-    'activity-recency': 'activity recency',
-    'in-flight-tool': 'in-flight tool',
-    'planner-step': 'planner step',
-    notice: 'notice',
-    demo: 'demo data',
-};
-
-const OUTCOME_BASIS_LABELS: Readonly<Record<AgentOutcomeBasis, string>> = {
-    'terminal-record': 'terminal record',
-    'final-message': 'final message',
-    'tool-error': 'tool error',
-    heuristic: 'heuristic',
-    none: 'no evidence',
-};
-
-const PROGRESS_BASIS_LABELS: Readonly<Record<AgentProgressBasis, string>> = {
-    'native-planner': 'native planner',
-    'native-todo': 'native todo',
-    'phase-heuristic': 'phase heuristic',
-    unknown: 'unknown basis',
-};
-
-/** What the grade may claim, spelled out wherever the card says it (§3.7). */
-export const GRADE_NOTE: Readonly<Record<AgentExecution['evidenceGrade'], string>> = {
-    observed: 'observed',
-    reconstructed: 'reconstructed from the session record',
-    inferred: 'inferred from a mention',
-};
-
-
-/* ── Honesty: what a card may claim ───────────────────────────────────────── */
-
-/** True when the artifact was pieced together rather than recorded (§3.7). */
-export function isReconstructed(execution: AgentExecution): boolean {
-    return execution.evidenceGrade !== 'observed';
-}
+/* ── Shared helpers (formatting + honest wording — see `agentFormat.ts`) ──── */
 
 /**
- * The status as the card is allowed to word it.
- *
- * `reconstructed` → the `running` claim is refused: "Recently active", with the
- * hollow ring the low-confidence treatment already carries (no new badge).
+ * Phase 8 moved the pure format and honesty helpers to `agentFormat.ts` so the
+ * details model, the drawer renderer and this one share one definition
+ * **without the two renderers importing each other** (work plan Phase 8,
+ * "renderer split, helpers shared"). They are re-exported here because the
+ * card's public surface is what Phase 5–7 callers import.
  */
-export function displayStatus(execution: AgentExecution): AgentStatusEncoding {
-    const visual = AGENT_STATUS_ENCODINGS[execution.status] ?? AGENT_STATUS_ENCODINGS.idle;
-    if (isReconstructed(execution) && execution.status === 'running') {
-        return { ...visual, label: 'Recently active' };
-    }
-    return visual;
-}
-
-/**
- * The outcome the card may show: never stronger than `unknown` while the
- * execution is open, and never stronger than `unknown` for a `reconstructed`
- * execution without a provider-recorded terminal verdict (§3.7).
- */
-export function displayOutcome(execution: AgentExecution): AgentOutcome {
-    const outcome = execution.outcome;
-    if (outcome.kind === 'unknown') { return outcome; }
-    if (execution.endedAt === undefined) {
-        return { kind: 'unknown', basis: 'none', confidence: 'low' };
-    }
-    if (isReconstructed(execution) && outcome.basis !== 'terminal-record') {
-        return { kind: 'unknown', basis: 'none', confidence: 'low' };
-    }
-    return outcome;
-}
-
-/* ── Formatting (deterministic, no locale) ────────────────────────────────── */
-
-const MONTHS: readonly string[] = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
-
-function pad2(value: number): string {
-    return value < 10 ? `0${value}` : String(value);
-}
-
-/** `7m`, `1h 04m`, `2d`, `45s` — never a negative duration (clock skew, §10.3). */
-export function formatDuration(ms: number): string {
-    if (!Number.isFinite(ms) || ms <= 0) { return '0s'; }
-    const totalSeconds = Math.floor(ms / 1000);
-    if (totalSeconds < 60) { return `${totalSeconds}s`; }
-    const totalMinutes = Math.floor(totalSeconds / 60);
-    if (totalMinutes < 60) { return `${totalMinutes}m`; }
-    const hours = Math.floor(totalMinutes / 60);
-    const minutes = totalMinutes % 60;
-    if (hours < 24) { return minutes === 0 ? `${hours}h` : `${hours}h ${pad2(minutes)}m`; }
-    const days = Math.floor(hours / 24);
-    const restHours = hours % 24;
-    return restHours === 0 ? `${days}d` : `${days}d ${restHours}h`;
-}
-
-/** `1234` → `1,234`. Exact numbers on the card; no rounded-away values. */
-export function formatTokenCount(value: number): string {
-    if (!Number.isFinite(value) || value <= 0) { return '0'; }
-    return String(Math.round(value)).replace(/\B(?=(\d{3})+(?!\d))/g, ',');
-}
-
-/** `0.4237` → `$0.42`. One definition, so the card and the strip always agree. */
-export function formatCostUsd(value: number | undefined): string | undefined {
-    if (value === undefined || !Number.isFinite(value) || value < 0) { return undefined; }
-    return `$${value.toFixed(2)}`;
-}
-
-function parseInstant(value: string | undefined): number | undefined {
-    if (typeof value !== 'string' || value.length === 0) { return undefined; }
-    const parsed = Date.parse(value);
-    return Number.isFinite(parsed) ? parsed : undefined;
-}
-
-/** `14:32` (local time) — the full ISO instant stays in the tooltip. */
-export function formatClock(iso: string | undefined): string | undefined {
-    const ms = parseInstant(iso);
-    if (ms === undefined) { return undefined; }
-    const at = new Date(ms);
-    return `${pad2(at.getHours())}:${pad2(at.getMinutes())}`;
-}
-
-/** `12 Dec 14:32` (local time) — the wider tiers show the day as well. */
-export function formatDateClock(iso: string | undefined): string | undefined {
-    const ms = parseInstant(iso);
-    if (ms === undefined) { return undefined; }
-    const at = new Date(ms);
-    return `${at.getDate()} ${MONTHS[at.getMonth()]} ${formatClock(iso)}`;
-}
+export {
+    cardinality,
+    displayOutcome,
+    displayStatus,
+    formatClock,
+    formatCostUsd,
+    formatDateClock,
+    formatDuration,
+    formatPercent,
+    formatTokenCount,
+    GRADE_NOTE,
+    isReconstructed,
+    OUTCOME_BASIS_LABELS,
+    parseInstant,
+    PROGRESS_BASIS_LABELS,
+    progressSummary,
+    STATUS_BASIS_LABELS,
+    statusSummary,
+    tokensSummary,
+} from './agentFormat';
 
 /* ── Emphasis & density field lists (the one place they are decided) ──────── */
 
@@ -279,14 +199,9 @@ function attribute(value: string): string {
     return escapeHtml(value);
 }
 
-function cardinality(count: number, singular: string, plural: string): string {
-    return `${count} ${count === 1 ? singular : plural}`;
-}
-
 /** Percent for display; `null` stays `null` (never a fake 0 %). */
 function percentText(percent: number | null): string | undefined {
-    if (percent === null || !Number.isFinite(percent)) { return undefined; }
-    return `${Math.min(100, Math.max(0, Math.round(percent)))}%`;
+    return formatPercent(percent);
 }
 
 /** A live execution's elapsed time, or `undefined` when the start is unusable. */
@@ -322,9 +237,10 @@ function renderStatusRing(execution: AgentExecution, status: AgentStatusEncoding
     const hollow = isReconstructed(execution) ? ' cw-status-hollow' : '';
     const confidence = `${execution.statusConfidence} confidence`;
     const title = `${status.label} · ${STATUS_BASIS_LABELS[execution.statusBasis] ?? 'unknown basis'} · ${confidence}`;
+    // Appendix G.2: the same facts the tooltip carries, in the accessible name.
     return `<span class="cw-status ${status.className}${hollow}"${regionAttribute('status')}`
-        + ` data-shape="${attribute(status.shape)}"`
-        + ` aria-hidden="true" title="${attribute(title)}">${status.icon}</span>`;
+        + ` data-shape="${attribute(status.shape)}" role="img"`
+        + ` aria-label="${attribute(`status: ${title}`)}" title="${attribute(title)}">${status.icon}</span>`;
 }
 
 function renderProgress(execution: AgentExecution, title: string): string {
@@ -332,8 +248,9 @@ function renderProgress(execution: AgentExecution, title: string): string {
     const percent = percentText(progress?.percent ?? null);
     if (percent === undefined) {
         // No planner/todo/phase evidence: `…`, and no arc fill at all.
+        const facts = `${title} — progress unavailable (no planner or phase evidence)`;
         return `<span class="cw-metric cw-progress cw-progress-unknown"${regionAttribute('progress')}`
-            + ` title="${attribute(`${title} — progress unavailable (no planner or phase evidence)`)}">…</span>`;
+            + ` aria-label="${attribute(facts)}" title="${attribute(facts)}">…</span>`;
     }
     const heuristic = progress?.basis === 'phase-heuristic';
     const basis = PROGRESS_BASIS_LABELS[progress?.basis ?? 'unknown'] ?? 'unknown basis';
@@ -344,8 +261,9 @@ function renderProgress(execution: AgentExecution, title: string): string {
         + ` stroke-dasharray="${parseInt(percent, 10)} 100"></circle></svg>`;
     const text = `${heuristic ? '~' : ''}${percent}`;
     const marker = heuristic ? ' cw-progress-heuristic' : '';
+    const facts = `${text} · ${basis} · ${confidence} confidence`;
     return `<span class="cw-metric cw-progress${marker}"${regionAttribute('progress')}`
-        + ` title="${attribute(`${text} · ${basis} · ${confidence} confidence`)}">${arc}`
+        + ` aria-label="${attribute(`progress: ${facts}`)}" title="${attribute(facts)}">${arc}`
         + `<span class="cw-progress-text">${text}</span></span>`;
 }
 
@@ -366,8 +284,9 @@ function renderTokenMeter(execution: AgentExecution, fields: AgentCardFieldSet):
     const value = fields.showTokenNumber
         ? `<span class="cw-meter-value">${tokens.estimated ? 'est. ' : ''}${formatTokenCount(tokens.total)}</span>`
         : '';
+    const facts = tokenTitle(execution);
     return `<span class="cw-metric cw-meter cw-token-${level}"${regionAttribute('tokens')}`
-        + ` title="${attribute(tokenTitle(execution))}">`
+        + ` aria-label="${attribute(`tokens: ${facts}`)}" title="${attribute(facts)}">`
         + `<span class="cw-meter-bar" aria-hidden="true"><span class="cw-meter-fill" style="width:${width}%"></span></span>`
         + `${value}</span>`;
 }
@@ -390,6 +309,7 @@ function renderSparkline(execution: AgentExecution): string {
 function renderGoal(execution: AgentExecution, fields: AgentCardFieldSet): string {
     if (fields.goalLines === 0) { return ''; }
     return `<p class="cw-goal cw-goal-${fields.goalLines}"${regionAttribute('goal')}`
+        + ` aria-label="${attribute(`goal: ${execution.goal}`)}"`
         + ` title="${attribute(execution.goal)}">${escapeHtml(execution.goal)}</p>`;
 }
 
@@ -398,7 +318,8 @@ function renderOutcomeBadge(execution: AgentExecution): string {
     const visual: AgentOutcomeEncoding = AGENT_OUTCOME_ENCODINGS[outcome.kind];
     const basis = OUTCOME_BASIS_LABELS[outcome.basis] ?? 'no evidence';
     const title = `${visual.label} · ${basis} · ${outcome.confidence} confidence`;
-    return `<span class="cw-outcome ${visual.className}" data-shape="${attribute(visual.shape)}" title="${attribute(title)}">`
+    return `<span class="cw-outcome ${visual.className}" data-shape="${attribute(visual.shape)}"`
+        + ` role="img" aria-label="${attribute(`outcome: ${title}`)}" title="${attribute(title)}">`
         + `<span class="cw-outcome-icon" aria-hidden="true">${visual.icon}</span>`
         + `<span class="cw-outcome-text">${escapeHtml(visual.label)}</span></span>`;
 }
@@ -409,35 +330,6 @@ function regionAttribute(region: keyof typeof REGION): string {
 
 
 /* ── Facts shared by the tooltip and the accessible name ──────────────────── */
-
-function statusSummary(execution: AgentExecution): string {
-    const status = displayStatus(execution);
-    const basis = STATUS_BASIS_LABELS[execution.statusBasis] ?? 'unknown basis';
-    return `${status.label} (${basis}, ${execution.statusConfidence} confidence)`;
-}
-
-function outcomeSummary(execution: AgentExecution): string {
-    const outcome = displayOutcome(execution);
-    const visual = AGENT_OUTCOME_ENCODINGS[outcome.kind];
-    const basis = OUTCOME_BASIS_LABELS[outcome.basis] ?? 'no evidence';
-    return `${visual.label} (${basis}, ${outcome.confidence} confidence)`;
-}
-
-function progressSummary(execution: AgentExecution): string {
-    const percent = percentText(execution.progress.percent);
-    if (percent === undefined) { return 'progress unknown'; }
-    const heuristic = execution.progress.basis === 'phase-heuristic';
-    const basis = PROGRESS_BASIS_LABELS[execution.progress.basis] ?? 'unknown basis';
-    return `${heuristic ? '~' : ''}${percent} (${basis}, ${execution.progress.confidence} confidence)`;
-}
-
-function tokensSummary(execution: AgentExecution): string {
-    const estimated = execution.tokens.estimated ? 'est. ' : '';
-    const cost = execution.estimatedCostUsd !== undefined
-        ? ` · est. $${execution.estimatedCostUsd.toFixed(2)}`
-        : '';
-    return `${estimated}${formatTokenCount(execution.tokens.total)} tokens${cost}`;
-}
 
 function elapsedSummary(execution: AgentExecution, now: Date): string | undefined {
     const elapsed = elapsedOf(execution, now);
@@ -465,7 +357,7 @@ export function buildTooltip(execution: AgentExecution, emphasis: AgentCardEmpha
         if (duration !== undefined) { parts.push(`Duration: ${duration}`); }
         if (execution.endedAt !== undefined) { parts.push(`Ended: ${execution.endedAt}`); }
     }
-    parts.push(`Tokens: ${tokensSummary(execution)}`);
+    parts.push(`Tokens: ${tokensSummary(execution.tokens, execution.estimatedCostUsd)}`);
     if (execution.model) { parts.push(`Model: ${execution.model}`); }
     parts.push(`Session: ${execution.parentSessionId}`);
     if (execution.evidenceGrade !== 'observed') { parts.push(`Evidence: ${GRADE_NOTE[execution.evidenceGrade]}`); }
@@ -482,12 +374,12 @@ export function buildAriaLabel(execution: AgentExecution, emphasis: AgentCardEmp
         facts.push(displayStatus(execution).label);
         facts.push(progressSummary(execution));
         facts.push(`elapsed ${elapsedSummary(execution, now) ?? 'unknown'}`);
-        facts.push(tokensSummary(execution));
+        facts.push(tokensSummary(execution.tokens, execution.estimatedCostUsd));
     } else {
         facts.push(outcomeSummary(execution));
         facts.push(`duration ${durationSummary(execution) ?? 'unknown'}`);
         facts.push(`ended ${formatDateClock(execution.endedAt) ?? 'unknown'}`);
-        facts.push(tokensSummary(execution));
+        facts.push(tokensSummary(execution.tokens, execution.estimatedCostUsd));
     }
     if (execution.evidenceGrade !== 'observed') { facts.push(GRADE_NOTE[execution.evidenceGrade]); }
     if (execution.isDemo) { facts.push('demo data'); }
@@ -505,7 +397,7 @@ function renderElapsed(execution: AgentExecution, now: Date): string {
     // and in the DOM instead of being escaped into a numeric entity.
     const text = elapsed === undefined ? '—' : escapeHtml(formatDuration(elapsed));
     return `<span class="cw-metric cw-elapsed"${regionAttribute('elapsed')}`
-        + ` title="${attribute(title)}">${text}</span>`;
+        + ` aria-label="${attribute(`elapsed: ${title}`)}" title="${attribute(title)}">${text}</span>`;
 }
 
 function renderDuration(execution: AgentExecution): string {
@@ -513,7 +405,7 @@ function renderDuration(execution: AgentExecution): string {
     const title = `started ${execution.startedAt} · ended ${execution.endedAt ?? 'not recorded'}`;
     const text = duration === undefined ? '—' : escapeHtml(duration);
     return `<span class="cw-metric cw-duration"${regionAttribute('elapsed')}`
-        + ` title="${attribute(title)}">${text}</span>`;
+        + ` aria-label="${attribute(`duration: ${title}`)}" title="${attribute(title)}">${text}</span>`;
 }
 
 function renderEndTime(execution: AgentExecution, fields: AgentCardFieldSet): string {
@@ -521,6 +413,7 @@ function renderEndTime(execution: AgentExecution, fields: AgentCardFieldSet): st
     const text = fields.showEndDate ? formatDateClock(execution.endedAt) : formatClock(execution.endedAt);
     if (text === undefined) { return ''; }
     return `<span class="cw-metric cw-ended"${regionAttribute('elapsed')}`
+        + ` aria-label="${attribute(`ended ${execution.endedAt}`)}"`
         + ` title="${attribute(`ended ${execution.endedAt}`)}">${escapeHtml(text)}</span>`;
 }
 
