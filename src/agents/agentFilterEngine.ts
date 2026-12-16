@@ -34,6 +34,8 @@ export function isTerminal(execution: AgentExecution): boolean {
 export function inModeScope(execution: AgentExecution, mode: AgentViewMode): boolean {
     switch (mode) {
         case 'live':
+            // A conversation does no work, so it is never "work in flight".
+            if (execution.conversation === true) { return false; }
             // A failed execution is not "alive" but requires attention until
             // acknowledged — exactly the Addition's wording (§10.5 E.1).
             if (execution.status === 'failed') { return execution.acknowledged !== true; }
@@ -43,6 +45,34 @@ export function inModeScope(execution: AgentExecution, mode: AgentViewMode): boo
         case 'all':
         default:
             return true;
+    }
+}
+
+/**
+ * Does one execution count as "problematic" in a scope (R14, Phase 7)?
+ *
+ * The same button must answer the question each mode asks, so the mapping is
+ * per mode and stated in the UI tooltip:
+ *  - **Live** — an attention state: `waiting-input`, `stuck`, unacknowledged `failed`;
+ *  - **Completed** — a bad result: `failed` or `partial` outcome;
+ *  - **All** — the union of both.
+ *
+ * A conversation is never problematic: it is not an agent run, so there is
+ * nothing to handle.
+ */
+export function isProblematic(execution: AgentExecution, mode: AgentViewMode): boolean {
+    if (execution.conversation === true) { return false; }
+    const liveProblem = PROBLEMATIC_STATUSES.includes(execution.status)
+        || (execution.status === 'failed' && execution.acknowledged !== true);
+    const outcomeProblem = execution.outcome.kind === 'failed' || execution.outcome.kind === 'partial';
+    switch (mode) {
+        case 'live':
+            return liveProblem;
+        case 'completed':
+            return outcomeProblem;
+        case 'all':
+        default:
+            return liveProblem || outcomeProblem;
     }
 }
 
@@ -99,22 +129,28 @@ function withinTime(execution: AgentExecution, from: string | undefined, to: str
 
 /** A status chip / "only problematic" match. */
 function matchesProblemFilter(execution: AgentExecution, filter: AgentFilter): boolean {
-    if (filter.status && execution.status !== filter.status) { return false; }
+    const statuses = filter.statuses?.filter((value): value is AgentStatus => typeof value === 'string');
+    if (statuses && statuses.length > 0 && !statuses.includes(execution.status)) { return false; }
     if (!filter.onlyProblematic) { return true; }
-    if (PROBLEMATIC_STATUSES.includes(execution.status)) { return true; }
-    return execution.status === 'failed' && execution.acknowledged !== true;
+    return isProblematic(execution, filter.mode);
 }
 
 
 /**
  * Apply the mode scope and every filter dimension, then order the result.
  * Never throws; an unknown mode behaves like `all`.
+ *
+ * Conversations (§3.7) are only admitted into the result when the filter asks
+ * for them — the default path never sees them, so every existing count keeps
+ * meaning "agent runs".
  */
 export function applyFilter(executions: readonly AgentExecution[], filter: AgentFilter): AgentExecution[] {
     const goalQuery = filter.goal?.trim().toLowerCase();
     const modelQuery = filter.model?.trim().toLowerCase();
+    const includeConversations = filter.includeConversations === true;
 
     const matched = executions.filter((execution) => {
+        if (execution.conversation === true && !includeConversations) { return false; }
         if (!inModeScope(execution, filter.mode)) { return false; }
         if (filter.sessionId && execution.parentSessionId !== filter.sessionId) { return false; }
         if (!withinTime(execution, filter.from, filter.to)) { return false; }
@@ -130,6 +166,7 @@ export function applyFilter(executions: readonly AgentExecution[], filter: Agent
 export function countByMode(executions: readonly AgentExecution[]): Record<AgentViewMode, number> {
     const counts: Record<AgentViewMode, number> = { live: 0, completed: 0, all: 0 };
     for (const execution of executions) {
+        if (execution.conversation === true) { continue; }
         counts.all++;
         if (inModeScope(execution, 'live')) { counts.live++; }
         if (inModeScope(execution, 'completed')) { counts.completed++; }
@@ -152,13 +189,14 @@ export function computeFacets(executions: readonly AgentExecution[]): AgentFacet
     const statuses = new Map<string, AgentFacet>();
     const sources = new Map<string, AgentFacet>();
 
-    const bump = (map: Map<string, AgentFacet>, value: string, label: string): void => {
+    const bump = (map: Map<string, AgentFacet>, value: string, label: string, source?: string): void => {
         const existing = map.get(value);
-        if (existing) { existing.count++; } else { map.set(value, { value, label, count: 1 }); }
+        if (existing) { existing.count++; return; }
+        map.set(value, source ? { value, label, count: 1, source } : { value, label, count: 1 });
     };
 
     for (const execution of executions) {
-        bump(sessions, execution.parentSessionId, execution.goal);
+        bump(sessions, execution.parentSessionId, execution.goal, execution.source);
         bump(statuses, execution.status, execution.status);
         bump(sources, execution.source, friendlySourceName(execution.source));
         if (execution.model) { bump(models, execution.model, execution.model); }
@@ -171,3 +209,23 @@ export function computeFacets(executions: readonly AgentExecution[]): AgentFacet
         sources: toFacets(sources),
     };
 }
+
+/**
+ * Facets for **one mode's** unfiltered set (Phase 7).
+ *
+ * A filter that hides every model must still list every model present in the
+ * mode, and switching the mode must recompute the options — otherwise the
+ * picker offers values that can never match the page being shown.
+ */
+export function facetsForMode(
+    executions: readonly AgentExecution[],
+    mode: AgentViewMode,
+    options: { includeConversations?: boolean } = {},
+): AgentFacets {
+    const scoped = executions.filter((execution) => {
+        if (execution.conversation === true && options.includeConversations !== true) { return false; }
+        return inModeScope(execution, mode);
+    });
+    return computeFacets(scoped);
+}
+

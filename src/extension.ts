@@ -1393,8 +1393,18 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
         maxCards: () => vscode.workspace
             .getConfiguration('chatwizard')
             .get<number>('agents.maxCards', DEFAULT_AGENT_MAX_CARDS),
+        includeConversationsDefault: () => vscode.workspace
+            .getConfiguration('chatwizard')
+            .get<boolean>('agents.includeConversations', false),
         loadViewState: () => loadAgentViewState(context),
         saveViewState: (state) => saveAgentViewState(context, state),
+        // Phase 7: the durable acknowledgement store (R21). The view patches the
+        // published snapshot for the immediate feedback and asks for a refresh,
+        // so a restart shows exactly what the sidecar recorded.
+        acknowledgements: {
+            acknowledge: (executionId) => agentAcknowledgements.acknowledge(executionId),
+            unacknowledge: (executionId) => agentAcknowledgements.unacknowledge(executionId),
+        },
         executeCommand: (command, ...args) => vscode.commands.executeCommand(command, ...args),
         now: () => new Date(),
         log: (line) => channel.appendLine(line),

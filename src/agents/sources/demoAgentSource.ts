@@ -347,8 +347,14 @@ export class DemoAgentSource implements AgentSource {
         return {
             live: buildExecutions(liveInputs, context),
             completed: buildExecutions(completedInputs, context),
-            // The three fixtures the rule rejects are part of the demo dataset,
-            // so the Live empty state can explain itself on any machine.
+            // The three fixtures the rule rejects, built as **conversations** so
+            // the "Include conversations" toggle (Phase 7) has something to show
+            // on any machine — and flagged so they are never counted as runs.
+            conversations: buildExecutions(
+                demoConversationInputs(anchor).map((input) => ({ ...input, conversation: true })),
+                context,
+            ),
+            // …and counted for the Live empty state's explanation.
             excludedConversations: DEMO_CONVERSATION_COUNT,
         };
     }

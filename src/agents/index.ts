@@ -18,6 +18,8 @@ export * from './agentProgressEstimator';
 export * from './agentTokenMeter';
 export * from './agentExecutionBuilder';
 export * from './agentFilterEngine';
+export * from './agentFilterState';
+export * from './agentFilterBar';
 export * from './agentSummaryModel';
 export * from './agentStatusEncoding';
 export * from './agentOutcomeEncoding';

@@ -44,6 +44,16 @@ export interface AgentSourceResult {
     /** Executions the source knows are finished (history rows, never live rows). */
     completed: AgentExecution[];
     /**
+     * Chats the admission rule rejected as agent runs (§3.7), kept so the
+     * "Include conversations" toggle (Phase 7) can surface them **without a
+     * second query**. They are never part of `live`/`completed`/`all`, never
+     * counted in an aggregate and never acknowledged.
+     *
+     * Present only when non-empty, so an empty result stays exactly
+     * `{ live: [], completed: [] }`.
+     */
+    conversations?: AgentExecution[];
+    /**
      * Chats inside the activity window that the admission rule rejected as
      * conversations (§3.7). Present only when non-zero, so an empty result stays
      * exactly `{ live: [], completed: [] }`.
@@ -86,6 +96,7 @@ export interface AgentScopeMerge extends AgentSourceResult {
      * The authoritative de-duplicated set: history rows plus live observations,
      * with the documented precedence (see `mergeAgentScopes`). View modes are
      * applied to *this* set at read time, so switching modes re-queries nothing.
+     * Conversations are **not** in it — they are their own array.
      */
     all: AgentExecution[];
 }
@@ -114,8 +125,14 @@ export const RESUMED_AFTER_GRACE_MS = 60_000;
 export function mergeAgentScopes(results: readonly AgentSourceResult[]): AgentScopeMerge {
     const liveById = new Map<string, AgentExecution>();
     const completedById = new Map<string, AgentExecution>();
+    const conversationsById = new Map<string, AgentExecution>();
 
     for (const result of results) {
+        for (const conversation of result.conversations ?? []) {
+            if (conversation && !conversationsById.has(conversation.executionId)) {
+                conversationsById.set(conversation.executionId, conversation);
+            }
+        }
         for (const execution of result.completed) {
             if (!completedById.has(execution.executionId)) {
                 completedById.set(execution.executionId, execution);
@@ -181,9 +198,14 @@ export function mergeAgentScopes(results: readonly AgentSourceResult[]): AgentSc
         0
     );
 
-    return excludedConversations > 0
-        ? { live, completed, all: [...all.values()], excludedConversations }
-        : { live, completed, all: [...all.values()] };
+    const merged: AgentScopeMerge = {
+        live,
+        completed,
+        all: [...all.values()],
+    };
+    if (excludedConversations > 0) { merged.excludedConversations = excludedConversations; }
+    if (conversationsById.size > 0) { merged.conversations = [...conversationsById.values()]; }
+    return merged;
 }
 
 /** Parse an ISO timestamp, tolerating garbage. */

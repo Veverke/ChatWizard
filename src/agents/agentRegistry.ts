@@ -54,6 +54,12 @@ export interface AgentRegistrySnapshot {
      * to this set at read time; `live`/`completed` are the raw scopes.
      */
     all: AgentExecution[];
+    /**
+     * Chats the admission rule rejected (§3.7), kept for the "Include
+     * conversations" toggle (Phase 7). Never in `live`/`completed`/`all`, never
+     * counted by `summaryByMode`, never acknowledged.
+     */
+    conversations: AgentExecution[];
     /** Facets from the unfiltered union, so a filter never hides its own reset option. */
     facets: AgentFacets;
     /** Header aggregates per mode, computed once per refresh. */
@@ -95,26 +101,68 @@ interface CollectOutcome {
 
 /** Build the published snapshot from a merged union. */
 export function buildAgentSnapshot(
-    merged: { live: AgentExecution[]; completed: AgentExecution[]; all: AgentExecution[]; excludedConversations?: number },
+    merged: {
+        live: AgentExecution[];
+        completed: AgentExecution[];
+        all: AgentExecution[];
+        conversations?: AgentExecution[];
+        excludedConversations?: number;
+    },
     generatedAt: string,
     generation: number,
     failures: readonly AgentSourceFailure[]
 ): AgentRegistrySnapshot {
-    const summaryByMode: Record<AgentViewMode, AgentAggregate> = {
-        live: summarise(applyFilter(merged.all, { mode: 'live' }), 'live'),
-        completed: summarise(applyFilter(merged.all, { mode: 'completed' }), 'completed'),
-        all: summarise(applyFilter(merged.all, { mode: 'all' }), 'all'),
-    };
     return {
         live: merged.live,
         completed: merged.completed,
         all: merged.all,
+        conversations: merged.conversations ?? [],
         facets: computeFacets(merged.all),
-        summaryByMode,
+        summaryByMode: summariseByMode(merged.all),
         generatedAt,
         generation,
         failures: [...failures],
         excludedConversations: Math.max(0, Math.floor(merged.excludedConversations ?? 0)),
+    };
+}
+
+/** The header aggregates for every mode, computed from one union (§3.6: in memory). */
+function summariseByMode(all: readonly AgentExecution[]): Record<AgentViewMode, AgentAggregate> {
+    return {
+        live: summarise(applyFilter(all, { mode: 'live' }), 'live'),
+        completed: summarise(applyFilter(all, { mode: 'completed' }), 'completed'),
+        all: summarise(applyFilter(all, { mode: 'all' }), 'all'),
+    };
+}
+
+/**
+ * Apply an acknowledgement to an already-published snapshot (Phase 7).
+ *
+ * The store is the source of truth, but the grid must not wait for the next
+ * collect to stop showing a failure the user just acknowledged. This returns a
+ * **new** snapshot with the affected row's flag set and the aggregates
+ * recomputed; the requested refresh then reconciles with what the stores read.
+ * Pure: the input is never mutated, and nothing is written here.
+ */
+export function applyAcknowledgement(
+    snapshot: AgentRegistrySnapshot,
+    executionId: string,
+    acknowledged: boolean,
+): AgentRegistrySnapshot {
+    const patched = (execution: AgentExecution): AgentExecution => {
+        if (execution.executionId !== executionId) { return execution; }
+        if (execution.conversation === true) { return execution; }
+        const next: AgentExecution = { ...execution };
+        if (acknowledged) { next.acknowledged = true; } else { delete next.acknowledged; }
+        return next;
+    };
+    const all = snapshot.all.map(patched);
+    return {
+        ...snapshot,
+        live: snapshot.live.map(patched),
+        completed: snapshot.completed.map(patched),
+        all,
+        summaryByMode: summariseByMode(all),
     };
 }
 

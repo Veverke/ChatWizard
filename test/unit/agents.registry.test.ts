@@ -447,7 +447,7 @@ suite('AgentRegistry â€” read-model breadth', () => {
 
             const callsAfterCollect = source.calls;
             applyFilter(snapshot.all, { mode: 'completed' });
-            applyFilter(snapshot.all, { mode: 'all', status: 'failed' });
+            applyFilter(snapshot.all, { mode: 'all', statuses: ['failed'] });
             assert.strictEqual(source.calls, callsAfterCollect, 'a mode switch never re-queries a source');
         } finally {
             registry.dispose();

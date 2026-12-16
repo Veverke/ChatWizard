@@ -41,11 +41,23 @@ import {
     maxCardsOf,
     renderGrid,
 } from './agentCardRenderer';
-import { AgentRegistrySnapshot } from './agentRegistry';
-import { applyFilter } from './agentFilterEngine';
+import { applyAcknowledgement, AgentRegistrySnapshot } from './agentRegistry';
+import { applyFilter, facetsForMode } from './agentFilterEngine';
+import { renderFilterBar, zeroMatchCopy } from './agentFilterBar';
+import {
+    AgentFilterState,
+    activeFilterCount,
+    applyAgentFilterPatch,
+    deserializeAgentFilterState,
+    emptyAgentFilterState,
+    isAgentFilterActive,
+    missingSessionLabel,
+    serializeAgentFilterState,
+    toAgentFilter,
+} from './agentFilterState';
 import { emptyAggregate, summarise } from './agentSummaryModel';
 import { renderAgentLegend, renderSummaryStrip } from './agentSummaryStrip';
-import { AgentAggregate, AgentExecution, AgentViewMode } from './types';
+import { AgentAggregate, AgentExecution, AgentFacets, AgentViewMode } from './types';
 
 /* ── Ports & persisted state ──────────────────────────────────────────────── */
 
@@ -63,6 +75,8 @@ export interface AgentDashboardReadModel {
 export interface PersistedAgentViewState {
     mode: string;
     density: string;
+    /** `agents.filter` — validated by `deserializeAgentFilterState` on read. */
+    filter?: unknown;
 }
 
 /** Everything the controller needs, injected so a test needs no VS Code. */
@@ -70,14 +84,27 @@ export interface AgentDashboardViewDeps {
     readModel: AgentDashboardReadModel;
     /** `chatwizard.agents.maxCards`, read per render (settings change, no reload). */
     maxCards?: () => unknown;
-    /** The stored `{ mode, density }` payload (untrusted). */
+    /**
+     * `chatwizard.agents.includeConversations` — the default for the toggle when
+     * nothing was persisted (off by default: a text-only chat is not a run).
+     */
+    includeConversationsDefault?: () => unknown;
+    /** The stored `{ mode, density, filter }` payload (untrusted). */
     loadViewState?: () => unknown;
     saveViewState?: (state: PersistedAgentViewState) => void;
+    /** Phase 7: the durable acknowledgement store (R21). */
+    acknowledgements?: AgentAcknowledgementActions;
     /** Runs `chatwizard.openSession` (interim card activation — Phase 8 supersedes). */
     executeCommand: (command: string, ...args: unknown[]) => unknown;
-    /** Injected clock for the elapsed badge (never read inside the renderer). */
+    /** Injected clock for the elapsed badge and the time presets. */
     now?: () => Date;
     log?: (line: string) => void;
+}
+
+/** The narrow acknowledgement port the section consumes (the store satisfies it). */
+export interface AgentAcknowledgementActions {
+    acknowledge(executionId: string): void;
+    unacknowledge(executionId: string): void;
 }
 
 /** The command the interim card activation runs. */
@@ -99,10 +126,10 @@ export function normaliseAgentViewMode(value: unknown): AgentViewMode | undefine
     return value === 'live' || value === 'completed' || value === 'all' ? value : undefined;
 }
 
-function readStoredViewState(raw: unknown): { mode?: unknown; density?: unknown } {
+function readStoredViewState(raw: unknown): { mode?: unknown; density?: unknown; filter?: unknown } {
     if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) { return {}; }
-    const stored = raw as { mode?: unknown; density?: unknown };
-    return { mode: stored.mode, density: stored.density };
+    const stored = raw as { mode?: unknown; density?: unknown; filter?: unknown };
+    return { mode: stored.mode, density: stored.density, filter: stored.filter };
 }
 
 /** What the panel posts beside the navigation payload (the reserved `snapshot`). */
@@ -111,14 +138,20 @@ export interface AgentSnapshotPost {
     density: AgentCardDensity;
     /** Cards actually rendered (after the `maxCards` cap). */
     shown: number;
-    /** Matching executions before the cap. */
+    /** Executions in the mode's scope, before filtering (`m`). */
     total: number;
+    /** Executions matching the active filter (`n`). */
+    matching: number;
+    /** How many filter dimensions are active. */
+    activeFilters: number;
+    /** The persisted filter, for the harness and the log. */
+    filter: AgentFilterState;
     generatedAt: string;
     generation: number;
     /**
      * The mode's aggregate over the whole published scope (what the mode tab
      * labels count), and the aggregate over the cards actually on screen. They
-     * are identical until Phase 7 adds filters — posting both now means the
+     * are identical until a filter narrows the grid — posting both means the
      * strip can say "7 of 27" without the panel learning to aggregate.
      */
     summary: AgentAggregate;
@@ -173,14 +206,28 @@ export function emptyStateFor(mode: AgentViewMode, snapshot: AgentRegistrySnapsh
     }
 }
 
-function renderState(title: string, detail: string, options: { error?: boolean; retry?: boolean } = {}): string {
+function renderState(
+    title: string,
+    detail: string,
+    options: { error?: boolean; retry?: boolean; actions?: string } = {},
+): string {
     const variant = options.error ? ' cw-agents-state-error' : '';
     const retry = options.retry
         ? '<button type="button" class="cw-agents-retry" data-agents-retry>Retry</button>'
         : '';
     return `<div class="cw-agents-state${variant}" role="status">`
         + `<p class="cw-agents-state-title">${escapeHtml(title)}</p>`
-        + `<p class="cw-agents-state-text">${escapeHtml(detail)}</p>${retry}</div>`;
+        + `<p class="cw-agents-state-text">${escapeHtml(detail)}</p>${retry}${options.actions ?? ''}</div>`;
+}
+
+/** The zero-match state: `Clear all` and, when time is the culprit, `Widen to 24 h`. */
+function renderZeroMatchActions(canWiden: boolean): string {
+    return '<div class="cw-agents-state-actions">'
+        + '<button type="button" class="cw-agents-retry" data-filter-clear>Clear all</button>'
+        + (canWiden
+            ? '<button type="button" class="cw-agents-retry" data-filter-widen title="Set the time filter to the last 24 hours">Widen to 24 h</button>'
+            : '')
+        + '</div>';
 }
 
 function renderFailureBanner(snapshot: AgentRegistrySnapshot): string {
@@ -222,6 +269,7 @@ export class AgentDashboardView {
     private readonly _reported = new Set<string>();
     private _mode: AgentViewMode;
     private _density: AgentCardDensity;
+    private _filter: AgentFilterState;
     private _snapshot: AgentRegistrySnapshot;
     private _subscription: { dispose(): void } | undefined;
     private _visible = false;
@@ -233,11 +281,17 @@ export class AgentDashboardView {
         const stored = readStoredViewState(safeCall(() => deps.loadViewState?.()));
         this._mode = normaliseAgentViewMode(stored.mode) ?? 'live';
         this._density = isAgentCardDensity(stored.density) ? stored.density : DEFAULT_AGENT_CARD_DENSITY;
+        const includeConversations = safeCall(() => deps.includeConversationsDefault?.()) === true;
+        const restored = deserializeAgentFilterState(stored.filter, { includeConversations });
+        this._filter = restored.state;
+        for (const warning of restored.warnings) { this._log(`[filter] ${warning}`); }
         this._snapshot = safeSnapshot(deps.readModel);
     }
 
     get mode(): AgentViewMode { return this._mode; }
     get density(): AgentCardDensity { return this._density; }
+    /** The active filter (a copy — the controller owns the instance). */
+    get filter(): AgentFilterState { return { ...this._filter, statuses: [...this._filter.statuses] }; }
     get snapshot(): AgentRegistrySnapshot { return this._snapshot; }
     get isVisible(): boolean { return this._visible; }
     get isDisposed(): boolean { return this._disposed; }
@@ -291,11 +345,23 @@ export class AgentDashboardView {
     handleMessage(raw: unknown): boolean {
         if (this._disposed) { return false; }
         if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) { return false; }
-        const message = raw as { type?: unknown; mode?: unknown; density?: unknown; sessionId?: unknown };
+        const message = raw as {
+            type?: unknown;
+            mode?: unknown;
+            density?: unknown;
+            sessionId?: unknown;
+            filter?: unknown;
+            executionId?: unknown;
+            acknowledged?: unknown;
+        };
         switch (message.type) {
             case 'setMode': return this._applyMode(message.mode);
             case 'setDensity': return this._applyDensity(message.density);
             case 'activateCard': return this._activateCard(message.sessionId);
+            case 'setFilter': return this._applyFilterPatch(message.filter);
+            case 'clearFilters': return this._clearFilters();
+            case 'acknowledgeExecution':
+                return this._applyAcknowledgement(message.executionId, message.acknowledged === true);
             case 'refresh':
                 this._refresh('manual');
                 return true;
@@ -304,11 +370,12 @@ export class AgentDashboardView {
         }
     }
 
-    /** The section's HTML (mode switch + summary strip + legend + grid) for the main region. */
+    /** The section's HTML (mode switch + filter bar + summary strip + legend + grid). */
     renderSection(): string {
         const matching = this._matchingExecutions();
         const summary = summarise(matching, this._mode);
         const header = `<div class="cw-agents-header-row">${renderModeSwitch(this._mode, this._snapshot)}</div>`
+            + this._renderFilterBar(matching.length)
             + this._renderStrip(summary, matching)
             + (matching.length > 0 ? renderAgentLegend(this._mode) : '');
         return `<div class="cw-agents-section" data-agent-mode="${this._mode}" data-density="${this._density}">`
@@ -318,12 +385,15 @@ export class AgentDashboardView {
     /** The reserved `snapshot` slot of the navigation payload. */
     snapshotPost(): AgentSnapshotPost {
         const matching = this._matchingExecutions();
-        const total = this._snapshot.summaryByMode[this._mode]?.total ?? matching.length;
+        const total = this._modeScopedExecutions().length;
         return {
             mode: this._mode,
             density: this._density,
-            shown: Math.min(total, maxCardsOf(safeCall(() => this._deps.maxCards?.()))),
+            shown: Math.min(matching.length, maxCardsOf(safeCall(() => this._deps.maxCards?.()))),
             total,
+            matching: matching.length,
+            activeFilters: activeFilterCount(this._filter),
+            filter: this.filter,
             generatedAt: this._snapshot.generatedAt,
             generation: this._snapshot.generation,
             summary: this._snapshot.summaryByMode[this._mode] ?? emptyAggregate(this._mode),
@@ -359,7 +429,24 @@ export class AgentDashboardView {
         if (this._lastError !== undefined) { return ''; }
         if (this._snapshot.generation === 0) { return ''; }
         if (matching.length === 0 && this._snapshot.failures.length > 0) { return ''; }
-        return renderSummaryStrip(summary);
+        return renderSummaryStrip(summary, { activeStatuses: this._filter.statuses });
+    }
+
+    /**
+     * The filter bar. It is rendered whenever a scope exists — a zero-match
+     * state must still offer the controls that produced it.
+     */
+    private _renderFilterBar(matching: number): string {
+        if (this._snapshot.generation === 0) { return ''; }
+        const facets = this._facets();
+        return renderFilterBar({
+            state: this._filter,
+            mode: this._mode,
+            facets,
+            matching,
+            total: this._modeScopedExecutions().length,
+            missingSession: missingSessionLabel(this._filter, facets),
+        });
     }
 
     private _renderBody(matching: readonly AgentExecution[] = this._matchingExecutions()): string {
@@ -377,6 +464,14 @@ export class AgentDashboardView {
             });
         }
         if (matching.length === 0) {
+            // A zero-match scope names the filters that produced it — never a
+            // silent reset, and never the misleading "nothing is running" copy.
+            if (isAgentFilterActive(this._filter)) {
+                const facets = this._facets();
+                const copy = zeroMatchCopy(this._filter, missingSessionLabel(this._filter, facets));
+                const canWiden = this._filter.timePreset !== 'any' && this._filter.timePreset !== '24h';
+                return renderState(copy.title, copy.detail, { actions: renderZeroMatchActions(canWiden) });
+            }
             const copy = emptyStateFor(this._mode, this._snapshot);
             return renderState(copy.title, copy.detail);
         }
@@ -391,10 +486,48 @@ export class AgentDashboardView {
         return renderFailureBanner(this._snapshot) + grid;
     }
 
-    /** In-memory scope application — the only way a mode change reads data (§3.6). */
+    /**
+     * Every row the filters may see: the admitted union plus the conversations
+     * the source kept (§3.7). `applyFilter` drops the conversations unless the
+     * toggle asks for them, so the default path never renders one.
+     */
+    private _candidates(): AgentExecution[] {
+        const all = Array.isArray(this._snapshot.all) ? this._snapshot.all : [];
+        const conversations = Array.isArray(this._snapshot.conversations) ? this._snapshot.conversations : [];
+        if (conversations.length === 0) { return [...all]; }
+        const seen = new Set(all.map((execution) => execution.executionId));
+        return [...all, ...conversations.filter((execution) => !seen.has(execution.executionId))];
+    }
+
+    /** The mode's unfiltered scope — what `n of m` reports as `m`. */
+    private _modeScopedExecutions(): AgentExecution[] {
+        try {
+            return applyFilter(this._candidates(), {
+                mode: this._mode,
+                includeConversations: this._filter.includeConversations,
+            });
+        } catch (error) {
+            this._log(`could not apply the ${this._mode} scope: ${String(error)}`);
+            return [];
+        }
+    }
+
+    /** Facets for the current mode, from its unfiltered set (Phase 7). */
+    private _facets(): AgentFacets {
+        try {
+            return facetsForMode(this._candidates(), this._mode, {
+                includeConversations: this._filter.includeConversations,
+            });
+        } catch (error) {
+            this._log(`could not compute the ${this._mode} facets: ${String(error)}`);
+            return { sessions: [], models: [], statuses: [], sources: [] };
+        }
+    }
+
+    /** In-memory scope + filter application — the only way a change reads data (§3.6). */
     private _matchingExecutions(): AgentExecution[] {
         try {
-            return applyFilter(this._snapshot.all, { mode: this._mode });
+            return applyFilter(this._candidates(), toAgentFilter(this._filter, this._mode, this._now()));
         } catch (error) {
             this._log(`could not apply the ${this._mode} scope: ${String(error)}`);
             return [];
@@ -423,6 +556,80 @@ export class AgentDashboardView {
         this._density = value;
         this._persist();
         this._notify();
+        return true;
+    }
+
+    /**
+     * Apply one filter patch (`setFilter`). The webview never sends a whole
+     * filter, so a stale page cannot clobber a field it did not touch; a
+     * malformed patch is reported once and changes nothing.
+     */
+    private _applyFilterPatch(patch: unknown): boolean {
+        const applied = applyAgentFilterPatch(this._filter, patch);
+        for (const warning of applied.warnings) { this._reportOnce(`filter:${warning}`, `[filter] ${warning}`); }
+        if (!applied.changed) { return true; }
+        this._filter = applied.state;
+        this._persist();
+        this._notify();
+        return true;
+    }
+
+    /**
+     * `Clear all` — every dimension back to its default, the mode untouched.
+     *
+     * The conversations toggle is reset too: it is part of "everything I applied
+     * to this view", and leaving it on would keep `Clear all` visible while
+     * changing nothing. The setting seeds the *first* load, not every reset.
+     */
+    private _clearFilters(): boolean {
+        if (!isAgentFilterActive(this._filter)) { return true; }
+        this._filter = emptyAgentFilterState(false);
+        this._persist();
+        this._notify();
+        return true;
+    }
+
+    /**
+     * Acknowledge / unacknowledge a failure (R21).
+     *
+     * Idempotent by design: acknowledging an already-acknowledged execution is a
+     * no-op (no store write, no refresh), so a double click cannot churn the
+     * sidecar. The grid is patched **immediately** from the store's new state and
+     * a refresh reconciles with what the sources read.
+     */
+    private _applyAcknowledgement(executionId: unknown, acknowledged: boolean): boolean {
+        if (typeof executionId !== 'string' || executionId.trim().length === 0) {
+            this._reportOnce('ack:no-id', 'ignored an acknowledgement without an execution id');
+            return true;
+        }
+        const id = executionId.trim();
+        const execution = this._candidates().find((candidate) => candidate.executionId === id);
+        if (!execution) {
+            this._reportOnce(`ack:unknown:${id}`, `ignored an acknowledgement for an execution not in the view (${id})`);
+            return true;
+        }
+        if (execution.conversation === true) {
+            this._reportOnce(`ack:conversation:${id}`, 'ignored an acknowledgement for a conversation — there is nothing to handle');
+            return true;
+        }
+        if ((execution.acknowledged === true) === acknowledged) {
+            // Already in the requested state: nothing to write, nothing to reload.
+            return true;
+        }
+        const store = this._deps.acknowledgements;
+        if (!store) {
+            this._reportOnce('ack:no-store', 'ignored an acknowledgement — no acknowledgement store is wired');
+            return true;
+        }
+        try {
+            if (acknowledged) { store.acknowledge(id); } else { store.unacknowledge(id); }
+        } catch (error) {
+            this._log(`could not ${acknowledged ? 'acknowledge' : 'unacknowledge'} ${id}: ${String(error)}`);
+            return true;
+        }
+        this._snapshot = applyAcknowledgement(this._snapshot, id, acknowledged);
+        this._notify();
+        this._refresh('acknowledge');
         return true;
     }
 
@@ -491,7 +698,11 @@ export class AgentDashboardView {
 
     private _persist(): void {
         try {
-            this._deps.saveViewState?.({ mode: this._mode, density: this._density });
+            this._deps.saveViewState?.({
+                mode: this._mode,
+                density: this._density,
+                filter: serializeAgentFilterState(this._filter),
+            });
         } catch (error) {
             this._log(`could not persist the Agents view state: ${String(error)}`);
         }
@@ -527,6 +738,7 @@ function safeSnapshot(readModel: AgentDashboardReadModel): AgentRegistrySnapshot
             live: [],
             completed: [],
             all: [],
+            conversations: [],
             facets: { sessions: [], models: [], statuses: [], sources: [] },
             summaryByMode: {
                 live: emptyAggregate('live'),

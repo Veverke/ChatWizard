@@ -10,9 +10,9 @@
 
 import * as assert from 'assert';
 import { buildExecutions } from '../../src/agents/agentExecutionBuilder';
-import { applyFilter, computeFacets, countByMode, inModeScope } from '../../src/agents/agentFilterEngine';
+import { applyFilter, computeFacets, countByMode, facetsForMode, inModeScope, isProblematic } from '../../src/agents/agentFilterEngine';
 import { AgentExecutionInput } from '../../src/agents/agentExecutionBuilder';
-import { makeSummary, minutesAgo, NOW } from '../fixtures/agents/agents';
+import { makeExecution, makeSummary, minutesAgo, NOW } from '../fixtures/agents/agents';
 
 const context = { now: NOW };
 
@@ -102,7 +102,7 @@ suite('agentFilterEngine — dimensions', () => {
             ['s-running']
         );
         assert.deepStrictEqual(
-            applyFilter(executions, { mode: 'all', status: 'stuck' }).map((e) => e.executionId),
+            applyFilter(executions, { mode: 'all', statuses: ['stuck'] }).map((e) => e.executionId),
             ['s-stuck']
         );
     });
@@ -121,18 +121,22 @@ suite('agentFilterEngine — dimensions', () => {
     test('a status filter applies identically in all three modes', () => {
         const executions = build();
         for (const mode of ['live', 'completed', 'all'] as const) {
-            const filtered = applyFilter(executions, { mode, status: 'failed' });
+            const filtered = applyFilter(executions, { mode, statuses: ['failed'] });
             const expected = applyFilter(executions, { mode }).filter((execution) => execution.status === 'failed');
             assert.deepStrictEqual(filtered.map((e) => e.executionId), expected.map((e) => e.executionId));
         }
     });
 
-    test('"only problematic" = waiting-input + stuck + unacknowledged failed', () => {
-        const problematic = applyFilter(build(), { mode: 'all', onlyProblematic: true });
-        assert.deepStrictEqual(
-            problematic.map((e) => e.parentSessionId).sort(),
-            ['s-failed', 's-stuck', 's-waiting']
-        );
+    test('"only problematic" answers each mode\'s question: attention in Live, bad results in Completed', () => {
+        const ids = (mode: 'live' | 'completed' | 'all') =>
+            applyFilter(build(), { mode, onlyProblematic: true }).map((e) => e.parentSessionId).sort();
+
+        // Live asks "what needs me": waiting input + stuck + an unacknowledged failure.
+        assert.deepStrictEqual(ids('live'), ['s-failed', 's-stuck', 's-waiting']);
+        // Completed asks "how did it go": a failed or partial outcome.
+        assert.deepStrictEqual(ids('completed'), ['s-ack', 's-done', 's-failed']);
+        // All is the union of both questions.
+        assert.deepStrictEqual(ids('all'), ['s-ack', 's-done', 's-failed', 's-stuck', 's-waiting']);
     });
 
 suite('agentFilterEngine — ordering', () => {
@@ -187,4 +191,70 @@ suite('agentFilterEngine — facets', () => {
         assert.strictEqual(applyFilter(broken, { mode: 'all' }).length, 1);
         assert.strictEqual(applyFilter(broken, { mode: 'all', from: minutesAgo(10) }).length, 0);
     });
+
+suite('agentFilterEngine — Phase 7: multi-select, per-mode facets and conversations', () => {
+    test('several status chips match with OR, and an unknown session id is empty rather than "all"', () => {
+        const executions = build();
+        const two = applyFilter(executions, { mode: 'all', statuses: ['stuck', 'waiting-input'] });
+        assert.deepStrictEqual(two.map((e) => e.parentSessionId).sort(), ['s-stuck', 's-waiting']);
+        assert.deepStrictEqual(applyFilter(executions, { mode: 'all', statuses: [] }).length, 6,
+            'an empty chip set is no status filter');
+        assert.deepStrictEqual(applyFilter(executions, { mode: 'all', sessionId: 'no-such-session' }), []);
+    });
+
+    test('facets are computed from the mode\'s unfiltered set, so a filter cannot hide a reset option', () => {
+        const executions = build();
+        const live = facetsForMode(executions, 'live');
+        const completed = facetsForMode(executions, 'completed');
+        assert.ok(!live.statuses.some((facet) => facet.value === 'completed'), 'Live lists no completed chip');
+        assert.ok(completed.statuses.some((facet) => facet.value === 'completed'));
+        assert.ok(completed.models.some((facet) => facet.value === 'gpt-4o'),
+            'the model present in the Completed scope is listed');
+
+        // A filter that matches nothing leaves the option list untouched.
+        const filtered = applyFilter(executions, { mode: 'live', goal: 'nothing-matches-this' });
+        assert.strictEqual(filtered.length, 0);
+        assert.deepStrictEqual(facetsForMode(executions, 'live').models.map((facet) => facet.value).sort(),
+            live.models.map((facet) => facet.value).sort());
+    });
+
+    test('session facets carry their source, so the picker can group by it', () => {
+        const session = computeFacets(build()).sessions.find((facet) => facet.value === 's-running');
+        assert.strictEqual(session?.source, 'copilot');
+    });
+
+    test('a conversation is never Live, never problematic and never counted as a run', () => {
+        const conversation = makeExecution({
+            executionId: 'c-1',
+            conversation: true,
+            status: 'completed',
+            endedAt: minutesAgo(5),
+            outcome: { kind: 'partial', basis: 'final-message', confidence: 'low' },
+        });
+        assert.strictEqual(inModeScope(conversation, 'live'), false, 'a conversation is not work in flight');
+        assert.strictEqual(inModeScope(conversation, 'completed'), true);
+        assert.strictEqual(isProblematic(conversation, 'all'), false, 'there is nothing to handle');
+        assert.deepStrictEqual(countByMode([conversation]), { live: 0, completed: 0, all: 0 });
+    });
+
+    test('conversations appear only when the toggle asks for them, in every mode', () => {
+        const conversation = makeExecution({
+            executionId: 'c-1',
+            conversation: true,
+            status: 'completed',
+            endedAt: minutesAgo(5),
+        });
+        const runs = build();
+        const all = [...runs, conversation];
+
+        for (const mode of ['live', 'completed', 'all'] as const) {
+            assert.ok(!applyFilter(all, { mode }).some((e) => e.executionId === 'c-1'), `${mode}: off by default`);
+            const shown = applyFilter(all, { mode, includeConversations: true });
+            const expected = mode === 'live' ? 0 : 1;
+            assert.strictEqual(shown.filter((e) => e.executionId === 'c-1').length, expected,
+                `${mode}: the toggle is the only way in`);
+        }
+    });
+});
+
 });

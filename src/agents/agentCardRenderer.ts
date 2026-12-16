@@ -452,7 +452,9 @@ function durationSummary(execution: AgentExecution): string | undefined {
 /** Native `title` (Appendix G.2): facts only — never controls, never graphics. */
 export function buildTooltip(execution: AgentExecution, emphasis: AgentCardEmphasis, now: Date): string {
     const parts: string[] = [`Goal: ${execution.goal}`];
-    if (emphasis === 'live') {
+    if (execution.conversation === true) {
+        parts.push('Conversation — no agent action was recorded, so this is not an agent run');
+    } else if (emphasis === 'live') {
         parts.push(`Status: ${statusSummary(execution)}`);
         parts.push(`Progress: ${progressSummary(execution)}`);
         const elapsed = elapsedSummary(execution, now);
@@ -474,7 +476,9 @@ export function buildTooltip(execution: AgentExecution, emphasis: AgentCardEmpha
 /** The accessible name carries the mode's required facts (Appendix F). */
 export function buildAriaLabel(execution: AgentExecution, emphasis: AgentCardEmphasis, now: Date): string {
     const facts: string[] = [execution.goal];
-    if (emphasis === 'live') {
+    if (execution.conversation === true) {
+        facts.push('conversation — not an agent run');
+    } else if (emphasis === 'live') {
         facts.push(displayStatus(execution).label);
         facts.push(progressSummary(execution));
         facts.push(`elapsed ${elapsedSummary(execution, now) ?? 'unknown'}`);
@@ -550,6 +554,53 @@ function renderDemoBadge(execution: AgentExecution): string {
 }
 
 /**
+ * The conversation label (§3.7 + Phase 7's toggle).
+ *
+ * A chat that only exchanged text is shown as a card **only** when the user
+ * asked for conversations, and it says what it is: no status ring and no
+ * outcome badge, because neither is a statement about agent work.
+ */
+function renderConversationChip(): string {
+    return '<span class="cw-chip cw-chip-conversation"'
+        + ' title="A chat that only exchanged text — a conversation, not an agent run">conversation</span>';
+}
+
+/**
+ * Which acknowledgement action a card offers (Phase 7, R21).
+ *
+ * A `failed` execution can be acknowledged; an acknowledged one can be undone.
+ * Conversations are never acknowledged — there is nothing to handle.
+ */
+export function acknowledgementActionFor(execution: AgentExecution): 'acknowledge' | 'unacknowledge' | undefined {
+    if (execution.conversation === true) { return undefined; }
+    if (execution.acknowledged === true) { return 'unacknowledge'; }
+    if (execution.status === 'failed') { return 'acknowledge'; }
+    return undefined;
+}
+
+/**
+ * The card's acknowledgement control.
+ *
+ * It is rendered **beside** the card, not inside it: the card is a
+ * `role="button"` hit target (Appendix G.1), and nesting a button inside a
+ * button makes the inner control unreachable for assistive technology.
+ */
+export function renderCardActions(execution: AgentExecution): string {
+    const action = acknowledgementActionFor(execution);
+    if (!action) { return ''; }
+    const acknowledged = action === 'unacknowledge';
+    const label = acknowledged ? 'Unacknowledge' : 'Acknowledge';
+    const title = acknowledged
+        ? 'Undo the acknowledgement — the failure returns to Live'
+        : 'Mark this failure as seen: it leaves Live and stays in Completed and All';
+    return '<div class="cw-agent-card-actions">'
+        + `<button type="button" class="cw-ack" data-ack-id="${attribute(execution.executionId)}"`
+        + ` data-ack-acknowledged="${acknowledged ? 'true' : 'false'}"`
+        + ` aria-pressed="${acknowledged ? 'true' : 'false'}" title="${attribute(title)}">`
+        + `${escapeHtml(label)}</button></div>`;
+}
+
+/**
  * One card. `mode` decides the emphasis; `density` decides which documented
  * fields survive; `now` is the clock the elapsed badge uses.
  */
@@ -572,11 +623,13 @@ export function renderCard(
     ].filter((value) => value.length > 0).join(' ');
 
     const head = '<div class="cw-agent-card-head">'
-        + (emphasis === 'live'
-            ? renderStatusRing(execution, status)
-                + `<span class="cw-status-text${status.label === 'Recently active' ? ' cw-status-soft' : ''}">`
-                + `${escapeHtml(status.label)}</span>`
-            : renderOutcomeBadge(execution))
+        + (execution.conversation === true
+            ? renderConversationChip()
+            : emphasis === 'live'
+                ? renderStatusRing(execution, status)
+                    + `<span class="cw-status-text${status.label === 'Recently active' ? ' cw-status-soft' : ''}">`
+                    + `${escapeHtml(status.label)}</span>`
+                : renderOutcomeBadge(execution))
         + renderChips(execution, fields)
         + renderDemoBadge(execution)
         + '</div>';
@@ -642,7 +695,13 @@ export function renderGrid(options: AgentGridOptions): string {
     const total = Math.max(options.totalMatching ?? options.executions.length, options.executions.length);
     const shown = options.executions.slice(0, maxCards);
     const cards = shown
-        .map((execution) => renderCard(execution, options.density, options.mode, options.now))
+        // One grid cell per execution: the card (a `role="button"` hit target)
+        // plus its actions. The acknowledgement control must not be nested in
+        // another button, so the cell — not the card — owns the pair.
+        .map((execution) => '<div class="cw-card-cell" data-card-cell="' + attribute(execution.executionId) + '">'
+            + renderCard(execution, options.density, options.mode, options.now)
+            + renderCardActions(execution)
+            + '</div>')
         .join('');
     const notice = total > shown.length
         ? `<p class="cw-grid-note" role="note">Showing ${shown.length} of ${total} — `
@@ -730,12 +789,37 @@ export function agentDashboardCss(): string {
   font-size: 0.9em;
   cursor: pointer;
 }
+.cw-agents-state-actions { display: flex; flex-wrap: wrap; gap: 8px; }
 .cw-agent-grid {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(150px, 1fr));
   gap: 10px;
   align-items: start;
   min-width: 0;
+}
+.cw-card-cell { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+.cw-agent-card-actions { display: flex; justify-content: flex-end; min-width: 0; }
+.cw-ack {
+  padding: 2px 9px;
+  border: 1px dashed var(--cw-border-strong, rgba(128,128,128,0.4));
+  border-radius: 10px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  font-size: 0.78em;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.cw-ack:hover { border-style: solid; background: var(--cw-surface-subtle, rgba(128,128,128,0.18)); }
+.cw-ack[aria-pressed="true"] { border-style: solid; font-weight: 600; }
+.cw-ack:focus-visible { outline: 2px solid var(--vscode-focusBorder, var(--cw-accent, #5B8AF5)); outline-offset: -2px; }
+.cw-chip-conversation {
+  padding: 0 6px;
+  border: 1px dashed var(--cw-border-strong, rgba(128,128,128,0.4));
+  border-radius: var(--cw-radius-xs, 3px);
+  font-size: 0.8em;
+  font-style: italic;
+  white-space: nowrap;
 }
 .cw-agent-card {
   display: flex;

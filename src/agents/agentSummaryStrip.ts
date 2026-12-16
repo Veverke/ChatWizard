@@ -101,13 +101,34 @@ function attribute(value: string): string {
  * jump when a status appears or disappears — and kept out of the header's
  * reading (`aria-hidden`), so the strip reads as `27 need attention · 18
  * running · …` and not as a wall of zeros.
+ *
+ * A non-zero **status** chip is also a filter control (Phase 7 manual step 6):
+ * clicking it toggles that status in the filter, with `aria-pressed` carrying
+ * the current state. Outcome chips stay informative — the filter dimensions are
+ * the five R10–R14 ones, not a second classification.
  */
-function renderCountChip(label: string, count: number, className: string, icon: string, shape: string): string {
+function renderCountChip(
+    label: string,
+    count: number,
+    className: string,
+    icon: string,
+    shape: string,
+    options: { status?: AgentStatus; pressed?: boolean; colourVar?: string } = {},
+): string {
     const zero = count === 0;
-    return `<span class="cw-summary-chip ${className}${zero ? ' cw-chip-zero' : ''}"`
-        + ` data-shape="${attribute(shape)}" data-chip-count="${count}"${zero ? ' aria-hidden="true"' : ''}>`
+    const role = !zero && options.status
+        ? ` data-filter-status="${options.status}" aria-pressed="${options.pressed ? 'true' : 'false'}"`
+            + ` title="Filter by ${attribute(label)}"`
+        : '';
+    const tag = !zero && options.status ? 'button' : 'span';
+    const type = tag === 'button' ? ' type="button"' : '';
+    // The colour comes from the encoding table either way; as an inline style it
+    // also survives the button's user-agent colour (one definition, no override).
+    const colour = options.colourVar ? ` style="color:${attribute(options.colourVar)}"` : '';
+    return `<${tag}${type} class="cw-summary-chip ${className}${zero ? ' cw-chip-zero' : ''}"${colour}`
+        + ` data-shape="${attribute(shape)}" data-chip-count="${count}"${zero ? ' aria-hidden="true"' : ''}${role}>`
         + `<span class="cw-summary-chip-icon" aria-hidden="true">${icon}</span>`
-        + `<span class="cw-summary-chip-text">${escapeHtml(chipText(label, count))}</span></span>`;
+        + `<span class="cw-summary-chip-text">${escapeHtml(chipText(label, count))}</span></${tag}>`;
 }
 
 /** A stacked composition bar; the segments carry the same classes as the cards. */
@@ -169,10 +190,19 @@ function renderProgressRing(summary: AgentAggregate): string {
 /* ── The two mode blocks ──────────────────────────────────────────────────── */
 
 /** Live: total · status chips · composition bar · progress ring · tokens · acknowledged. */
-function renderLiveBlock(summary: AgentAggregate): string {
+function renderLiveBlock(summary: AgentAggregate, options: AgentSummaryStripOptions): string {
     const chips = AGENT_STATUS_ORDER.map((status) => {
         const encoding = AGENT_STATUS_ENCODINGS[status];
-        return renderCountChip(encoding.chipLabel, summary.statusCounts[status] ?? 0, encoding.className, encoding.icon, encoding.shape);
+        return renderCountChip(
+            encoding.chipLabel,
+            summary.statusCounts[status] ?? 0,
+            encoding.className,
+            encoding.icon,
+            encoding.shape,
+            options.interactive === false
+                ? { colourVar: encoding.colourVar }
+                : { status, pressed: options.activeStatuses?.includes(status) === true, colourVar: encoding.colourVar },
+        );
     }).join('');
     const segments = AGENT_STATUS_ORDER.map((status) => ({
         count: summary.statusCounts[status] ?? 0,
@@ -242,16 +272,24 @@ function renderMarkers(summary: AgentAggregate): string {
 
 /* ── The strip & the legend ───────────────────────────────────────────────── */
 
+/** How the strip may be rendered (Phase 7 makes the status chips controls). */
+export interface AgentSummaryStripOptions {
+    /** `false` renders every chip as inert text (tests, print-style dumps). */
+    interactive?: boolean;
+    /** The statuses currently in the filter — drives each chip's `aria-pressed`. */
+    activeStatuses?: readonly AgentStatus[];
+}
+
 /**
  * The header strip for one mode. `summary` is the engine's aggregate for the
  * cards on screen, so the strip never states a number the grid contradicts.
  */
-export function renderSummaryStrip(summary: AgentAggregate): string {
+export function renderSummaryStrip(summary: AgentAggregate, options: AgentSummaryStripOptions = {}): string {
     const blocks = summary.mode === 'completed'
         ? [renderCompletedBlock(summary)]
         : summary.mode === 'live'
-            ? [renderLiveBlock(summary)]
-            : [renderLiveBlock(summary), renderCompletedBlock(summary)];
+            ? [renderLiveBlock(summary, options)]
+            : [renderLiveBlock(summary, options), renderCompletedBlock(summary)];
     const text = summaryText(summary);
     return `<section class="cw-summary-strip" role="group" aria-label="${attribute(text)}"`
         + ` data-summary-mode="${summary.mode}" data-summary-text="${attribute(text)}">`
@@ -331,6 +369,23 @@ export function agentSummaryStripCss(): string {
   font-variant-numeric: tabular-nums;
 }
 .cw-summary-chip-icon { font-size: 0.9em; line-height: 1; }
+/* A status chip is a filter control (Phase 7); outcome chips stay informative. */
+button.cw-summary-chip {
+  background: transparent;
+  font: inherit;
+  font-size: 1em;
+  cursor: pointer;
+}
+button.cw-summary-chip:hover { border-color: var(--cw-border-strong, rgba(128,128,128,0.4)); }
+button.cw-summary-chip[aria-pressed="true"] {
+  background: var(--cw-surface-subtle, rgba(128,128,128,0.18));
+  border-color: var(--cw-accent, #5B8AF5);
+  font-weight: 600;
+}
+button.cw-summary-chip:focus-visible {
+  outline: 2px solid var(--vscode-focusBorder, var(--cw-accent, #5B8AF5));
+  outline-offset: -1px;
+}
 .cw-chip-zero { opacity: 0.35; }
 .cw-summary-bar {
   display: inline-flex;
