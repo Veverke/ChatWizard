@@ -2,7 +2,7 @@
 /**
  * scripts/verify-agent-observatory-ui.mjs
  *
- * Executes the **Phase 4, Phase 5 and Phase 6 manual steps** of
+ * Executes the **Phase 4, Phase 5, Phase 6 and Phase 7 manual steps** of
  * `docs/chat-wizard/planned/priority/work-plan-agent-observatory-mvp.md` as
  * repeatable, observable checks — without a hand-driven VS Code window.
  *
@@ -54,7 +54,7 @@ function fromOut(relative) {
 }
 
 const { AgentDashboardView } = fromOut('src/agents/agentDashboardView.js');
-const { buildAgentSnapshot } = fromOut('src/agents/agentRegistry.js');
+const { buildAgentSnapshot, applyAcknowledgement } = fromOut('src/agents/agentRegistry.js');
 const { mergeAgentScopes } = fromOut('src/agents/sources/agentSource.js');
 const { DemoAgentSource } = fromOut('src/agents/sources/demoAgentSource.js');
 const { densityForWidth } = fromOut('src/agents/agentCardRenderer.js');
@@ -114,6 +114,7 @@ function createScene({ completedCount = 12, liveCount = 27, viewState } = {}) {
     const viewStateSaves = [];
     const logs = [];
     const listeners = new Set();
+    const acknowledged = new Set();
     let failNextRefresh = null;
 
     const readModel = {
@@ -129,6 +130,9 @@ function createScene({ completedCount = 12, liveCount = 27, viewState } = {}) {
                 failNextRefresh = null;
                 return Promise.reject(new Error(message));
             }
+            // Phase 7: the next collect reports what the acknowledgement store
+            // holds, exactly like `SessionAgentSource`'s read-time join.
+            for (const id of acknowledged) { snapshot = applyAcknowledgement(snapshot, id, true); }
             return Promise.resolve(snapshot);
         },
     };
@@ -138,6 +142,10 @@ function createScene({ completedCount = 12, liveCount = 27, viewState } = {}) {
         maxCards: () => 500,
         loadViewState: () => viewState,
         saveViewState: (state) => { viewStateSaves.push(state); },
+        acknowledgements: {
+            acknowledge: (id) => { acknowledged.add(id); },
+            unacknowledge: (id) => { acknowledged.delete(id); },
+        },
         executeCommand: (command, ...args) => { commands.push([command, ...args]); return Promise.resolve(); },
         now: () => NOW,
         log: (line) => { logs.push(line); },
@@ -640,6 +648,41 @@ async function dom(page) {
             stateText: text(main && main.querySelector('.cw-agents-state-text')),
             retryButtons: main ? main.querySelectorAll('[data-agents-retry]').length : 0,
             frameNote: text(main && main.querySelector('.cw-grid-note')),
+            filter: (() => {
+                const bar = main && main.querySelector('.cw-filter-bar');
+                if (!bar) { return null; }
+                const result = bar.querySelector('.cw-filter-result');
+                const active = bar.querySelector('.cw-filter-active-text');
+                const problematic = bar.querySelector('[data-filter-problematic]');
+                const conversations = bar.querySelector('[data-filter-conversations]');
+                return {
+                    mode: bar.getAttribute('data-filter-mode'),
+                    count: result ? (result.getAttribute('data-filter-count') || '') : '',
+                    matching: result ? Number(result.getAttribute('data-filter-matching') || 0) : 0,
+                    total: result ? Number(result.getAttribute('data-filter-total') || 0) : 0,
+                    summary: active ? (active.getAttribute('data-filter-summary') || '') : '',
+                    clearVisible: !!bar.querySelector('[data-filter-clear]'),
+                    stale: text(bar.querySelector('.cw-filter-stale')),
+                    groups: Array.from(bar.querySelectorAll('.cw-filter-group')).map((group) => text(group)),
+                    sessions: Array.from(bar.querySelectorAll('[data-filter-session]')).map((entry) => entry.getAttribute('data-filter-session')),
+                    pressedStatuses: Array.from(bar.querySelectorAll('[data-filter-status][aria-pressed="true"]'))
+                        .map((chip) => chip.getAttribute('data-filter-status')),
+                    problematic: problematic ? problematic.getAttribute('aria-pressed') : null,
+                    problematicTitle: problematic ? (problematic.getAttribute('title') || '') : '',
+                    conversations: conversations ? conversations.getAttribute('aria-pressed') : null,
+                    goalValue: (() => {
+                        const goal = bar.querySelector('[data-filter-input="goal"]');
+                        return goal ? goal.value : null;
+                    })(),
+                };
+            })(),
+            acknowledgeButtons: main
+                ? Array.from(main.querySelectorAll('[data-ack-id]')).map((button) => ({
+                    id: button.getAttribute('data-ack-id'),
+                    acknowledged: button.getAttribute('data-ack-acknowledged'),
+                    label: text(button),
+                }))
+                : [],
             proxyButton: meta(main && main.querySelector('[data-open-chats]'), 'data-open-chats'),
             proxyNote: text(main && main.querySelector('.cw-note')),
             panelTitle: text(main && main.querySelector('.cw-panel-title')),
@@ -752,6 +795,33 @@ async function clickMode(page, scene, pumpState, mode) {
 /** Resize, let the `ResizeObserver` post `setDensity`, and read the settled grid. */
 async function resize(page, scene, pumpState, width, height = 900) {
     await page.setViewport(width, height);
+    await pump(page, scene, pumpState);
+    return dom(page);
+}
+
+/* ── Phase 7 helpers: filters, typing and acknowledgement ─────────────────── */
+
+/** Click a filter control the way a user does, then settle the re-render. */
+async function clickFilter(page, scene, pumpState, selector) {
+    await page.clickSelector(selector);
+    await pump(page, scene, pumpState);
+    return dom(page);
+}
+
+/**
+ * Type into the goal box: set the value and dispatch the same `input` event a
+ * keyboard produces, wait out the 120 ms commit window, then settle.
+ */
+async function typeGoal(page, scene, pumpState, value) {
+    await page.evaluate(`(() => {
+        const input = document.querySelector('[data-filter-input="goal"]');
+        if (!input) { return false; }
+        input.focus();
+        input.value = ${JSON.stringify(value)};
+        input.dispatchEvent(new Event('input', { bubbles: true }));
+        return true;
+    })()`);
+    await page.evaluate('new Promise(function (resolve) { setTimeout(resolve, 200); })', { awaitPromise: true });
     await pump(page, scene, pumpState);
     return dom(page);
 }
@@ -1464,7 +1534,176 @@ const phase6Checks = [
     },
 ];
 
+/* ── Phase 7 checks: filters, mode scope and acknowledgement ──────────────── */
+
+const phase7Checks = [
+    {
+        id: 'step-1',
+        title: 'Goal + status filters narrow the Live grid in memory and state n of m',
+        async run({ page, scene, pumpState, shot }) {
+            const before = await dom(page);
+            assert(before.filter, 'the filter bar is rendered');
+            assertEqual(before.filter.count, '27 of 27', 'nothing filtered on open');
+            assertEqual(before.filter.clearVisible, false, 'Clear all is hidden with nothing to clear');
+
+            const typed = await typeGoal(page, scene, pumpState, 'Demo stuck');
+            assertEqual(typed.filter.goalValue, 'Demo stuck', 'the input keeps what was typed');
+            assertEqual(typed.cardCount, 4, 'the four stuck demo rows match');
+            assertEqual(typed.filter.count, '4 of 27', 'n of m follows the filter');
+            assertEqual(typed.filter.matching, 4, 'the posted snapshot agrees');
+            assert(typed.filter.clearVisible, 'Clear all appears');
+            assertEqual(typed.filter.summary, '1 filter: goal: Demo stuck', 'the active filter is named');
+            assertEqual(scene.refreshes.length, 0, 'filtering is a re-render, never a collect');
+
+            const status = await clickFilter(page, scene, pumpState, '[data-filter-status="stuck"]');
+            assertEqual(status.filter.pressedStatuses.join(','), 'stuck', 'the chip is pressed');
+            assertEqual(status.cardCount, 4, 'goal + status still leaves the four stuck rows');
+            await shot('phase7-step1-goal-and-status');
+
+            const cleared = await clickFilter(page, scene, pumpState, '[data-filter-clear]');
+            assertEqual(cleared.filter.goalValue, '', 'Clear all emptied the goal box');
+            assertEqual(cleared.cardCount, 27, 'the whole Live scope is back');
+            return `27 → ${typed.filter.count} → ${cleared.cardCount}`;
+        },
+    },
+    {
+        id: 'step-2',
+        title: 'Filters apply in every mode and survive a mode switch',
+        async run({ page, scene, pumpState, shot }) {
+            await typeGoal(page, scene, pumpState, 'Demo');
+            const live = await dom(page);
+            const completed = await clickMode(page, scene, pumpState, 'completed');
+            assertEqual(completed.filter.summary, live.filter.summary, 'the same filter is active in Completed');
+            assertEqual(completed.filter.mode, 'completed');
+            assertEqual(completed.cardCount, 12, 'Completed counts its own scope');
+
+            const all = await clickMode(page, scene, pumpState, 'all');
+            assertEqual(all.cardCount, 39, 'All counts the union');
+            assertEqual(all.filter.count, '39 of 39', 'the count reflects the new scope');
+            assertEqual(scene.refreshes.length, 0, 'no mode switch re-queried a source');
+            await shot('phase7-step2-all-with-filter');
+
+            await clickMode(page, scene, pumpState, 'live');
+            await clickFilter(page, scene, pumpState, '[data-filter-clear]');
+            return `live ${live.filter.count} · completed ${completed.filter.count} · all ${all.filter.count}`;
+        },
+    },
+    {
+        id: 'step-3',
+        title: 'Only problematic answers each mode’s question, and says so in its tooltip',
+        async run({ page, scene, pumpState, shot }) {
+            const live = await clickFilter(page, scene, pumpState, '[data-filter-problematic]');
+            assertEqual(live.filter.problematic, 'true');
+            assert(live.filter.problematicTitle.includes('Live: waiting input, stuck'),
+                'the Live tooltip explains the attention set');
+            assertEqual(live.cardCount, 8, 'the demo cohort has 4 waiting + 4 stuck');
+            assertEqual(live.filter.count, '8 of 27');
+            await shot('phase7-step3-live-problematic');
+
+            const completed = await clickMode(page, scene, pumpState, 'completed');
+            assert(completed.filter.problematicTitle.includes('Completed: runs whose outcome is failed or partial'),
+                'the Completed tooltip explains the outcome set');
+            assertEqual(completed.cardCount, 6, '3 failed + 3 partial outcomes');
+            await shot('phase7-step3-completed-problematic');
+
+            await clickMode(page, scene, pumpState, 'live');
+            await clickFilter(page, scene, pumpState, '[data-filter-problematic]');
+            return `live ${live.cardCount} · completed ${completed.cardCount}`;
+        },
+    },
+    {
+        id: 'step-4',
+        title: 'Acknowledge a live failure: it leaves Live, keeps its chip in All, and the store is written',
+        async run({ page, scene, pumpState, shot }) {
+            // Turn one running row into an unacknowledged failure (the demo live
+            // cohort has none, and the action only exists for a failed run).
+            await replaceFirstRow(page, scene, pumpState,
+                (row) => row.status === 'running',
+                (row) => ({ ...row, status: 'failed', statusBasis: 'notice' }));
+            const before = await dom(page);
+            const failed = before.acknowledgeButtons.find((button) => button.label === 'Acknowledge');
+            assert(failed, 'the failed card offers Acknowledge');
+            await shot('phase7-step4-before-acknowledge');
+
+            const after = await clickFilter(page, scene, pumpState, `[data-ack-id="${failed.id}"]`);
+            assert(!after.cards.some((card) => card.cardId === failed.id), 'it left the Live grid');
+            assertEqual(after.filter.count, '26 of 26', 'the Live scope shrank by one');
+
+            const all = await clickMode(page, scene, pumpState, 'all');
+            const keptButton = all.acknowledgeButtons.find((button) => button.id === failed.id);
+            assert(keptButton, 'the acknowledged failure is still a card in All');
+            assertEqual(keptButton.acknowledged, 'true', 'with its undo control');
+            assertEqual(keptButton.label, 'Unacknowledge');
+            await shot('phase7-step4-after-acknowledge');
+
+            await clickMode(page, scene, pumpState, 'live');
+            return `${failed.id}: Acknowledge → left Live, kept in All`;
+        },
+    },
+    {
+        id: 'step-5',
+        title: 'A zero-match filter names itself and offers Clear all from the state',
+        async run({ page, scene, pumpState, shot }) {
+            const zero = await typeGoal(page, scene, pumpState, 'no execution has this goal');
+            assertEqual(zero.cardCount, 0, 'nothing matches');
+            assertEqual(zero.stateTitle, 'No agent runs match these filters');
+            assert(zero.stateText.includes('1 filter: goal:'), 'the state names the filter that produced it');
+            assertEqual(zero.filter.clearVisible, true, 'the bar still offers Clear all');
+            await shot('phase7-step5-zero-match');
+
+            const cleared = await clickFilter(page, scene, pumpState, '.cw-agents-state [data-filter-clear]');
+            assertEqual(cleared.cardCount, 27, 'Clear all from the state restores the view');
+            return 'zero-match state named the filter and recovered';
+        },
+    },
+    {
+        id: 'step-6',
+        title: 'A click on a header-strip status chip narrows the grid (one control, two places)',
+        async run({ page, scene, pumpState, shot }) {
+            const stripChip = await page.evaluate(`(() => {
+                const chip = document.querySelector('.cw-summary-strip [data-filter-status="waiting-input"]');
+                return chip ? chip.getAttribute('data-chip-count') : null;
+            })()`);
+            assert(stripChip, 'the strip draws a waiting-input chip as a control');
+
+            await page.clickSelector('.cw-summary-strip [data-filter-status="waiting-input"]');
+            await pump(page, scene, pumpState);
+            const after = await dom(page);
+
+            assertEqual(after.filter.pressedStatuses.join(','), 'waiting-input', 'the filter bar shows the same chip pressed');
+            assertEqual(after.cardCount, Number(stripChip), 'the grid matches the chip the user clicked');
+            await shot('phase7-step6-strip-chip');
+
+            await clickFilter(page, scene, pumpState, '[data-filter-clear]');
+            return `strip chip ${stripChip} → ${after.cardCount} cards`;
+        },
+    },
+    {
+        id: 'step-7',
+        title: 'The conversations toggle is off by default and never adds a Live card',
+        async run({ page, scene, pumpState, shot }) {
+            const off = await dom(page);
+            assertEqual(off.filter.conversations, 'false', 'a text-only chat is not an agent run by default');
+            assert(!off.cards.some((card) => (card.cardId || '').includes('conversation')),
+                'no conversation is in the Live grid');
+
+            const on = await clickFilter(page, scene, pumpState, '[data-filter-conversations]');
+            assertEqual(on.filter.conversations, 'true');
+            assertEqual(on.filter.count, '27 of 27', 'the Live scope never gains a conversation');
+            await shot('phase7-step7-conversations-toggle');
+
+            await clickMode(page, scene, pumpState, 'all');
+            const all = await dom(page);
+            assert(all.filter.total >= 39, `All keeps every run and lists the conversations too (${all.filter.count})`);
+            await clickMode(page, scene, pumpState, 'live');
+            await clickFilter(page, scene, pumpState, '[data-filter-conversations]');
+            return `off → on, Live untouched (${on.filter.count}), All ${all.filter.count}`;
+        },
+    },
+];
+
 /* ── Runner ───────────────────────────────────────────────────────────────── */
+
 
 async function runChecks(browser, checks, createSession, outDir, keepHtml) {
     for (const check of checks) {
@@ -1584,6 +1823,7 @@ async function main() {
         ...phase4Checks.map((check) => ({ ...check, phase: 'phase4' })),
         ...phase5Checks.map((check) => ({ ...check, phase: 'phase5' })),
         ...phase6Checks.map((check) => ({ ...check, phase: 'phase6' })),
+        ...phase7Checks.map((check) => ({ ...check, phase: 'phase7' })),
     ].filter((check) => !options.only || `${check.phase}/${check.id}`.includes(options.only));
 
     try {

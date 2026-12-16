@@ -50,8 +50,14 @@ export function summarise(executions: readonly AgentExecution[], mode: AgentView
     let reconstructedCount = 0;
     let demoCount = 0;
     let totalDurationMs = 0;
+    let agentRunCount = 0;
 
     for (const execution of executions) {
+        // A conversation is not an agent run (§3.7): it is rendered as a card
+        // when the user asks for it, but never counted in a status or outcome
+        // aggregate — the strip always describes agent runs.
+        if (execution.conversation === true) { continue; }
+        agentRunCount++;
         statusCounts[execution.status] = (statusCounts[execution.status] ?? 0) + 1;
 
         if (PROBLEM_STATUSES.includes(execution.status)
@@ -85,7 +91,7 @@ export function summarise(executions: readonly AgentExecution[], mode: AgentView
 
     const aggregate: AgentAggregate = {
         mode,
-        total: executions.length,
+        total: agentRunCount,
         statusCounts,
         problemCount,
         acknowledgedCount,
@@ -112,10 +118,11 @@ export function summarise(executions: readonly AgentExecution[], mode: AgentView
     return aggregate;
 }
 
-/** Outcome tallies for the Completed/All strip. */
+/** Outcome tallies for the Completed/All strip. Conversations are not runs. */
 export function countOutcomes(executions: readonly AgentExecution[]): Partial<Record<AgentOutcomeKind, number>> {
     const counts: Partial<Record<AgentOutcomeKind, number>> = {};
     for (const execution of executions) {
+        if (execution.conversation === true) { continue; }
         counts[execution.outcome.kind] = (counts[execution.outcome.kind] ?? 0) + 1;
     }
     return counts;

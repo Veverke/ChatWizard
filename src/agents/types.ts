@@ -160,6 +160,15 @@ export interface AgentExecution {
     filesTouched?: string[];
     /** Set by the acknowledgement store, never by the classifier (§10.2). */
     acknowledged?: boolean;
+    /**
+     * A chat the admission rule rejected as an agent run (§3.7) and that the
+     * "Include conversations" toggle (Phase 7) surfaces as a **conversation**.
+     *
+     * Never counted in the status/outcome aggregates, never acknowledged (there
+     * is nothing to handle) and never part of the Live scope — a chat that only
+     * exchanged text is not work in flight.
+     */
+    conversation?: boolean;
     isDemo: boolean;
     /** Bucketed event counts for the activity sparkline. */
     activity: number[];
@@ -214,16 +223,27 @@ export interface AgentFilter {
     model?: string;
     /** Case-insensitive substring over goal + session title — R13. */
     goal?: string;
-    /** Status chip — R14. */
-    status?: AgentStatus;
-    /** One-click "Only problematic": waiting-input + stuck + unacknowledged failed (R14). */
+    /** Status chips (**multi-select**), matched with OR — R14. */
+    statuses?: AgentStatus[];
+    /**
+     * One-click "Only problematic". Per mode (R14): Live = `waiting-input` +
+     * `stuck` + unacknowledged `failed`; Completed = `failed` + `partial`
+     * outcomes; All = the union.
+     */
     onlyProblematic?: boolean;
+    /**
+     * Surfaces chats the admission rule rejected (§3.7) — labelled
+     * `conversation`, never counted as agent runs. Off by default.
+     */
+    includeConversations?: boolean;
 }
 
 export interface AgentFacet {
     value: string;
     label: string;
     count: number;
+    /** Set on session facets so the picker can group by source (Phase 7). */
+    source?: string;
 }
 
 /** Facets come from the *unfiltered* set so a filter never hides its own reset option. */

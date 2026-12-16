@@ -10,6 +10,8 @@
 
 import * as assert from 'assert';
 import { AgentDashboardReadModel, AgentDashboardView, modeForRoute, normaliseAgentViewMode } from '../../src/agents/agentDashboardView';
+import { serializeAgentFilterState } from '../../src/agents/agentFilterState';
+import { applyAcknowledgement } from '../../src/agents/agentRegistry';
 import { buildExecutions } from '../../src/agents/agentExecutionBuilder';
 import { buildAgentSnapshot, AgentRegistrySnapshot } from '../../src/agents/agentRegistry';
 import { mergeAgentScopes } from '../../src/agents/sources/agentSource';
@@ -70,25 +72,36 @@ interface Harness {
     readModel: StubReadModel;
     view: AgentDashboardView;
     executed: unknown[][];
-    saved: Array<{ mode: string; density: string }>;
+    saved: Array<{ mode: string; density: string; filter?: unknown }>;
     logs: string[];
+    acknowledged: Array<[string, boolean]>;
 }
 
-function harness(snapshot: AgentRegistrySnapshot = canonicalSnapshot(), stored?: unknown): Harness {
+function harness(
+    snapshot: AgentRegistrySnapshot = canonicalSnapshot(),
+    stored?: unknown,
+    options: { storeAcks?: boolean; includeConversationsDefault?: boolean } = {},
+): Harness {
     const readModel = new StubReadModel(snapshot);
     const executed: unknown[][] = [];
-    const saved: Array<{ mode: string; density: string }> = [];
+    const saved: Array<{ mode: string; density: string; filter?: unknown }> = [];
     const logs: string[] = [];
+    const acknowledged: Array<[string, boolean]> = [];
     const view = new AgentDashboardView({
         readModel,
         maxCards: () => 500,
+        includeConversationsDefault: () => options.includeConversationsDefault === true,
         loadViewState: () => stored,
         saveViewState: (state) => { saved.push(state); },
+        acknowledgements: options.storeAcks === false ? undefined : {
+            acknowledge: (id) => { acknowledged.push([id, true]); },
+            unacknowledge: (id) => { acknowledged.push([id, false]); },
+        },
         executeCommand: (command, ...args) => { executed.push([command, ...args]); return Promise.resolve(); },
         now: () => NOW_DATE,
         log: (line) => { logs.push(line); },
     });
-    return { readModel, view, executed, saved, logs };
+    return { readModel, view, executed, saved, logs, acknowledged };
 }
 
 function cardCount(html: string): number {
@@ -179,8 +192,8 @@ suite('AgentDashboardView — modes', () => {
         view.handleMessage({ type: 'setMode', mode: 'completed' });
         view.handleMessage({ type: 'setDensity', density: 's' });
         assert.deepStrictEqual(saved, [
-            { mode: 'completed', density: 'l' },
-            { mode: 'completed', density: 's' },
+            { mode: 'completed', density: 'l', filter: serializeAgentFilterState(view.filter) },
+            { mode: 'completed', density: 's', filter: serializeAgentFilterState(view.filter) },
         ]);
 
         view.handleMessage({ type: 'setMode', mode: 'completed' });
@@ -207,7 +220,11 @@ suite('AgentDashboardView — modes', () => {
 
         restored.view.setRoute('live');
         assert.strictEqual(restored.view.mode, 'live', 'the nav entry and the grid always agree');
-        assert.deepStrictEqual(restored.saved[0], { mode: 'live', density: 'm' });
+        assert.deepStrictEqual(restored.saved[0], {
+            mode: 'live',
+            density: 'm',
+            filter: serializeAgentFilterState(restored.view.filter),
+        });
     });
 
     test('modeForRoute maps the three nav entries, history being the complete record', () => {
@@ -512,3 +529,270 @@ suite('AgentDashboardView — defensive paths', () => {
         assert.strictEqual(cardCount(view.renderSection()), 27);
     });
 });
+
+suite('AgentDashboardView — filters (Phase 7)', () => {
+    test('a goal filter narrows the grid in memory and states n of m', () => {
+        const { view, readModel } = harness();
+        assert.strictEqual(cardCount(view.renderSection()), 27);
+
+        assert.strictEqual(view.handleMessage({ type: 'setFilter', filter: { goal: 'Stuck task' } }), true);
+        const html = view.renderSection();
+        assert.strictEqual(cardCount(html), 6, 'the six stuck fixtures match');
+        assert.ok(html.includes('data-filter-count="6 of 27"'));
+        assert.strictEqual(view.snapshotPost().matching, 6);
+        assert.strictEqual(view.snapshotPost().total, 27);
+        assert.strictEqual(view.snapshotPost().activeFilters, 1);
+        assert.deepStrictEqual(readModel.refreshes, [], 'filtering never re-queries a source');
+    });
+
+    test('the same filters apply in every mode, and a mode switch keeps them', () => {
+        const { view, readModel } = harness();
+        view.handleMessage({ type: 'setFilter', filter: { model: 'gpt-4o', goal: 'task' } });
+
+        const live = view.snapshotPost();
+        view.handleMessage({ type: 'setMode', mode: 'completed' });
+        const completed = view.snapshotPost();
+        view.handleMessage({ type: 'setMode', mode: 'all' });
+        const all = view.snapshotPost();
+
+        assert.strictEqual(completed.filter.model, 'gpt-4o', 'the model filter survived the mode switch');
+        assert.strictEqual(all.filter.goal, 'task');
+        assert.strictEqual(live.total, 27);
+        assert.strictEqual(completed.total, 12);
+        assert.strictEqual(all.total, 39);
+        assert.strictEqual(view.mode, 'all');
+        assert.deepStrictEqual(readModel.refreshes, []);
+    });
+
+    test('facets come from the current mode and never shrink because of an active filter', () => {
+        const { view } = harness();
+        view.handleMessage({ type: 'setFilter', filter: { goal: 'nothing matches this' } });
+        const html = view.renderSection();
+        assert.ok(html.includes('data-filter-count="0 of 27"'));
+        assert.ok(html.includes('cw-filter-option'), 'the picker keeps its options even when nothing matches');
+        assert.ok(html.includes('cw-filter-option-count'));
+    });
+
+    test('a zero-match filter names itself and offers Clear all (+ Widen to 24 h when time is the cause)', () => {
+        const { view } = harness();
+        view.handleMessage({ type: 'setFilter', filter: { goal: 'nothing matches this' } });
+        let html = view.renderSection();
+        assert.ok(html.includes('No agent runs match these filters'));
+        assert.ok(html.includes('1 filter: goal: nothing matches this'));
+        assert.ok(html.includes('data-filter-clear'));
+        assert.ok(!html.includes('data-filter-widen'), 'no time filter, nothing to widen');
+
+        view.handleMessage({ type: 'setFilter', filter: { goal: null, model: 'claude-3-5-sonnet', timePreset: 'hour' } });
+        html = view.renderSection();
+        assert.ok(html.includes('data-filter-widen'), 'the time filter is the candidate cause');
+        assert.ok(!html.includes('cw-agent-grid'), 'zero-match renders no grid');
+    });
+});
+
+
+suite('AgentDashboardView — filters: persistence and edge cases (Phase 7)', () => {
+    test('Clear all drops every dimension — including the conversations toggle — and keeps the mode', () => {
+        const { view, saved } = harness();
+        view.handleMessage({ type: 'setFilter', filter: { includeConversations: true } });
+        view.handleMessage({ type: 'setFilter', filter: { goal: 'task', statuses: ['stuck'], onlyProblematic: true } });
+        view.handleMessage({ type: 'setMode', mode: 'completed' });
+        view.handleMessage({ type: 'clearFilters' });
+
+        const filter = view.snapshotPost().filter;
+        assert.strictEqual(filter.goal, undefined);
+        assert.deepStrictEqual(filter.statuses, []);
+        assert.strictEqual(filter.onlyProblematic, false);
+        assert.strictEqual(filter.timePreset, 'any');
+        assert.strictEqual(filter.includeConversations, false, 'a complete reset of the view');
+        assert.strictEqual(view.mode, 'completed', 'the mode is a scope, not a filter');
+        assert.strictEqual(saved.length, 4, 'every change was persisted');
+    });
+
+    test('a malformed filter patch changes nothing and is reported once', () => {
+        const { view, logs } = harness();
+        view.handleMessage({ type: 'setFilter', filter: { timePreset: 'yesterday' } });
+        view.handleMessage({ type: 'setFilter', filter: { timePreset: 'yesterday' } });
+        assert.strictEqual(view.filter.timePreset, 'any');
+        assert.strictEqual(logs.filter((line) => line.includes('yesterday')).length, 1);
+
+        assert.strictEqual(view.handleMessage({ type: 'setFilter' }), true);
+        assert.strictEqual(view.handleMessage({ type: 'setFilter', filter: null }), true);
+    });
+
+    test('a stored filter is restored, including the conversations default when nothing was stored', () => {
+        const stored = { mode: 'all', density: 'm', filter: { statuses: ['stuck'], timePreset: '24h' } };
+        const restored = harness(canonicalSnapshot(), stored);
+        assert.deepStrictEqual(restored.view.filter.statuses, ['stuck']);
+        assert.strictEqual(restored.view.filter.timePreset, '24h');
+
+        const fromSetting = harness(canonicalSnapshot(), { mode: 'live', density: 'l' }, { includeConversationsDefault: true });
+        assert.strictEqual(fromSetting.view.filter.includeConversations, true,
+            'the setting seeds the toggle when no choice was persisted');
+
+        const persisted = harness(canonicalSnapshot(), { mode: 'live', density: 'l', filter: { includeConversations: false } },
+            { includeConversationsDefault: true });
+        assert.strictEqual(persisted.view.filter.includeConversations, false, 'a stored choice outranks the setting');
+    });
+
+    test('a corrupt stored filter degrades to the defaults and is logged', () => {
+        const { view, logs } = harness(canonicalSnapshot(), { mode: 'live', density: 'l', filter: 'nonsense' });
+        assert.strictEqual(view.filter.timePreset, 'any');
+        assert.ok(logs.some((line) => line.includes('not an object')));
+    });
+});
+
+
+suite('AgentDashboardView — acknowledgement (Phase 7)', () => {
+    /** A snapshot with one live failure and one acknowledged historical failure. */
+    function failureSnapshot(): AgentRegistrySnapshot {
+        return snapshotOf([
+            makeExecution({ executionId: 'live-fail', parentSessionId: 's-live-fail', status: 'failed', goal: 'Broken build' }),
+            makeExecution({
+                executionId: 'done-ack',
+                parentSessionId: 's-done-ack',
+                status: 'failed',
+                goal: 'Old failure',
+                acknowledged: true,
+                endedAt: '2026-12-13T10:00:00.000Z',
+            }),
+        ]);
+    }
+
+    test('acknowledging a live failure writes the store, patches the grid and refreshes', () => {
+        const testHarness = harness(failureSnapshot());
+        const { view, acknowledged, readModel } = testHarness;
+        assert.strictEqual(cardCount(view.renderSection()), 1, 'only the live failure is in Live');
+        assert.ok(view.renderSection().includes('data-ack-id="live-fail"'));
+
+        assert.strictEqual(view.handleMessage({ type: 'acknowledgeExecution', executionId: 'live-fail', acknowledged: true }), true);
+
+        assert.deepStrictEqual(acknowledged, [['live-fail', true]]);
+        assert.deepStrictEqual(readModel.refreshes, ['acknowledge'], 'the stores reconcile in the background');
+        assert.ok(!view.renderSection().includes('data-card-id="live-fail"'), 'it left Live immediately');
+        view.handleMessage({ type: 'setMode', mode: 'all' });
+        assert.strictEqual(view.snapshotPost().summary.acknowledgedCount, 2, 'the header count follows the store');
+        assert.ok(view.renderSection().includes('data-card-id="live-fail"'), 'it stays in All');
+        assert.ok(view.renderSection().includes('data-ack-acknowledged="true"'), 'and offers Unacknowledge');
+    });
+
+    test('acknowledging twice is a no-op: no second store write, no second refresh', () => {
+        const { view, acknowledged, readModel } = harness(failureSnapshot());
+        view.handleMessage({ type: 'acknowledgeExecution', executionId: 'live-fail', acknowledged: true });
+        view.handleMessage({ type: 'acknowledgeExecution', executionId: 'live-fail', acknowledged: true });
+
+        assert.deepStrictEqual(acknowledged, [['live-fail', true]]);
+        assert.deepStrictEqual(readModel.refreshes, ['acknowledge']);
+    });
+
+    test('unacknowledging restores the failure to Live', () => {
+        const { view, acknowledged } = harness(failureSnapshot());
+        view.handleMessage({ type: 'setMode', mode: 'all' });
+        view.handleMessage({ type: 'acknowledgeExecution', executionId: 'done-ack', acknowledged: false });
+
+        assert.deepStrictEqual(acknowledged, [['done-ack', false]]);
+        view.handleMessage({ type: 'setMode', mode: 'live' });
+        assert.ok(view.renderSection().includes('data-card-id="done-ack"'));
+    });
+});
+
+
+suite('AgentDashboardView — acknowledgement edges and conversations (Phase 7)', () => {
+    test('an unknown id, a conversation and a missing store are refused without a throw', () => {
+        const conversation = makeExecution({
+            executionId: 'conversation-1',
+            conversation: true,
+            status: 'completed',
+            endedAt: '2026-12-13T10:00:00.000Z',
+        });
+        const withStore = harness(snapshotOf([conversation], { conversations: [conversation] }));
+        withStore.view.handleMessage({ type: 'acknowledgeExecution', executionId: 'nope', acknowledged: true });
+        withStore.view.handleMessage({ type: 'acknowledgeExecution', executionId: 'conversation-1', acknowledged: true });
+        withStore.view.handleMessage({ type: 'acknowledgeExecution', executionId: '  ', acknowledged: true });
+        assert.deepStrictEqual(withStore.acknowledged, []);
+        assert.ok(withStore.logs.some((line) => line.includes('nothing to handle')));
+
+        const noStore = harness(snapshotOf([
+            makeExecution({ executionId: 'unacked-fail', parentSessionId: 's-unacked', status: 'failed' }),
+        ]), undefined, { storeAcks: false });
+        noStore.view.handleMessage({ type: 'acknowledgeExecution', executionId: 'unacked-fail', acknowledged: true });
+        assert.ok(noStore.logs.some((line) => line.includes('no acknowledgement store')));
+    });
+
+    test('a store that throws is logged and leaves the grid as it was', () => {
+        const readModel = new StubReadModel(snapshotOf([
+            makeExecution({ executionId: 'unacked-fail', parentSessionId: 's-unacked', status: 'failed' }),
+        ]));
+        const logs: string[] = [];
+        const view = new AgentDashboardView({
+            readModel,
+            acknowledgements: {
+                acknowledge: () => { throw new Error('disk full'); },
+                unacknowledge: () => undefined,
+            },
+            executeCommand: () => undefined,
+            now: () => NOW_DATE,
+            log: (line) => logs.push(line),
+        });
+        view.handleMessage({ type: 'acknowledgeExecution', executionId: 'unacked-fail', acknowledged: true });
+        assert.ok(logs.some((line) => line.includes('disk full')));
+        assert.strictEqual(cardCount(view.renderSection()), 1, 'nothing disappeared');
+    });
+
+    test('applyAcknowledgement is pure and recomputes the aggregates', () => {
+        const snapshot = snapshotOf([
+            makeExecution({ executionId: 'live-fail', parentSessionId: 's-live-fail', status: 'failed' }),
+        ]);
+        const patched = applyAcknowledgement(snapshot, 'live-fail', true);
+        assert.strictEqual(snapshot.all.find((e) => e.executionId === 'live-fail')?.acknowledged, undefined, 'input untouched');
+        assert.strictEqual(patched.all.find((e) => e.executionId === 'live-fail')?.acknowledged, true);
+        assert.strictEqual(patched.summaryByMode.live.total, 0);
+        assert.strictEqual(patched.summaryByMode.all.acknowledgedCount, 1);
+    });
+
+    test('conversations stay out of the grid and the totals until the toggle is on', () => {
+        const conversation = makeExecution({
+            executionId: 'conversation-1',
+            parentSessionId: 'conversation-session',
+            conversation: true,
+            goal: 'What does this repository do?',
+            status: 'completed',
+            endedAt: '2026-12-13T10:00:00.000Z',
+        });
+        const snapshot = snapshotOf([makeExecution({ executionId: 'run-1', parentSessionId: 'run-session' })], {
+            conversations: [conversation],
+        });
+        const { view, saved } = harness(snapshot);
+
+        const off = view.renderSection();
+        assert.ok(!off.includes('data-card-id="conversation-1"'));
+        assert.ok(off.includes('data-filter-conversations'));
+
+        view.handleMessage({ type: 'setFilter', filter: { includeConversations: true } });
+        view.handleMessage({ type: 'setMode', mode: 'all' });
+        const on = view.renderSection();
+        assert.ok(on.includes('data-card-id="conversation-1"'), 'the conversation is a card now');
+        assert.ok(on.includes('cw-chip-conversation'), 'labelled as a conversation');
+        assert.strictEqual(view.snapshotPost().summary.total, 1, 'never counted as an agent run');
+        assert.strictEqual(view.snapshotPost().matching, 2, 'but it is a card on screen');
+
+        const last = saved[saved.length - 1];
+        assert.strictEqual((last.filter as { includeConversations?: boolean }).includeConversations, true,
+            'the toggle round-trips through persistence');
+    });
+
+    test('a conversation never enters the Live scope, even when the toggle is on', () => {
+        const conversation = makeExecution({
+            executionId: 'conversation-1',
+            conversation: true,
+            status: 'completed',
+            endedAt: '2026-12-13T10:00:00.000Z',
+        });
+        const snapshot = snapshotOf([makeExecution({ executionId: 'run-1' })], { conversations: [conversation] });
+        const { view } = harness(snapshot);
+        view.handleMessage({ type: 'setFilter', filter: { includeConversations: true } });
+        const html = view.renderSection();
+        assert.ok(!html.includes('data-card-id="conversation-1"'));
+        assert.ok(html.includes('data-card-id="run-1"'));
+    });
+});
+

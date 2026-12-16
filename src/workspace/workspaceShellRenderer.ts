@@ -17,6 +17,7 @@
 import { escapeHtml } from '../views/sessionRenderer';
 import { cwThemeCss } from '../webview/cwTheme';
 import { agentDashboardCss } from '../agents/agentCardRenderer';
+import { agentFilterBarCss } from '../agents/agentFilterBar';
 import { agentOutcomeEncodingCss } from '../agents/agentOutcomeEncoding';
 import { agentStatusEncodingCss } from '../agents/agentStatusEncoding';
 import { agentSummaryStripCss } from '../agents/agentSummaryStrip';
@@ -350,8 +351,22 @@ const WORKSPACE_SCRIPT = `
 
   var lastDensity = currentDensity();
 
+  /**
+   * What a focused element is, across a re-render (Phase 5 + Phase 7).
+   * Filter inputs keep their caret; cards, tabs, chips and actions keep focus.
+   */
   function mainFocusKey(el) {
     if (!el || !el.getAttribute) { return ''; }
+    var input = el.getAttribute('data-filter-input');
+    if (input) { return 'input:' + input; }
+    var select = el.getAttribute('data-filter-select');
+    if (select) { return 'select:' + select; }
+    var focus = el.getAttribute('data-filter-focus');
+    if (focus) { return 'focus:' + focus; }
+    var ack = el.getAttribute('data-ack-id');
+    if (ack) { return 'ack:' + ack; }
+    var filterStatus = el.getAttribute('data-filter-status');
+    if (filterStatus) { return 'status:' + filterStatus; }
     var card = el.getAttribute('data-card-id');
     if (card) { return 'card:' + card; }
     if (el.getAttribute('role') === 'tab' && el.getAttribute('data-agent-mode')) {
@@ -361,21 +376,51 @@ const WORKSPACE_SCRIPT = `
   }
 
   function captureMainFocus() {
-    return main && main.contains(document.activeElement) ? mainFocusKey(document.activeElement) : '';
+    if (!main || !main.contains(document.activeElement)) { return { key: '', start: null, end: null }; }
+    var el = document.activeElement;
+    return {
+      key: mainFocusKey(el),
+      start: typeof el.selectionStart === 'number' ? el.selectionStart : null,
+      end: typeof el.selectionEnd === 'number' ? el.selectionEnd : null
+    };
   }
 
   function findMainByKey(key) {
     if (!key || !main) { return null; }
-    if (key.indexOf('card:') === 0) {
-      return main.querySelector('[data-card-id="' + escapeValue(key.slice(5)) + '"]');
-    }
-    if (key.indexOf('mode:') === 0) {
+    var selector = '';
+    if (key.indexOf('card:') === 0) { selector = '[data-card-id="' + escapeValue(key.slice(5)) + '"]'; }
+    else if (key.indexOf('mode:') === 0) {
       // The tab, not the .cw-agents-section container: that div carries the same
       // data-agent-mode value but cannot take focus, so focusing it would
       // silently drop keyboard focus on the floor after every re-render.
       return main.querySelector('[role="tab"][data-agent-mode="' + escapeValue(key.slice(5)) + '"]');
     }
-    return null;
+    else if (key.indexOf('input:') === 0) { selector = '[data-filter-input="' + escapeValue(key.slice(6)) + '"]'; }
+    else if (key.indexOf('select:') === 0) { selector = '[data-filter-select="' + escapeValue(key.slice(7)) + '"]'; }
+    else if (key.indexOf('focus:') === 0) { selector = '[data-filter-focus="' + escapeValue(key.slice(6)) + '"]'; }
+    else if (key.indexOf('ack:') === 0) { selector = '[data-ack-id="' + escapeValue(key.slice(4)) + '"]'; }
+    else if (key.indexOf('status:') === 0) { selector = '[data-filter-status="' + escapeValue(key.slice(7)) + '"]'; }
+    if (!selector) { return null; }
+    return main.querySelector(selector);
+  }
+
+  /** The statuses currently pressed, gathered from the one place they are drawn. */
+  function pressedStatuses() {
+    var values = [];
+    if (!main) { return values; }
+    var chips = main.querySelectorAll('[data-filter-status][aria-pressed="true"]');
+    for (var index = 0; index < chips.length; index++) {
+      var value = chips[index].getAttribute('data-filter-status');
+      if (value && values.indexOf(value) < 0) { values.push(value); }
+    }
+    return values;
+  }
+
+  function toggleStatus(status) {
+    var values = pressedStatuses();
+    var at = values.indexOf(status);
+    if (at >= 0) { values.splice(at, 1); } else { values.push(status); }
+    post({ type: 'setFilter', filter: { statuses: values } });
   }
 
   /**
@@ -421,8 +466,14 @@ const WORKSPACE_SCRIPT = `
     lastDensity = currentDensity();
     var target = findByKey(previous);
     if (target && typeof target.focus === 'function') { target.focus(); }
-    var mainTarget = findMainByKey(previousMain);
-    if (mainTarget && typeof mainTarget.focus === 'function') { mainTarget.focus(); }
+    var mainTarget = findMainByKey(previousMain.key);
+    if (mainTarget && typeof mainTarget.focus === 'function') {
+      mainTarget.focus();
+      // A re-render must not move the caret out of the middle of a typed goal.
+      if (previousMain.start !== null && typeof mainTarget.setSelectionRange === 'function') {
+        try { mainTarget.setSelectionRange(previousMain.start, previousMain.end); } catch (error) { /* not a text input */ }
+      }
+    }
     var status = document.getElementById('cw-status');
     if (status) { status.textContent = payload.announcement || ''; }
   }
@@ -441,15 +492,111 @@ const WORKSPACE_SCRIPT = `
 
   main.addEventListener('click', function (event) {
     var target = event.target && event.target.closest
-      ? event.target.closest('[role="tab"][data-agent-mode],[data-card-id],[data-agents-retry],[data-open-chats]')
+      ? event.target.closest('[role="tab"][data-agent-mode],[data-card-id],[data-agents-retry],[data-open-chats],'
+        + '[data-ack-id],[data-filter-status],[data-filter-problematic],[data-filter-conversations],'
+        + '[data-filter-clear],[data-filter-widen],[data-filter-session]')
       : null;
     if (!target) { return; }
+
+    // ── Acknowledgement (Phase 7) ────────────────────────────────────────
+    var ackId = target.getAttribute('data-ack-id');
+    if (ackId) {
+      post({
+        type: 'acknowledgeExecution',
+        executionId: ackId,
+        acknowledged: target.getAttribute('data-ack-acknowledged') !== 'true'
+      });
+      return;
+    }
+
+    // ── Filters (Phase 7) ────────────────────────────────────────────────
+    if (target.hasAttribute('data-filter-clear')) { post({ type: 'clearFilters' }); return; }
+    if (target.hasAttribute('data-filter-widen')) { post({ type: 'setFilter', filter: { timePreset: '24h' } }); return; }
+    var filterStatus = target.getAttribute('data-filter-status');
+    if (filterStatus) { toggleStatus(filterStatus); return; }
+    if (target.hasAttribute('data-filter-problematic')) {
+      post({ type: 'setFilter', filter: { onlyProblematic: target.getAttribute('aria-pressed') !== 'true' } });
+      return;
+    }
+    if (target.hasAttribute('data-filter-conversations')) {
+      post({ type: 'setFilter', filter: { includeConversations: target.getAttribute('aria-pressed') !== 'true' } });
+      return;
+    }
+    if (target.hasAttribute('data-filter-session')) {
+      var sessionId = target.getAttribute('data-filter-session');
+      post({
+        type: 'setFilter',
+        filter: {
+          sessionId: sessionId || null,
+          sessionLabel: target.getAttribute('data-session-label') || null
+        }
+      });
+      return;
+    }
+
     var mode = target.getAttribute('data-agent-mode');
     if (mode) { post({ type: 'setMode', mode: mode }); return; }
-    var sessionId = target.getAttribute('data-session-id');
-    if (sessionId) { post({ type: 'activateCard', sessionId: sessionId }); return; }
+    var sessionIdForCard = target.getAttribute('data-session-id');
+    if (sessionIdForCard) { post({ type: 'activateCard', sessionId: sessionIdForCard }); return; }
     if (target.hasAttribute('data-agents-retry')) { post({ type: 'refresh' }); return; }
     post({ type: 'openChatsFeature', sub: target.getAttribute('data-open-chats') });
+  });
+
+  // ── Filter inputs: type-ahead goal, custom lower bound, session search ──
+  var goalTimer = null;
+
+  function filterSessionOptions(query) {
+    if (!main) { return; }
+    var list = main.querySelector('.cw-filter-options');
+    if (!list) { return; }
+    var needle = (query || '').trim().toLowerCase();
+    var options = list.querySelectorAll('.cw-filter-option');
+    for (var index = 0; index < options.length; index++) {
+      var text = options[index].getAttribute('data-search-text') || '';
+      options[index].hidden = needle.length > 0 && text.indexOf(needle) < 0;
+    }
+    var groups = list.querySelectorAll('.cw-filter-group');
+    for (var groupIndex = 0; groupIndex < groups.length; groupIndex++) {
+      var sibling = groups[groupIndex].nextElementSibling;
+      var visible = false;
+      while (sibling && !sibling.classList.contains('cw-filter-group')) {
+        if (sibling.classList.contains('cw-filter-option') && !sibling.hidden) { visible = true; }
+        sibling = sibling.nextElementSibling;
+      }
+      groups[groupIndex].hidden = !visible;
+    }
+  }
+
+  main.addEventListener('input', function (event) {
+    var element = event.target;
+    if (!element || !element.getAttribute) { return; }
+    var search = element.getAttribute('data-filter-search');
+    if (search === 'session') { filterSessionOptions(element.value); return; }
+    var kind = element.getAttribute('data-filter-input');
+    if (kind === 'goal') {
+      // Typing is committed after a short pause: 120 ms is below the plan's
+      // 150 ms allowance and keeps a 250-card grid from rebuilding per keystroke.
+      var value = element.value;
+      if (goalTimer) { clearTimeout(goalTimer); }
+      goalTimer = setTimeout(function () {
+        goalTimer = null;
+        post({ type: 'setFilter', filter: { goal: value } });
+      }, 120);
+      return;
+    }
+    if (kind === 'from') {
+      if (!element.value) { post({ type: 'setFilter', filter: { from: null } }); return; }
+      var parsed = new Date(element.value + 'T00:00:00');
+      if (!isNaN(parsed.getTime())) { post({ type: 'setFilter', filter: { from: parsed.toISOString() } }); }
+    }
+  });
+
+  main.addEventListener('change', function (event) {
+    var element = event.target;
+    if (!element || !element.getAttribute) { return; }
+    var kind = element.getAttribute('data-filter-select');
+    if (kind === 'model') { post({ type: 'setFilter', filter: { model: element.value || null } }); return; }
+    if (kind === 'time') { post({ type: 'setFilter', filter: { timePreset: element.value } }); }
   });
 
   main.addEventListener('keydown', function (event) {
@@ -536,6 +683,7 @@ export function renderWorkspaceShell(options: WorkspaceShellOptions): string {
 ${cwThemeCss()}
 ${WORKSPACE_CSS}
 ${agentDashboardCss()}
+${agentFilterBarCss()}
 ${agentStatusEncodingCss()}
 ${agentOutcomeEncodingCss()}
 ${agentSummaryStripCss()}

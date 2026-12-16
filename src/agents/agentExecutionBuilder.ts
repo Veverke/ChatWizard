@@ -63,6 +63,12 @@ export interface AgentExecutionInput {
     isLive?: boolean;
     /** Set by the acknowledgement store (Phase 2), never derived here. */
     acknowledged?: boolean;
+    /**
+     * Build a **conversation** row instead of refusing it: a chat the admission
+     * rule rejected (§3.7), only ever produced for the "Include conversations"
+     * toggle (Phase 7). Never used by the ingest path.
+     */
+    conversation?: boolean;
     isDemo?: boolean;
     /** Explicit ordinal; otherwise assigned inside the parent session. */
     attempt?: number;
@@ -321,7 +327,8 @@ function buildOne(input: AgentExecutionInput, context: AgentBuildContext, attemp
     const summary = input.summary;
     const capability = capabilityFor(summary.source);
     const admission = admit({ hasActionBlock: summary.hasActionBlock }, capability);
-    if (!admission.admitted) { return undefined; }
+    const conversation = input.conversation === true;
+    if (!admission.admitted && !conversation) { return undefined; }
 
     const events = chronological(input.events ?? []);
     const signals = resolveSignals(input, events);
@@ -424,6 +431,8 @@ function buildOne(input: AgentExecutionInput, context: AgentBuildContext, attemp
     ];
     if (files.length > 0) { execution.filesTouched = files; }
     if (input.acknowledged === true) { execution.acknowledged = true; }
+    // A conversation is labelled as such everywhere and is never acknowledged.
+    if (conversation) { execution.conversation = true; }
 
     return execution;
 }

@@ -2337,6 +2337,11 @@
             "minimum": 1,
             "maximum": 5000,
             "description": "Maximum number of agent cards rendered in one view. When a scope matches more, the grid says \"Showing N of M\" instead of rendering an unbounded page."
+          },
+          "chatwizard.agents.includeConversations": {
+            "type": "boolean",
+            "default": false,
+            "description": "Default for the Agents workspace's \"Include conversations\" toggle. When on, chats that only exchanged text are listed (labelled conversation) — they are never counted as agent runs and never acknowledged. Off by default: a chat that only exchanged text is not an agent run."
           }
         }
       },

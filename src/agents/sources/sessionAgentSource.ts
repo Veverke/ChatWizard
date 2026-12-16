@@ -24,6 +24,7 @@ import { buildExecutions, DEFAULT_AGENT_THRESHOLDS } from '../agentExecutionBuil
 import { IAgentExecutionHistoryStore } from '../agentExecutionHistoryStore';
 import { capabilityFor } from '../agentSourceCapabilities';
 import { AgentStatusThresholds } from '../agentStatusClassifier';
+import { AgentExecution } from '../types';
 import { emptySourceResult, mergeAgentScopes, AgentSource, AgentSourceCollectContext, AgentSourceResult } from './agentSource';
 
 /** `LogService.getEvents` row cap (§3.6; the store's own maximum). */
@@ -53,6 +54,14 @@ export interface AgentSourceConfig {
     from?: string;
     to?: string;
 }
+
+/**
+ * Upper bound on the conversations one collect keeps for the "Include
+ * conversations" toggle (Phase 7). They are cheap (summary-only, no action
+ * blocks) but a bound keeps a pathological index from bloating the snapshot.
+ */
+export const MAX_COLLECTED_CONVERSATIONS = 100;
+
 
 /** The acknowledgement lookup the source joins onto live rows. */
 export interface AgentAcknowledgementLookup {
@@ -168,11 +177,17 @@ export class SessionAgentSource implements AgentSource {
         const merged = mergeAgentScopes([{
             live: live.executions,
             completed: this._collectCompleted(config),
+            conversations: live.conversations,
             excludedConversations: live.excludedConversations,
         }]);
         const result: AgentSourceResult = { live: merged.live, completed: merged.completed };
         if ((merged.excludedConversations ?? 0) > 0) {
             result.excludedConversations = merged.excludedConversations;
+        }
+        // Present only when non-empty, so a result with no conversations keeps
+        // the documented `{ live, completed }` shape every caller relies on.
+        if ((merged.conversations?.length ?? 0) > 0) {
+            result.conversations = merged.conversations;
         }
         return result;
     }
@@ -183,10 +198,11 @@ export class SessionAgentSource implements AgentSource {
         now: Date,
         windowMs: number,
         thresholds: AgentStatusThresholds
-    ): { executions: AgentSourceResult['live']; excludedConversations: number } {
+    ): { executions: AgentSourceResult['live']; conversations: AgentExecution[]; excludedConversations: number } {
         try {
             const nowMs = now.getTime();
             const candidates: SessionSummary[] = [];
+            const conversationCandidates: SessionSummary[] = [];
             let excludedConversations = 0;
             for (const summary of this._options.getSummaries()) {
                 if (!summary || typeof summary.id !== 'string' || summary.id.length === 0) { continue; }
@@ -199,13 +215,38 @@ export class SessionAgentSource implements AgentSource {
                     // and never for a source the artifact cannot describe at all.
                     if (admission.basis === 'conversation' && withinActivityWindow(summary, nowMs, windowMs)) {
                         excludedConversations++;
+                        // Kept for the "Include conversations" toggle (Phase 7):
+                        // the same collect, no second query.
+                        if (conversationCandidates.length < MAX_COLLECTED_CONVERSATIONS) {
+                            conversationCandidates.push(summary);
+                        }
                     }
                     continue;
                 }
                 if (!withinActivityWindow(summary, nowMs, windowMs)) { continue; }
                 candidates.push(summary);
             }
-            if (candidates.length === 0) { return { executions: [], excludedConversations }; }
+            if (candidates.length === 0 && conversationCandidates.length === 0) {
+                return { executions: [], conversations: [], excludedConversations };
+            }
+
+            // Conversations are built through the same engine (so the card's
+            // wording, tokens and honesty markers are identical), flagged so no
+            // aggregate, scope or acknowledgement ever treats them as a run. No
+            // events are read for them: a conversation has no action blocks by
+            // definition, so there is nothing an event scan could add — and a
+            // collect that finds only conversations must cost zero log queries.
+            const buildConversations = (): AgentExecution[] => conversationCandidates.length === 0
+                ? []
+                : buildExecutions(
+                    conversationCandidates.map((summary) => ({ summary, conversation: true })),
+                    { now, thresholds },
+                );
+
+            if (candidates.length === 0) {
+                this._reported.delete('live');
+                return { executions: [], conversations: buildConversations(), excludedConversations };
+            }
 
             // Exactly one log query per collect (§3.6), bounded to the window.
             const windowStart = new Date(nowMs - windowMs).toISOString();
@@ -226,10 +267,10 @@ export class SessionAgentSource implements AgentSource {
             );
 
             this._reported.delete('live');
-            return { executions, excludedConversations };
+            return { executions, conversations: buildConversations(), excludedConversations };
         } catch (error) {
             this._reportFailure('live', error);
-            return { executions: [], excludedConversations: 0 };
+            return { executions: [], conversations: [], excludedConversations: 0 };
         }
     }
 

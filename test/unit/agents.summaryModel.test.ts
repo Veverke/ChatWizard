@@ -310,3 +310,24 @@ suite('agentSummaryStrip — the legend explains only what the mode draws', () =
 
 
 
+
+suite('agentSummaryModel — conversations are not agent runs (Phase 7)', () => {
+    test('a conversation contributes to no count, no total and no success rate', () => {
+        const run = makeExecution({ executionId: 'run-1', status: 'completed', endedAt: minutesAgo(10), outcome: { kind: 'succeeded', basis: 'terminal-record', confidence: 'high' } });
+        const conversation = makeExecution({
+            executionId: 'conversation-1',
+            conversation: true,
+            status: 'completed',
+            endedAt: minutesAgo(5),
+            outcome: { kind: 'partial', basis: 'final-message', confidence: 'low' },
+            tokens: { input: 900, output: 900, total: 1_800, level: 'green', estimated: true },
+        });
+        const aggregate = summarise([run, conversation], 'completed');
+
+        assert.strictEqual(aggregate.total, 1, 'one agent run, one conversation');
+        assert.deepStrictEqual(aggregate.outcomeCounts, { succeeded: 1 }, 'the conversation outcome is not counted');
+        assert.strictEqual(aggregate.successRate?.knownCount, 1);
+        assert.strictEqual(aggregate.tokens.total, run.tokens.total, 'its tokens are not part of the strip');
+    });
+});
+
