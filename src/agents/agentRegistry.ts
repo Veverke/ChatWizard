@@ -127,7 +127,7 @@ export function buildAgentSnapshot(
 }
 
 /** The header aggregates for every mode, computed from one union (§3.6: in memory). */
-function summariseByMode(all: readonly AgentExecution[]): Record<AgentViewMode, AgentAggregate> {
+export function summariseByMode(all: readonly AgentExecution[]): Record<AgentViewMode, AgentAggregate> {
     return {
         live: summarise(applyFilter(all, { mode: 'live' }), 'live'),
         completed: summarise(applyFilter(all, { mode: 'completed' }), 'completed'),

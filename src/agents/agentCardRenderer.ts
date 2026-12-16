@@ -579,6 +579,26 @@ export function maxCardsOf(value: unknown): number {
 }
 
 /**
+ * One grid cell: the card (a `role="button"` hit target) plus its actions.
+ *
+ * The acknowledgement control must not be nested in another button, so the
+ * cell — not the card — owns the pair. Phase 9 patches this cell in place on a
+ * 1 Hz tick (`agentLiveTick`), which is why it is a named unit: the card's
+ * markup and the cell wrapper can never drift apart.
+ */
+export function renderCardCell(
+    execution: AgentExecution,
+    density: AgentCardDensity,
+    mode: AgentViewMode,
+    now: Date,
+): string {
+    return `<div class="cw-card-cell" data-card-cell="${attribute(execution.executionId)}">`
+        + renderCard(execution, density, mode, now)
+        + renderCardActions(execution)
+        + '</div>';
+}
+
+/**
  * The grid: one `data-density` attribute drives the CSS tier, the cards carry
  * their mode/emphasis, and a capped render says so instead of hiding rows.
  */
@@ -588,13 +608,7 @@ export function renderGrid(options: AgentGridOptions): string {
     const total = Math.max(options.totalMatching ?? options.executions.length, options.executions.length);
     const shown = options.executions.slice(0, maxCards);
     const cards = shown
-        // One grid cell per execution: the card (a `role="button"` hit target)
-        // plus its actions. The acknowledgement control must not be nested in
-        // another button, so the cell — not the card — owns the pair.
-        .map((execution) => '<div class="cw-card-cell" data-card-cell="' + attribute(execution.executionId) + '">'
-            + renderCard(execution, options.density, options.mode, options.now)
-            + renderCardActions(execution)
-            + '</div>')
+        .map((execution) => renderCardCell(execution, options.density, options.mode, options.now))
         .join('');
     const notice = total > shown.length
         ? `<p class="cw-grid-note" role="note">Showing ${shown.length} of ${total} — `

@@ -11,6 +11,12 @@
  * Every interpolated string goes through `escapeHtml()`, including labels and
  * notices, so a title such as `<script>alert(1)</script>` is inert.
  *
+ * Phase 9 adds the client half of the 1 Hz tick: `<main>` carries the snapshot
+ * generation the current DOM was rendered from (`data-agent-generation`), and a
+ * `agentsTick` message may replace only the `[data-card-cell]` nodes whose
+ * visible values moved (plus the open drawer's `[data-drawer-elapsed]`), keeping
+ * every other node — and the scroll position and caret — untouched.
+ *
  * Pure: no `vscode`, no DOM.
  */
 
@@ -492,6 +498,9 @@ const WORKSPACE_SCRIPT = `
     if (main) {
       main.innerHTML = payload.mainHtml;
       main.scrollTop = scrollTop;
+      // Phase 9: the generation a tick must match before patching this DOM.
+      main.setAttribute('data-agent-generation',
+        payload.snapshot ? String(payload.snapshot.generation) : '');
     }
     lastDensity = currentDensity();
     var target = findByKey(previous);
@@ -674,6 +683,60 @@ const WORKSPACE_SCRIPT = `
     if (kind === 'time') { post({ type: 'setFilter', filter: { timePreset: element.value } }); }
   });
 
+  // ── Phase 9: the 1 Hz tick patches only what moved ─────────────────────
+  /**
+   * A tick carries changed card cells (already rendered and escaped by the
+   * extension) and, at most, the open drawer's elapsed text. Everything else —
+   * the filter bar, the strip, the tabs, the drawer's event-derived sections —
+   * is untouched, so an unchanged card keeps its DOM node, its scroll position
+   * and the user's caret.
+   */
+  function patchAgentTick(payload) {
+    if (!main) { return; }
+    var generation = main.getAttribute('data-agent-generation');
+    if (!generation || String(payload.generation) !== generation) { return; }
+    var section = main.querySelector('.cw-agents-section');
+    if (!section) { return; }
+    if (section.getAttribute('data-agent-mode') !== payload.mode) { return; }
+    // The section declares data-density (the same attribute the grid CSS reads).
+    if (section.getAttribute('data-density') !== payload.density) { return; }
+
+    var focus = captureMainFocus();
+    var scrollTop = main.scrollTop;
+    var holder = document.createElement('template');
+    var cards = payload.cards || [];
+    for (var index = 0; index < cards.length; index++) {
+      var card = cards[index];
+      if (!card || !card.cellId || typeof card.html !== 'string') { continue; }
+      var cell = main.querySelector('[data-card-cell="' + escapeValue(card.cellId) + '"]');
+      if (!cell) { continue; }
+      holder.innerHTML = card.html;
+      var next = holder.content && holder.content.firstElementChild
+        ? holder.content.firstElementChild
+        : holder.firstElementChild;
+      if (!next) { continue; }
+      cell.replaceWith(next);
+    }
+    main.scrollTop = scrollTop;
+
+    var drawerValue = payload.drawer;
+    if (drawerValue) {
+      var drawer = main.querySelector('#cw-agent-drawer');
+      if (drawer && drawer.getAttribute('data-drawer-id') === drawerValue.executionId) {
+        var elapsed = drawer.querySelector('[data-drawer-elapsed]');
+        if (elapsed) { elapsed.textContent = drawerValue.elapsed || ''; }
+      }
+    }
+
+    var target = findMainByKey(focus.key);
+    if (target && typeof target.focus === 'function') {
+      target.focus();
+      if (focus.start !== null && typeof target.setSelectionRange === 'function') {
+        try { target.setSelectionRange(focus.start, focus.end); } catch (error) { /* not a text input */ }
+      }
+    }
+  }
+
   main.addEventListener('keydown', function (event) {
     var active = document.activeElement;
     if (!active || !active.getAttribute) { return; }
@@ -762,7 +825,9 @@ const WORKSPACE_SCRIPT = `
 
   window.addEventListener('message', function (event) {
     var message = event.data;
-    if (!message || message.type !== 'navigation') { return; }
+    if (!message) { return; }
+    if (message.type === 'agentsTick') { patchAgentTick(message); return; }
+    if (message.type !== 'navigation') { return; }
     render(message);
   });
 
@@ -816,7 +881,7 @@ ${agentSummaryStripCss()}
 <body>
 <div class="cw-workspace">
   <nav id="cw-nav" class="cw-nav" role="navigation" aria-label="Chat Wizard workspace">${renderNavigation(state)}</nav>
-  <main id="cw-main" class="cw-main" role="main">${renderMainRegion(state, context)}</main>
+  <main id="cw-main" class="cw-main" role="main" data-agent-generation="${context.agentsSectionHtml ? escapeHtml(String(context.agentsGeneration ?? '')) : ''}">${renderMainRegion(state, context)}</main>
 </div>
 <div id="cw-status" class="cw-sr" role="status" aria-live="polite"></div>
 <script>${WORKSPACE_SCRIPT}</script>
