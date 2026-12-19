@@ -36,6 +36,13 @@ import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import { removeTempDir } from '../helpers/fsCleanup';
+import {
+    ChatwizardSettingSnapshot,
+    SETTING_UPDATE_TIMEOUT_MS,
+    restoreChatwizardSetting,
+    setChatwizardSetting,
+    snapshotChatwizardSetting,
+} from '../helpers/vscodeSettings';
 import * as vscode from 'vscode';
 
 import { SessionIndex } from '../../src/index/sessionIndex';
@@ -78,25 +85,14 @@ function writeJsonFile(filePath: string, value: unknown): void {
 }
 
 // ---------------------------------------------------------------------------
-// VS Code configuration helpers
+// VS Code configuration
 // ---------------------------------------------------------------------------
-
-interface ConfigSnapshot {
-    key: string;
-    previous: string | undefined;
-}
-
-async function setChatwizardSetting(key: string, value: string): Promise<ConfigSnapshot> {
-    const cfg = vscode.workspace.getConfiguration('chatwizard');
-    const previous = cfg.get<string>(key);
-    await cfg.update(key, value, vscode.ConfigurationTarget.Global);
-    return { key, previous };
-}
-
-async function restoreChatwizardSetting(snapshot: ConfigSnapshot): Promise<void> {
-    const cfg = vscode.workspace.getConfiguration('chatwizard');
-    await cfg.update(snapshot.key, snapshot.previous, vscode.ConfigurationTarget.Global);
-}
+//
+// The writers live in `test/helpers/vscodeSettings.ts`: a settings write can
+// hang when the host is busy, and a hung *restore* used to leave this suite
+// pointing at a temp directory that teardown had already deleted — which then
+// broke `copilotWorkspaceRoots.test.ts` and `configPaths.test.ts` for the rest
+// of the run.
 
 // ---------------------------------------------------------------------------
 // Watcher / tree-view helpers
@@ -179,12 +175,64 @@ interface Harness {
     tabnineRoot: string;
 }
 
-function makeHarness(): Harness {
+/**
+ * The four storage roots the extension resolves from **settings** rather than
+ * from a collector argument.
+ *
+ * They belong to a *suite*, not to a test: the suite writes the four
+ * `chatwizard.*StoragePath` keys once in `suiteSetup` and empties the folders
+ * before every test. Writing them per test (four writes + four restores, twenty
+ * times in the first suite alone) is what made the extension host unresponsive
+ * and let a single hung restore poison every suite after this one.
+ */
+interface StorageRoots {
+    /** Suite-wide temp root; holds the four configured storage directories. */
+    root: string;
+    copilotWorkspaceRoot: string;
+    continueRoot: string;
+    amazonqRoot: string;
+    geminiRoot: string;
+}
+
+/** `chatwizard.<key>` → the directory the extension must resolve it to. */
+function storageSettingEntries(roots: StorageRoots): ReadonlyArray<readonly [string, string]> {
+    return [
+        ['copilotStoragePath', roots.copilotWorkspaceRoot],
+        ['continueStoragePath', roots.continueRoot],
+        ['amazonQStoragePath', roots.amazonqRoot],
+        ['geminiCodeAssistStoragePath', roots.geminiRoot],
+    ];
+}
+
+function makeStorageRoots(): StorageRoots {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), 'cw-new-chats-'));
+
+    const roots: StorageRoots = {
+        root,
+        copilotWorkspaceRoot: path.join(root, 'copilot-workspaceStorage'),
+        continueRoot: path.join(root, 'continue-sessions'),
+        amazonqRoot: path.join(root, 'amazonq-storage'),
+        geminiRoot: path.join(root, 'gemini-storage'),
+    };
+
+    emptyStorageRoots(roots);
+    return roots;
+}
+
+/** Every configured root starts a test empty, so a stale chat can never pass one. */
+function emptyStorageRoots(roots: StorageRoots): void {
+    for (const dir of [roots.copilotWorkspaceRoot, roots.continueRoot, roots.amazonqRoot, roots.geminiRoot]) {
+        removeTempDir(dir);
+        fs.mkdirSync(dir, { recursive: true });
+    }
+}
+
+function makeHarness(storage: StorageRoots): Harness {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'cw-new-chats-test-'));
 
     const harness: Harness = {
         root,
-        copilotWorkspaceRoot: path.join(root, 'copilot-workspaceStorage'),
+        copilotWorkspaceRoot: storage.copilotWorkspaceRoot,
         copilotProject: path.join(root, 'projects', 'copilot-project'),
         copilotAgentRoot: path.join(root, 'copilot-home', 'session-state'),
         copilotAgentProject: path.join(root, 'projects', 'copilot-agent-project'),
@@ -199,9 +247,9 @@ function makeHarness(): Harness {
         windsurfProject: path.join(root, 'projects', 'windsurf-project'),
         aiderProject: path.join(root, 'projects', 'aider-project'),
         antigravityRoot: path.join(root, 'antigravity-brain'),
-        continueRoot: path.join(root, 'continue-sessions'),
-        amazonqRoot: path.join(root, 'amazonq-storage'),
-        geminiRoot: path.join(root, 'gemini-storage'),
+        continueRoot: storage.continueRoot,
+        amazonqRoot: storage.amazonqRoot,
+        geminiRoot: storage.geminiRoot,
         tabnineRoot: path.join(root, 'tabnine-chat'),
     };
 
@@ -517,29 +565,89 @@ const PLATFORMS: NewChatPlatform[] = [
 ];
 
 // ---------------------------------------------------------------------------
-// Shared per-test lifecycle
+// Shared suite / test lifecycle
 // ---------------------------------------------------------------------------
 
 interface TestContext {
     harness: Harness;
-    configSnapshots: ConfigSnapshot[];
 }
 
-async function createTestContext(): Promise<TestContext> {
-    const harness = makeHarness();
-    const configSnapshots = [
-        await setChatwizardSetting('copilotStoragePath', harness.copilotWorkspaceRoot),
-        await setChatwizardSetting('continueStoragePath', harness.continueRoot),
-        await setChatwizardSetting('amazonQStoragePath', harness.amazonqRoot),
-        await setChatwizardSetting('geminiCodeAssistStoragePath', harness.geminiRoot),
-    ];
-    return { harness, configSnapshots };
-}
+/** Snapshots the host did not confirm a restore for — retried after the suite. */
+const unrestoredSettings: ChatwizardSettingSnapshot[] = [];
 
-async function disposeTestContext(context: TestContext): Promise<void> {
-    for (const snapshot of context.configSnapshots) {
-        await restoreChatwizardSetting(snapshot);
+/**
+ * Points the four settings-driven storage roots at `storage`.
+ *
+ * Throws when the host does not confirm a write: the tests below cannot mean
+ * anything if the extension still resolves the previous roots, and a clear
+ * message beats a confusing assertion later.
+ */
+async function installStorageSettings(
+    storage: StorageRoots,
+    snapshots: ChatwizardSettingSnapshot[],
+): Promise<void> {
+    try {
+        for (const [key, value] of storageSettingEntries(storage)) {
+            snapshots.push(snapshotChatwizardSetting(key));
+            if (!await setChatwizardSetting(key, value)) {
+                throw new Error(
+                    `the extension host did not confirm "chatwizard.${key}" within ` +
+                    `${SETTING_UPDATE_TIMEOUT_MS} ms — the test host is unresponsive, not the code under test`,
+                );
+            }
+        }
+    } catch (error) {
+        unrestoredSettings.push(...await restoreAllSettings(snapshots));
+        removeTempDir(storage.root);
+        throw error;
     }
+}
+
+/** Restores every snapshot; returns the ones the host did not confirm. */
+async function restoreAllSettings(
+    snapshots: readonly ChatwizardSettingSnapshot[],
+): Promise<ChatwizardSettingSnapshot[]> {
+    const pending: ChatwizardSettingSnapshot[] = [];
+    for (const snapshot of snapshots) {
+        if (!await restoreChatwizardSetting(snapshot)) { pending.push(snapshot); }
+    }
+    return pending;
+}
+
+async function disposeSuiteStorage(
+    storage: StorageRoots,
+    snapshots: readonly ChatwizardSettingSnapshot[],
+): Promise<void> {
+    unrestoredSettings.push(...await restoreAllSettings(snapshots));
+    removeTempDir(storage.root);
+}
+
+/**
+ * Retries anything a suite could not restore.
+ *
+ * A leftover is reported, never thrown: the suites that assert default storage
+ * paths clear the setting themselves (`copilotWorkspaceRoots.test.ts`,
+ * `configPaths.test.ts`), so a slow host must not turn a green run red in an
+ * unrelated hook. This is exactly how the suite used to fail.
+ */
+async function sweepUnrestoredSettings(): Promise<void> {
+    if (unrestoredSettings.length === 0) { return; }
+
+    const pending = await restoreAllSettings(unrestoredSettings.splice(0));
+    unrestoredSettings.push(...pending);
+    if (unrestoredSettings.length > 0) {
+        console.warn(
+            `[newChatsSessionsView] settings the host did not restore: ${unrestoredSettings.map(s => s.key).join(', ')}`,
+        );
+    }
+}
+
+function createTestContext(storage: StorageRoots): TestContext {
+    emptyStorageRoots(storage);
+    return { harness: makeHarness(storage) };
+}
+
+function disposeTestContext(context: TestContext): void {
     removeTempDir(context.harness.root);
 }
 
@@ -548,16 +656,32 @@ async function disposeTestContext(context: TestContext): Promise<void> {
 // ---------------------------------------------------------------------------
 
 suite('New chats — every platform appears in the Sessions view', function () {
-    this.timeout(60_000);
+    // Same budget as the other two suites: the per-test work is small, but the
+    // suite hooks write and restore four settings, and a write the host is slow
+    // to acknowledge must not be charged to the tests' own timeout.
+    this.timeout(120_000);
 
+    let storage: StorageRoots;
+    let settingSnapshots: ChatwizardSettingSnapshot[];
     let context: TestContext;
 
-    setup(async () => {
-        context = await createTestContext();
+    suiteSetup(async () => {
+        storage = makeStorageRoots();
+        settingSnapshots = [];
+        await installStorageSettings(storage, settingSnapshots);
     });
 
-    teardown(async () => {
-        if (context) { await disposeTestContext(context); }
+    suiteTeardown(async () => {
+        if (storage) { await disposeSuiteStorage(storage, settingSnapshots ?? []); }
+        await sweepUnrestoredSettings();
+    });
+
+    setup(() => {
+        context = createTestContext(storage);
+    });
+
+    teardown(() => {
+        if (context) { disposeTestContext(context); }
     });
 
     for (const platform of PLATFORMS) {
@@ -622,14 +746,27 @@ suite('New chats — every platform appears in the Sessions view', function () {
 suite('New chats — all platforms appear together in the Sessions view', function () {
     this.timeout(120_000);
 
+    let storage: StorageRoots;
+    let settingSnapshots: ChatwizardSettingSnapshot[];
     let context: TestContext;
 
-    setup(async () => {
-        context = await createTestContext();
+    suiteSetup(async () => {
+        storage = makeStorageRoots();
+        settingSnapshots = [];
+        await installStorageSettings(storage, settingSnapshots);
     });
 
-    teardown(async () => {
-        if (context) { await disposeTestContext(context); }
+    suiteTeardown(async () => {
+        if (storage) { await disposeSuiteStorage(storage, settingSnapshots ?? []); }
+        await sweepUnrestoredSettings();
+    });
+
+    setup(() => {
+        context = createTestContext(storage);
+    });
+
+    teardown(() => {
+        if (context) { disposeTestContext(context); }
     });
 
     test('one new chat in every platform yields one visible session per platform', async () => {
@@ -689,14 +826,27 @@ suite('New chats — all platforms appear together in the Sessions view', functi
 suite('New chats — live update of an open Sessions view', function () {
     this.timeout(120_000);
 
+    let storage: StorageRoots;
+    let settingSnapshots: ChatwizardSettingSnapshot[];
     let context: TestContext;
 
-    setup(async () => {
-        context = await createTestContext();
+    suiteSetup(async () => {
+        storage = makeStorageRoots();
+        settingSnapshots = [];
+        await installStorageSettings(storage, settingSnapshots);
     });
 
-    teardown(async () => {
-        if (context) { await disposeTestContext(context); }
+    suiteTeardown(async () => {
+        if (storage) { await disposeSuiteStorage(storage, settingSnapshots ?? []); }
+        await sweepUnrestoredSettings();
+    });
+
+    setup(() => {
+        context = createTestContext(storage);
+    });
+
+    teardown(() => {
+        if (context) { disposeTestContext(context); }
     });
 
     test('chats created after the view is open appear without restarting', async () => {

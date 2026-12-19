@@ -15,6 +15,11 @@ import * as path from 'path';
 // We import the function under test directly.
 import { getWorkspaceStorageRoots, discoverCopilotWorkspaces, listSessionFiles, listSessionFilesAsync, readWorkspaceJson, getWorkspaceStorageRoot } from '../../src/readers/copilotWorkspace';
 import { removeTempDir } from '../helpers/fsCleanup';
+import {
+    ChatwizardSettingSnapshot,
+    clearChatwizardSetting,
+    restoreChatwizardSetting,
+} from '../helpers/vscodeSettings';
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -80,6 +85,21 @@ function addWorkspaceToRoot(root: string, hash: string, workspacePath: string): 
 // ---------------------------------------------------------------------------
 
 suite('getWorkspaceStorageRoots — VS Code variant discovery', () => {
+    // These assertions describe the *default* resolution, so the configuring
+    // setting has to be clear: `getWorkspaceStorageRoots()` returns
+    // `chatwizard.copilotStoragePath` when it is set — and it may be set by a
+    // value leaked from an earlier suite or by the developer's own
+    // settings.json — which makes every assertion below fail while nothing in
+    // the product is broken. See test/helpers/vscodeSettings.ts.
+    let setting: ChatwizardSettingSnapshot;
+
+    suiteSetup(async () => {
+        setting = await clearChatwizardSetting('copilotStoragePath');
+    });
+
+    suiteTeardown(async () => {
+        if (setting) { await restoreChatwizardSetting(setting); }
+    });
 
     setup(); // run immediately; mocha setup() hooks run before each test
 
@@ -149,6 +169,17 @@ suite('getWorkspaceStorageRoots — VS Code variant discovery', () => {
 // ---------------------------------------------------------------------------
 
 suite('discoverCopilotWorkspaces — multi-root (Code + Code-Insiders)', () => {
+    // Same reason as above: the suites assert what the *defaults* discover, so
+    // the custom path must be out of the way.
+    let setting: ChatwizardSettingSnapshot;
+
+    suiteSetup(async () => {
+        setting = await clearChatwizardSetting('copilotStoragePath');
+    });
+
+    suiteTeardown(async () => {
+        if (setting) { await restoreChatwizardSetting(setting); }
+    });
 
     test('discovers sessions from Code-stable root only', () => {
         setup();

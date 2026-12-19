@@ -10,8 +10,27 @@ import {
     resolveWindsurfStoragePath,
     resolveAntigravityBrainPath,
 } from '../../src/watcher/configPaths';
+import {
+    ChatwizardSettingSnapshot,
+    clearChatwizardSetting,
+    restoreChatwizardSetting,
+} from '../helpers/vscodeSettings';
 
 suite('configPaths', () => {
+    // `resolveCopilotStoragePath()` reads `chatwizard.copilotStoragePath` from
+    // the host, and an integration host can still carry a value written by an
+    // earlier suite (or by the developer's own settings.json). These are the
+    // default-resolution assertions, so the override has to be out of the way —
+    // without this, a leaked temp path failed the run with nothing broken.
+    let copilotSetting: ChatwizardSettingSnapshot;
+
+    suiteSetup(async () => {
+        copilotSetting = await clearChatwizardSetting('copilotStoragePath');
+    });
+
+    suiteTeardown(async () => {
+        if (copilotSetting) { await restoreChatwizardSetting(copilotSetting); }
+    });
 
     // ------------------------------------------------------------------ //
     // resolveClaudeProjectsPath
