@@ -836,11 +836,54 @@ suite('discussionBot docAnalyzer — the real repository', () => {
         for (const id of ['search', 'knowledge-base', 'mcp-server-ai-integrations', 'rest-api', 'prompt-library']) {
             assert.ok(featureById(inventory.features, id), id);
         }
+
+        // The anchor is compared against the line the heading actually sits on
+        // instead of a hard-coded `#L691`. The catalog has to stay honest while
+        // the guide grows, and a literal line number turns every paragraph added
+        // above `## Search` into a red CI run — the guide gained 19 lines in
+        // 1.8.3 and this assertion failed with nothing about the bot broken.
+        // What must not rot is the *link*: `search` has to cite the `## Search`
+        // heading itself, not merely some line of the file.
+        const guide = read.files.find((file) => file.path === 'docs/user-guide.md');
+        assert.ok(guide, 'docs/user-guide.md must be a configured source');
+        const searchHeading = scanHeadings(guide.content)
+            .find((heading) => heading.level === 2 && heading.text === 'Search');
+        assert.ok(searchHeading, 'the guide must still document "## Search"');
+
+        const searchRefs = featureById(inventory.features, 'search').sectionRefs;
+        const expectedRef = `docs/user-guide.md#L${searchHeading.line}-`;
         assert.ok(
-            featureById(inventory.features, 'search').sectionRefs
-                .some((ref) => ref.startsWith('docs/user-guide.md#L691-')),
-            'Search should cite its user-guide section',
+            searchRefs.some((ref) => ref.startsWith(expectedRef)),
+            `Search should cite its user-guide section (expected ${expectedRef}…, got ${searchRefs.join(', ')})`,
         );
+    });
+
+    test('every user-guide anchor starts on the "##" heading it claims', () => {
+        // The anchor is the article's evidence, so the line arithmetic is part of
+        // the contract (`test/unit` asserts it directly at the top of this file).
+        // This run re-derives it from the committed guide, which catches an
+        // off-by-one in `sliceSections` without pinning a line number that any
+        // edit above the heading would invalidate.
+        const guide = read.files.find((file) => file.path === 'docs/user-guide.md');
+        assert.ok(guide, 'docs/user-guide.md must be a configured source');
+        const lines = guide.content.split('\n');
+
+        for (const feature of inventory.features) {
+            for (const ref of feature.sectionRefs) {
+                if (!ref.startsWith('docs/user-guide.md#L')) { continue; }
+                const match = /#L(\d+)-L(\d+)$/.exec(ref);
+                assert.ok(match, `${feature.id}: "${ref}" is not a path#Lx-Ly anchor`);
+                const lineStart = Number(match[1]);
+                const lineEnd = Number(match[2]);
+
+                assert.ok(
+                    (lines[lineStart - 1] ?? '').startsWith('## '),
+                    `${feature.id}: "${ref}" does not start on a "##" heading`,
+                );
+                assert.ok(lineEnd >= lineStart, `${feature.id}: "${ref}" ends before it starts`);
+                assert.ok(lineEnd <= lines.length, `${feature.id}: "${ref}" runs past the end of the guide`);
+            }
+        }
     });
 
     test('denied sections never reach the inventory', () => {
