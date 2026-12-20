@@ -15,6 +15,7 @@ import * as assert from 'assert';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
+import { removeTempDir } from '../helpers/fsCleanup';
 // eslint-disable-next-line @typescript-eslint/no-require-imports
 const Database = require('better-sqlite3') as typeof import('better-sqlite3');
 import {
@@ -137,7 +138,7 @@ suite('Copilot agent-host database — chat titles', () => {
     teardown(() => {
         setCopilotAgentHostDbPathsOverride(null);
         resetCopilotAgentHostTitleCache();
-        fs.rmSync(root, { recursive: true, force: true });
+        removeTempDir(root);
     });
 
     test('maps sdkSessionId → the title the Copilot chat list shows', async () => {
@@ -224,7 +225,7 @@ suite('Copilot agent-host database — the parsed title follows a rename', () =>
     teardown(() => {
         setCopilotAgentHostDbPathsOverride(null);
         resetCopilotAgentHostTitleCache();
-        fs.rmSync(root, { recursive: true, force: true });
+        removeTempDir(root);
     });
 
     test('the agent-host title beats the first prompt in workspace.yaml', async () => {

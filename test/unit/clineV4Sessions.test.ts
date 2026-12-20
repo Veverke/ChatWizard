@@ -14,6 +14,7 @@ import * as assert from 'assert';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
+import { removeTempDir } from '../helpers/fsCleanup';
 import {
     discoverClineV4SessionsAsync,
     getClineDataRoot,
@@ -139,7 +140,7 @@ suite('Cline 4.x — discoverClineV4SessionsAsync', () => {
     let root: string;
 
     setup(() => { root = tmpDir(); });
-    teardown(() => { fs.rmSync(root, { recursive: true, force: true }); });
+    teardown(() => { removeTempDir(root); });
 
     test('returns an empty list when the sessions root does not exist', async () => {
         const sessions = await discoverClineV4SessionsAsync(path.join(root, 'nope'));
@@ -173,7 +174,7 @@ suite('Cline 4.x — parseClineV4Session', () => {
     let root: string;
 
     setup(() => { root = tmpDir(); });
-    teardown(() => { fs.rmSync(root, { recursive: true, force: true }); });
+    teardown(() => { removeTempDir(root); });
 
     test('maps metadata and transcript into a Session', async () => {
         const dir = writeSession(root, SESSION_ID, FULL_META, FULL_TRANSCRIPT);

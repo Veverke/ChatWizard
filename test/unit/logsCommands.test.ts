@@ -189,7 +189,16 @@ function buildHarness(sandbox: sinon.SinonSandbox, options: HarnessOptions, disp
     const executed: Array<{ command: string; args: unknown[] }> = [];
     const executeCommand = sandbox.stub(vscode.commands, 'executeCommand').callsFake(
         ((command: string, ...args: unknown[]) => {
-            executed.push({ command, args });
+            // `setContext` is not command routing: the live extension keeps
+            // writing context keys in the background (session-tree filters, the
+            // classification busy state, the code-block sort keys, …) while the
+            // suite runs. Those writes arrive through this stub at arbitrary
+            // times, so recording them made the exact `executed` assertions
+            // below flake depending on what the extension host happened to be
+            // doing. Nothing in `logsCommands` writes context keys.
+            if (command !== 'setContext') {
+                executed.push({ command, args });
+            }
             return Promise.resolve(undefined);
         }) as typeof vscode.commands.executeCommand
     );

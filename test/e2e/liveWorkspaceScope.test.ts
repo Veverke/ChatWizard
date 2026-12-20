@@ -20,6 +20,7 @@ import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import * as vscode from 'vscode';
+import { removeTempDir } from '../helpers/fsCleanup';
 import { ChatWizardWatcher } from '../../src/watcher/fileWatcher';
 import { WorkspaceScopeManager, ExtensionContextLike } from '../../src/watcher/workspaceScope';
 import { SessionIndex } from '../../src/index/sessionIndex';
@@ -254,7 +255,7 @@ suite('Live scope — Cline 4.x', () => {
         fs.mkdirSync(chatwizard, { recursive: true });
     });
 
-    teardown(() => { fs.rmSync(root, { recursive: true, force: true }); });
+    teardown(() => { removeTempDir(root); });
 
     test('indexes a session whose workspace_root is the open folder', async () => {
         const dir = writeCline4Session(path.join(root, 'cline', 'sessions'), '1795000000000_in', selling);
@@ -318,7 +319,7 @@ suite('Live scope — legacy Cline and Roo Code tasks', () => {
         fs.mkdirSync(chatwizard, { recursive: true });
     });
 
-    teardown(() => { fs.rmSync(root, { recursive: true, force: true }); });
+    teardown(() => { removeTempDir(root); });
 
     test('cline: task whose cwd is the open folder is indexed', async () => {
         const apiPath = writeLegacyTask(path.join(root, 'tasks'), 'task-in', selling);
@@ -357,7 +358,7 @@ suite('Live scope — Claude', () => {
         fs.mkdirSync(projects, { recursive: true });
     });
 
-    teardown(() => { fs.rmSync(root, { recursive: true, force: true }); });
+    teardown(() => { removeTempDir(root); });
 
     test('indexes a session whose project directory is selected', async () => {
         const file = writeClaudeSession(projects, 'c--repo-selling', 'sess-in', '/repo/selling');
@@ -387,7 +388,7 @@ suite('Live scope — Aider', () => {
     let root: string;
 
     setup(() => { root = tmpRoot('aider'); });
-    teardown(() => { fs.rmSync(root, { recursive: true, force: true }); });
+    teardown(() => { removeTempDir(root); });
 
     test('indexes a history file inside the open folder', async () => {
         const selling = path.join(root, 'selling');
@@ -430,7 +431,7 @@ suite('Live scope — Copilot agent-host', () => {
         fs.mkdirSync(chatwizard, { recursive: true });
     });
 
-    teardown(() => { fs.rmSync(root, { recursive: true, force: true }); });
+    teardown(() => { removeTempDir(root); });
 
     test('indexes an agent chat whose cwd is the open folder', () => {
         const dir = writeCopilotAgentSession(path.join(root, 'session-state'), 'agent-in', selling);

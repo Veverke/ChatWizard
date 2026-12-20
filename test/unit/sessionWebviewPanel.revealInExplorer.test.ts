@@ -107,7 +107,12 @@ suite('SessionWebviewPanel – Reveal in Explorer link', () => {
         const sandbox = sinon.createSandbox();
         const executed: Array<{ command: string; args: unknown[] }> = [];
         sandbox.stub(vscode.commands, 'executeCommand').callsFake(((command: string, ...args: unknown[]) => {
-            executed.push({ command, args });
+            // The live extension writes context keys (`setContext`) in the
+            // background through this same API; those are not command routing
+            // and must not be counted as the action under test.
+            if (command !== 'setContext') {
+                executed.push({ command, args });
+            }
             return Promise.resolve(undefined);
         }) as never);
 

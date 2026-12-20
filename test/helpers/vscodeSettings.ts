@@ -22,17 +22,29 @@
  *
  * Nothing here throws. A write is judged by the configuration the product sees,
  * not by the promise alone: `update()` resolves only after the main process
- * acknowledges the write, and a busy host can acknowledge a write it applied
- * long ago. A slow write is therefore read back with `inspect()` before it is
- * called lost, and only a write that never lands at all is reported as `false`
- * so the caller can retry in its `suiteTeardown` (see
+ * acknowledges the write, and a busy host can take tens of seconds to
+ * acknowledge a write it applied at once. The effective value is therefore
+ * polled with `inspect()` *while* the acknowledgement is pending — the product
+ * sees the new value as soon as it is applied, so a late acknowledgement must
+ * not count as a lost write. Only a write that never lands at all is reported
+ * as `false` so the caller can retry in its `suiteTeardown` (see
  * `newChatsSessionsView.test.ts`) instead of failing an unrelated hook.
  */
 
 import * as vscode from 'vscode';
 
-/** How long a settings write may take before it is treated as lost. */
-export const SETTING_UPDATE_TIMEOUT_MS = 5_000;
+/**
+ * How long a settings write may take to become effective before it is
+ * treated as lost.
+ *
+ * The budget has to absorb a busy test host. VS Code 1.151 routes user-settings
+ * writes through its shared-storage database, and the acknowledgement (and the
+ * configuration-change event the extension host needs) can take well over 5 s
+ * when the host is loaded — writes that *did* land were being declared lost and
+ * failed a suite's `suiteSetup`. 20 s covers the observed latencies with room to
+ * spare (the hook that installs these settings has a 120 s budget).
+ */
+export const SETTING_UPDATE_TIMEOUT_MS = 20_000;
 
 /** The configuration section every Chat Wizard setting lives under. */
 const SECTION = 'chatwizard';
@@ -103,29 +115,37 @@ export async function clearChatwizardSetting(
 }
 
 async function updateSetting(key: string, value: string | undefined, timeoutMs: number): Promise<boolean> {
+    const deadline = Date.now() + timeoutMs;
+
+    // `update()` only resolves once the main process *acknowledges* the write,
+    // and a busy host can take many seconds to acknowledge one it applied
+    // immediately. Poll the effective configuration at the same time: what the
+    // product sees is the only thing the tests depend on.
     const written = configuration()
         .update(key, value, vscode.ConfigurationTarget.Global)
         .then(
-            () => true,
+            () => 'acknowledged' as const,
             (error: unknown) => {
                 console.warn(`[vscodeSettings] "chatwizard.${key}" was rejected: ${String(error)}`);
-                return false;
+                return 'rejected' as const;
             },
         );
 
-    if (await raceWithTimeout(written, timeoutMs)) { return true; }
+    const outcome = await Promise.race([written, waitForApplied(key, value, deadline)]);
 
-    // `update()` only resolves once the write has been *acknowledged*, and a
-    // busy host can acknowledge it long after it has been applied — the run
-    // that prompted this helper timed out on writes that had landed. `inspect()`
-    // reads the configuration the product itself would see, so poll it before
-    // calling the write lost.
-    if (await isApplied(key, value, timeoutMs)) {
+    if (outcome === 'rejected') { return false; }
+
+    if (outcome === 'applied') {
+        // The write landed, the acknowledgement did not (yet). The product sees
+        // the new value, which is all the tests depend on.
         console.warn(
-            `[vscodeSettings] "chatwizard.${key}" was applied but not acknowledged within ${timeoutMs} ms`,
+            `[vscodeSettings] "chatwizard.${key}" was applied without an acknowledgement ` +
+            `(waited up to ${timeoutMs} ms)`,
         );
         return true;
     }
+
+    if (outcome === 'acknowledged') { return true; }
 
     console.warn(
         `[vscodeSettings] "chatwizard.${key}" was not applied within ${timeoutMs} ms — ` +
@@ -134,28 +154,26 @@ async function updateSetting(key: string, value: string | undefined, timeoutMs: 
     return false;
 }
 
+/** How a settings write ended: acknowledged, rejected, applied, or never seen. */
+type WriteOutcome = 'acknowledged' | 'rejected' | 'applied' | 'timeout';
+
 /** The Global value currently in effect — what a write is judged against. */
 function appliedValue(key: string): string | undefined {
     return configuration().inspect<string>(key)?.globalValue;
 }
 
-/** Polls the in-memory configuration until the write is visible. */
-async function isApplied(key: string, value: string | undefined, timeoutMs: number): Promise<boolean> {
-    const deadline = Date.now() + timeoutMs;
+/**
+ * Polls the in-memory configuration until the write is visible, resolving
+ * `'applied'` as soon as it is and `'timeout'` at `deadline`.
+ */
+async function waitForApplied(
+    key: string,
+    value: string | undefined,
+    deadline: number,
+): Promise<WriteOutcome> {
     while (Date.now() < deadline) {
-        if (appliedValue(key) === value) { return true; }
+        if (appliedValue(key) === value) { return 'applied'; }
         await new Promise<void>((resolve) => setTimeout(resolve, 100));
     }
-    return appliedValue(key) === value;
-}
-
-function raceWithTimeout(work: PromiseLike<boolean>, timeoutMs: number): Promise<boolean> {
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const timedOut = new Promise<boolean>((resolve) => {
-        timer = setTimeout(() => resolve(false), timeoutMs);
-    });
-
-    return Promise.race([work, timedOut]).finally(() => {
-        if (timer !== undefined) { clearTimeout(timer); }
-    });
+    return appliedValue(key) === value ? 'applied' : 'timeout';
 }

@@ -24,6 +24,8 @@ import * as os from 'os';
 import * as path from 'path';
 import BetterSqlite3 from 'better-sqlite3';
 
+import { removeTempDir } from '../helpers/fsCleanup';
+
 import { parseCopilotSession } from '../../src/parsers/copilot';
 import { parseClineV4Session } from '../../src/parsers/cline';
 import { parseAiderHistory } from '../../src/parsers/aider';
@@ -191,7 +193,7 @@ suite('Copilot chat — one artifact, every consumer', () => {
     });
 
     teardown(() => {
-        try { fs.rmSync(dir, { recursive: true, force: true }); } catch { /* ignore */ }
+        removeTempDir(dir);
     });
 
     test('the parser captures reasoning, a code edit, the command, the created file and the tool', () => {
@@ -309,7 +311,7 @@ suite('Copilot chat — exports keep the new chips (and stay sanitized)', () => 
     });
 
     teardown(() => {
-        try { fs.rmSync(dir, { recursive: true, force: true }); } catch { /* ignore */ }
+        removeTempDir(dir);
     });
 
     test('the Markdown export contains the command and file-edit chips', () => {
@@ -468,7 +470,7 @@ suite('Cline 4.x — the same pipeline, a different artifact', () => {
     });
 
     teardown(() => {
-        try { fs.rmSync(dir, { recursive: true, force: true }); } catch { /* ignore */ }
+        removeTempDir(dir);
     });
 
 
@@ -536,7 +538,7 @@ suite('LogService.ingestSession — the single ingest entry point', () => {
 
     teardown(() => {
         try { service.dispose(); } catch { /* ignore */ }
-        try { fs.rmSync(dir, { recursive: true, force: true }); } catch { /* ignore */ }
+        removeTempDir(dir);
     });
 
     test('a parsed session fills the Commands view without reading the artifact twice', () => {
@@ -610,7 +612,7 @@ suite('agent_events cutover — one-time rebuild (acceptance #8)', () => {
 
     setup(() => { dir = tmpDir('pipeline-cutover'); });
     teardown(() => {
-        try { fs.rmSync(dir, { recursive: true, force: true }); } catch { /* ignore */ }
+        removeTempDir(dir);
     });
 
     test('rows written in the pre-cutover id format are gone after the first open', () => {
@@ -678,7 +680,7 @@ suite('Payload caps — truncation is surfaced, never silent (D9)', () => {
 
     setup(() => { dir = tmpDir('pipeline-caps'); });
     teardown(() => {
-        try { fs.rmSync(dir, { recursive: true, force: true }); } catch { /* ignore */ }
+        removeTempDir(dir);
     });
 
     test('a 20 000-char tool payload is capped, flagged, and still parses cleanly', () => {
@@ -764,7 +766,7 @@ suite('Aider — prose-only transcript, same events (Phase D)', () => {
 
     setup(() => { dir = tmpDir('pipeline-aider'); });
     teardown(() => {
-        try { fs.rmSync(dir, { recursive: true, force: true }); } catch { /* ignore */ }
+        removeTempDir(dir);
     });
 
     /** A `.aider.chat.history.md` with the shapes Aider actually writes. */
@@ -960,7 +962,7 @@ suite('Per-message block budget (design §6.3)', () => {
             assert.ok(countTruncatedBlocks(session.messages) > 0, 'truncation is surfaced, not silent');
             assert.deepStrictEqual(session.parseErrors ?? [], [], 'truncation is not a parse error');
         } finally {
-            fs.rmSync(dir, { recursive: true, force: true });
+            removeTempDir(dir);
         }
     });
 });

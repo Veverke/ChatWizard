@@ -33,7 +33,7 @@ function setup(): void {
 }
 
 function teardown(): void {
-    try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch { /* ignore */ }
+    removeTempDir(tmpDir);
 }
 
 /**
@@ -302,7 +302,7 @@ suite('listSessionFiles', () => {
         try {
             const result = listSessionFiles(dir);
             assert.deepStrictEqual(result, []);
-        } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+        } finally { removeTempDir(dir); }
     });
 
     test('returns empty array when chatSessions directory is empty', () => {
@@ -311,7 +311,7 @@ suite('listSessionFiles', () => {
             fs.mkdirSync(path.join(dir, 'chatSessions'));
             const result = listSessionFiles(dir);
             assert.deepStrictEqual(result, []);
-        } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+        } finally { removeTempDir(dir); }
     });
 
     test('returns only .jsonl files as absolute paths', () => {
@@ -327,7 +327,7 @@ suite('listSessionFiles', () => {
             assert.strictEqual(result.length, 2);
             assert.ok(result.every(f => f.endsWith('.jsonl')));
             assert.ok(result.every(f => path.isAbsolute(f)));
-        } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+        } finally { removeTempDir(dir); }
     });
 
     test('returns full paths including chatSessions directory', () => {
@@ -339,7 +339,7 @@ suite('listSessionFiles', () => {
             const result = listSessionFiles(dir);
             assert.strictEqual(result.length, 1);
             assert.ok(result[0].includes('chatSessions'), `Expected 'chatSessions' in path, got: ${result[0]}`);
-        } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+        } finally { removeTempDir(dir); }
     });
 
     test('returns empty array when storageDir does not exist', () => {
@@ -362,7 +362,7 @@ suite('readWorkspaceJson', () => {
         try {
             const result = readWorkspaceJson(dir);
             assert.strictEqual(result, undefined);
-        } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+        } finally { removeTempDir(dir); }
     });
 
     test('returns undefined when workspace.json has no folder key', () => {
@@ -371,7 +371,7 @@ suite('readWorkspaceJson', () => {
             fs.writeFileSync(path.join(dir, 'workspace.json'), JSON.stringify({ other: 'data' }));
             const result = readWorkspaceJson(dir);
             assert.strictEqual(result, undefined);
-        } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+        } finally { removeTempDir(dir); }
     });
 
     test('returns undefined when workspace.json is malformed JSON', () => {
@@ -380,7 +380,7 @@ suite('readWorkspaceJson', () => {
             fs.writeFileSync(path.join(dir, 'workspace.json'), '{ invalid json }');
             const result = readWorkspaceJson(dir);
             assert.strictEqual(result, undefined);
-        } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+        } finally { removeTempDir(dir); }
     });
 
     test('decodes a file:// URI and returns the workspace path', () => {
@@ -391,7 +391,7 @@ suite('readWorkspaceJson', () => {
             const result = readWorkspaceJson(dir);
             assert.ok(result, 'expected a non-undefined result');
             assert.ok(result!.includes('myapp'), `Expected 'myapp' in path, got: ${result}`);
-        } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+        } finally { removeTempDir(dir); }
     });
 
     test('returns a string path (not a file:// URI)', () => {
@@ -401,7 +401,7 @@ suite('readWorkspaceJson', () => {
             fs.writeFileSync(path.join(dir, 'workspace.json'), JSON.stringify({ folder }));
             const result = readWorkspaceJson(dir);
             assert.ok(!result!.startsWith('file://'), `Result should not start with file://, got: ${result}`);
-        } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+        } finally { removeTempDir(dir); }
     });
 });
 // ------------------------------------------------------------------ //
@@ -414,7 +414,7 @@ suite('listSessionFilesAsync', () => {
         try {
             const result = await listSessionFilesAsync(dir);
             assert.deepStrictEqual(result, []);
-        } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+        } finally { removeTempDir(dir); }
     });
 
     test('returns only .jsonl files as absolute paths', async () => {
@@ -429,7 +429,7 @@ suite('listSessionFilesAsync', () => {
             assert.strictEqual(result.length, 2);
             assert.ok(result.every(f => f.endsWith('.jsonl')));
             assert.ok(result.every(f => path.isAbsolute(f)));
-        } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+        } finally { removeTempDir(dir); }
     });
 
     test('returns empty array when storageDir does not exist', async () => {

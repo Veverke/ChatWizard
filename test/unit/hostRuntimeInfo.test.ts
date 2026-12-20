@@ -10,6 +10,7 @@ import * as assert from 'assert';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
+import { removeTempDir } from '../helpers/fsCleanup';
 import {
     HOST_RUNTIME_FILENAME,
     hostRuntimeInfoPath,
@@ -27,7 +28,7 @@ suite('hostRuntimeInfo — extension host ABI record', () => {
     let dir: string;
 
     setup(() => { dir = tmpDir(); });
-    teardown(() => { fs.rmSync(dir, { recursive: true, force: true }); });
+    teardown(() => { removeTempDir(dir); });
 
     test('recordHostRuntimeInfo writes the file name the rebuild script reads', () => {
         const versions = {

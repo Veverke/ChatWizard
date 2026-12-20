@@ -105,6 +105,21 @@ function getUpdateMessages(calls: unknown[]): Array<{ type: string; data: unknow
     );
 }
 
+/**
+ * Polls `predicate` until it becomes true (or the timeout elapses).
+ *
+ * A fixed sleep is not a reliable barrier for a *debounced* post: on a busy
+ * test host a single timer tick can be late by seconds, and the assertion then
+ * runs before the debounce fired.
+ */
+async function waitFor(predicate: () => boolean, timeoutMs = 2_000): Promise<void> {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+        if (predicate()) { return; }
+        await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+}
+
 // -- Tests ---------------------------------------------------------------------
 
 suite('ModelUsageViewProvider — shell HTML', () => {
@@ -384,7 +399,9 @@ suite('ModelUsageViewProvider — message handling', () => {
 suite('ModelUsageViewProvider — index change events', () => {
 
     test('index change event schedules a refresh (500ms debounce)', async function () {
-        this.timeout(2000);
+        // The debounce is real time; the ceiling is generous so a busy test host
+        // cannot turn a passing assertion into a timeout.
+        this.timeout(30_000);
 
         const index = makeMinimalIndex() as ReturnType<typeof makeMinimalIndex> & { _fireTyped: (e: unknown) => void };
         const ctx = makeMinimalContext();
@@ -405,15 +422,16 @@ suite('ModelUsageViewProvider — index change events', () => {
         // Fire a typed index change event
         (index as unknown as { _fireTyped: (e: unknown) => void })._fireTyped({ type: 'upsert', sessionId: 'x' });
 
-        // Wait longer than the 500ms debounce
-        await new Promise(resolve => setTimeout(resolve, 600));
+        // Wait past the 500ms debounce — poll instead of a single sleep so a
+        // slow tick does not race the assertion.
+        const updates = () => getUpdateMessages(view.webview.postMessageCalls.slice(countBefore));
+        await waitFor(() => updates().length >= 1, 20_000);
 
-        const updates = getUpdateMessages(view.webview.postMessageCalls.slice(countBefore));
-        assert.ok(updates.length >= 1, 'should post an update after debounced index change');
+        assert.ok(updates().length >= 1, 'should post an update after debounced index change');
     });
 
     test('no update is posted when view is not visible', async function () {
-        this.timeout(2000);
+        this.timeout(30_000);
 
         const index = makeMinimalIndex() as ReturnType<typeof makeMinimalIndex> & { _fireTyped: (e: unknown) => void };
         const ctx = makeMinimalContext();

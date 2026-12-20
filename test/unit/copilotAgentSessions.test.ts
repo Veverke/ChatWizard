@@ -12,6 +12,7 @@ import * as assert from 'assert';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
+import { removeTempDir } from '../helpers/fsCleanup';
 import {
     discoverCopilotAgentSessionsAsync,
     getCopilotAgentHome,
@@ -192,7 +193,7 @@ suite('Copilot agent-host — discoverCopilotAgentSessionsAsync', () => {
     let root: string;
 
     setup(() => { root = tmpDir(); });
-    teardown(() => { fs.rmSync(root, { recursive: true, force: true }); });
+    teardown(() => { removeTempDir(root); });
 
     test('returns an empty list when the session-state root is missing', async () => {
         assert.deepStrictEqual(await discoverCopilotAgentSessionsAsync(path.join(root, 'nope')), []);
@@ -346,7 +347,7 @@ suite('Copilot agent-host — parseCopilotAgentSession', () => {
     let root: string;
 
     setup(() => { root = tmpDir(); });
-    teardown(() => { fs.rmSync(root, { recursive: true, force: true }); });
+    teardown(() => { removeTempDir(root); });
 
     test('maps workspace.yaml + events.jsonl into a Session', () => {
         const dir = writeSession(root, SESSION_ID, EVENTS);
@@ -1018,7 +1019,7 @@ suite('Copilot agent-host — chat renames', () => {
     let root: string;
 
     setup(() => { root = tmpDir(); });
-    teardown(() => { fs.rmSync(root, { recursive: true, force: true }); });
+    teardown(() => { removeTempDir(root); });
 
     test('readCopilotAgentWorkspaceMeta exposes name + user_named', () => {
         const dir = writeSession(root, SESSION_ID, EVENTS);
