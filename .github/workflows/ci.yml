@@ -13,6 +13,7 @@ jobs:
         vscode-version: [stable, insiders]
       fail-fast: false
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
     env:
       # Ensures both the native-module rebuild and the vscode-test runner use
       # the same VS Code version (stable or insiders) so the Electron ABI
@@ -69,11 +70,12 @@ jobs:
 
       - name: Run tests with coverage
         shell: bash
+        timeout-minutes: 50
         run: |
           if [ "$RUNNER_OS" == "Linux" ]; then
-            xvfb-run -a npm run test:coverage
+            xvfb-run -a node scripts/run-tests.mjs --timeout-minutes 40 -- npm run test:coverage
           else
-            npm run test:coverage
+            node scripts/run-tests.mjs --timeout-minutes 40 -- npm run test:coverage
           fi
 
       - name: Upload coverage to Codecov
@@ -93,11 +95,12 @@ jobs:
       # also the only way their timing budgets mean anything.
       - name: Perf hot paths (no coverage)
         shell: bash
+        timeout-minutes: 20
         run: |
           if [ "$RUNNER_OS" == "Linux" ]; then
-            xvfb-run -a npm run test:perf
+            xvfb-run -a node scripts/run-tests.mjs --timeout-minutes 15 -- npm run test:perf
           else
-            npm run test:perf
+            node scripts/run-tests.mjs --timeout-minutes 15 -- npm run test:perf
           fi
 
       - name: Smoke tests (MCP)
@@ -109,9 +112,10 @@ jobs:
 
       - name: Run integration tests
         shell: bash
+        timeout-minutes: 20
         run: |
           if [ "$RUNNER_OS" == "Linux" ]; then
-            xvfb-run -a npm run test:integration
+            xvfb-run -a node scripts/run-tests.mjs --timeout-minutes 15 -- npm run test:integration
           else
-            npm run test:integration
+            node scripts/run-tests.mjs --timeout-minutes 15 -- npm run test:integration
           fi

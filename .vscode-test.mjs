@@ -25,16 +25,34 @@ const testHome = join(process.cwd(), '.vscode-test', 'test-home');
 // default path ChatWizard (and the bundled Copilot extensions) resolve comes
 // back empty, while explicit paths — VS Code's own `--user-data-dir` and
 // `--extensions-dir` — stay exactly where they are.
-const testEnv = {
-    HOME: testHome,
-    USERPROFILE: testHome,
-    APPDATA: join(testHome, 'AppData', 'Roaming'),
-    LOCALAPPDATA: join(testHome, 'AppData', 'Local'),
-    XDG_DATA_HOME: join(testHome, '.local', 'share'),
-    XDG_CONFIG_HOME: join(testHome, '.config'),
-    COPILOT_HOME: join(testHome, '.copilot'),
-};
-for (const dir of Object.values(testEnv)) { mkdirSync(dir, { recursive: true }); }
+// ── macOS: no HOME redirect ──────────────────────────────────────────────────
+//
+// On macOS the test host is the real `Visual Studio Code.app` binary, and the
+// frameworks it links (Keychain, CFPreferences, LaunchServices) resolve against
+// NSHomeDirectory(), i.e. HOME. Pointing that at a scratch folder inside the
+// repo wedges the app during startup: on the 1.8.3 release run the macOS host
+// went silent right after `[AccountPolicyGate] apply: …`, spawned the extension
+// host, and then never sent it its init message — `vscode-test` waited 25 min
+// with no output until the job was cancelled (twice). GitHub's macOS runners
+// already start with an empty home, so the redirect buys nothing there, and the
+// local runs it was added for happen on Windows. Keep it for every other
+// platform.
+const hermeticHome = process.platform === 'darwin' ? undefined : testHome;
+
+const testEnv = hermeticHome ? {
+    HOME: hermeticHome,
+    USERPROFILE: hermeticHome,
+    APPDATA: join(hermeticHome, 'AppData', 'Roaming'),
+    LOCALAPPDATA: join(hermeticHome, 'AppData', 'Local'),
+    XDG_DATA_HOME: join(hermeticHome, '.local', 'share'),
+    XDG_CONFIG_HOME: join(hermeticHome, '.config'),
+    COPILOT_HOME: join(hermeticHome, '.copilot'),
+} : undefined;
+for (const dir of Object.values(testEnv ?? {})) { mkdirSync(dir, { recursive: true }); }
+
+// Spread into each test config only when the hermetic home is in use, so macOS
+// inherits the runner's own environment unchanged.
+const envEntry = testEnv ? { env: testEnv } : {};
 
 // ── Pristine extension state ─────────────────────────────────────────────────
 //
@@ -57,7 +75,7 @@ export default defineConfig({
         {
             label: 'e2e',
             version,
-            env: testEnv,
+            ...envEntry,
             files: ['out/test/e2e/*.test.js', 'out/test/e2e/mcp/**/*.test.js'],
             mocha: {
                 ui: 'tdd',
@@ -68,7 +86,7 @@ export default defineConfig({
         {
             label: 'unit',
             version,
-            env: testEnv,
+            ...envEntry,
             files: ['out/test/unit/*.test.js'],
             mocha: {
                 ui: 'tdd',

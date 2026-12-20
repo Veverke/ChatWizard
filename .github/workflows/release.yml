@@ -19,6 +19,7 @@ jobs:
   # ── Verify the pushed tag matches package.json version ───────────────────────
   verify-version:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v6
 
@@ -45,6 +46,7 @@ jobs:
   test-insiders:
     needs: verify-version
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     env:
       VSCODE_VERSION: insiders
     steps:
@@ -71,7 +73,8 @@ jobs:
         run: npm run rebuild:native
 
       - name: Run integration tests against VS Code Insiders
-        run: xvfb-run -a npm run test:integration
+        timeout-minutes: 20
+        run: xvfb-run -a node scripts/run-tests.mjs --timeout-minutes 15 -- npm run test:integration
 
   # ── Build one VSIX per platform on its matching OS ───────────────────────────
   build:
@@ -86,6 +89,7 @@ jobs:
           - target: darwin-arm64
             runs-on: macos-latest    # Apple Silicon (arm64) runner
     runs-on: ${{ matrix.runs-on }}
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v6
 
@@ -118,11 +122,12 @@ jobs:
 
       - name: Run tests
         shell: bash
+        timeout-minutes: 30
         run: |
           if [ "$RUNNER_OS" == "Linux" ]; then
-            xvfb-run -a npm test
+            xvfb-run -a node scripts/run-tests.mjs --timeout-minutes 20 -- npm test
           else
-            npm test
+            node scripts/run-tests.mjs --timeout-minutes 20 -- npm test
           fi
 
       - name: TypeScript typecheck (scripts)
@@ -137,11 +142,12 @@ jobs:
 
       - name: Run integration tests
         shell: bash
+        timeout-minutes: 20
         run: |
           if [ "$RUNNER_OS" == "Linux" ]; then
-            xvfb-run -a npm run test:integration
+            xvfb-run -a node scripts/run-tests.mjs --timeout-minutes 15 -- npm run test:integration
           else
-            npm run test:integration
+            node scripts/run-tests.mjs --timeout-minutes 15 -- npm run test:integration
           fi
 
       - name: Build VSIX (${{ matrix.target }})
@@ -157,6 +163,7 @@ jobs:
   publish:
     needs: build
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v6
 
