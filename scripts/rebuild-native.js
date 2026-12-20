@@ -17,6 +17,13 @@
  * "Could not find any Visual Studio installation to use", so we check up front
  * and print the exact remediation instead.
  *
+ * V8 API PATCH: better-sqlite3 12.x picks its V8 accessors by major version
+ * (`V8 >= 13` -> Object::GetPrototypeV2 / PropertyCallbackInfo::HolderV2).
+ * V8 15.6 (Electron 45+, i.e. current VS Code Insiders) dropped those `*V2`
+ * aliases again and kept only GetPrototype()/Holder(), so that branch no
+ * longer compiles. We add a `V8 >= 15` branch in front of both definitions
+ * before building (see patchBetterSqlite3V8Accessors).
+ *
  * PYTHON PREFLIGHT: node-gyp also needs a CPython 3 interpreter, and its own
  * discovery is narrow: --python / PYTHON / NODE_GYP_FORCE_PYTHON, then `py.exe`,
  * then `python3` / `python` on PATH, then
@@ -92,7 +99,8 @@ function main() {
     //    it so the forked @electron/rebuild → node-gyp child inherits it.
     ensurePythonForNodeGyp();
 
-    // 7. Patch MSVC headers, then rebuild
+    // 7. Patch third-party sources / MSVC headers, then rebuild
+    patchBetterSqlite3V8Accessors();
     patchElectronHeadersForMSVC(targetVersion);
     const cmd = `npx @electron/rebuild --version ${targetVersion} -m "${REPO_ROOT}" -o better-sqlite3`;
     console.log(`[rebuild-native] Building for Electron ${targetVersion}...`);
@@ -322,6 +330,82 @@ function patchElectronHeadersForMSVC(version) {
     lines.splice(idx || 5, 0, patch);
     fs.writeFileSync(heapHPath, lines.join('\n'), 'utf8');
     console.log(`[rebuild-native] Patched ${heapHPath}`);
+}
+
+/**
+ * better-sqlite3 12.x selects its V8 accessors by version:
+ *
+ *   V8 >= 13  `Object::GetPrototypeV2()`  / `PropertyCallbackInfo::HolderV2()`
+ *   V8 <  13  `Object::GetPrototype()`    / `PropertyCallbackInfo::This()`
+ *
+ * The `*V2` spellings were aliases added while `GetPrototype()` was deprecated
+ * and `Holder()` was restored. V8 15.6 (Electron 45, what VS Code Insiders
+ * ships) dropped the aliases, so the `V8_MAJOR_VERSION >= 13` branch stops
+ * compiling — V8 15.0 (Electron 43, i.e. current stable) still has both, which
+ * is why stable kept working:
+ *
+ *   error: 'class v8::Object' has no member named 'GetPrototypeV2';
+ *          did you mean 'GetPrototype'?
+ *   error: 'const class v8::PropertyCallbackInfo<v8::Value>' has no member
+ *          named 'HolderV2'; did you mean 'Holder'?
+ *
+ * Add a `V8 >= 15` branch in front of both definitions. It is nested inside the
+ * existing #if/#else, so older V8 lines keep whatever spelling their headers
+ * declare, and the patch is idempotent (a no-op once applied, and on
+ * better-sqlite3 versions whose macros no longer mention `*V2`).
+ *
+ * The macos/linux/windows builds all compile from `node_modules/better-sqlite3`
+ * sources, which `npm ci` restores pristine — hence patching here rather than
+ * in a `patches/` directory.
+ */
+function patchBetterSqlite3V8Accessors() {
+    const macrosCpp = path.join(REPO_ROOT, 'node_modules', 'better-sqlite3', 'src', 'util', 'macros.cpp');
+    const patches = [
+        {
+            current: '#define GET_PROTOTYPE(obj) ((obj)->GetPrototypeV2())',
+            patched: [
+                '#if defined(V8_MAJOR_VERSION) && V8_MAJOR_VERSION >= 15',
+                '#define GET_PROTOTYPE(obj) ((obj)->GetPrototype())',
+                '#else',
+                '#define GET_PROTOTYPE(obj) ((obj)->GetPrototypeV2())',
+                '#endif',
+            ].join('\n'),
+        },
+        {
+            current: '#define PROPERTY_HOLDER(info) (info).HolderV2()',
+            patched: [
+                '#if defined(V8_MAJOR_VERSION) && V8_MAJOR_VERSION >= 15',
+                '#define PROPERTY_HOLDER(info) (info).Holder()',
+                '#else',
+                '#define PROPERTY_HOLDER(info) (info).HolderV2()',
+                '#endif',
+            ].join('\n'),
+        },
+    ];
+
+    let content;
+    try {
+        content = fs.readFileSync(macrosCpp, 'utf8');
+    } catch {
+        return; // better-sqlite3 not installed (or a layout without V8 macros)
+    }
+
+    let changed = false;
+    for (const { current, patched } of patches) {
+        if (content.includes(patched)) { continue; } // already patched
+        if (!content.includes(current)) { continue; } // upstream fixed it differently
+        content = content.replace(current, patched);
+        changed = true;
+    }
+    if (!changed) { return; }
+
+    try {
+        fs.writeFileSync(macrosCpp, content, 'utf8');
+        console.log(`[rebuild-native] Patched ${macrosCpp} for the V8 15 API ` +
+            '(GetPrototype()/Holder() replaced the *V2 aliases in Electron 45+)');
+    } catch (err) {
+        console.warn(`[rebuild-native] Could not patch ${macrosCpp}: ${err && err.message}`);
+    }
 }
 
 function vswhere(args) {
@@ -594,4 +678,11 @@ function ensureVisualStudioEnv() {
         (sdkVersion ? `, Windows SDK ${sdkVersion}` : ''));
 }
 
-main();
+if (require.main === module) {
+    main();
+}
+
+/**
+ * Importable for tests/tooling; `npm run rebuild:native` still executes `main`.
+ */
+module.exports = { patchBetterSqlite3V8Accessors, patchElectronHeadersForMSVC, isAlreadyBuiltFor };
