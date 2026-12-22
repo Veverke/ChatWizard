@@ -60,6 +60,10 @@ const EXCLUDED_FILES = new Set([
     'fileAnchorResolver.ts',
     'promptLibraryPanel.ts',
     'semanticSearchPanel.ts',
+    // The update notifier's vscode half: a Marketplace HTTPS round-trip plus the
+    // `workbench.extensions.*`/notification commands. The decision table it feeds
+    // (`extensionUpdateNotifier.ts`) is fully unit-tested instead.
+    'marketplaceUpdateHost.ts',
     'semanticWiring.test.ts',
     'semanticIndexer.test.ts',
     // The hot-path perf phases are skipped by `npm run test:coverage` on purpose

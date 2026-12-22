@@ -108,6 +108,7 @@ export default defineConfig({
             '**/parsers/copilot.ts',
             '**/parsers/antigravity.ts',
             '**/readers/copilotWorkspace.ts',
+            '**/update/marketplaceUpdateHost.ts',
         ],
     },
 });

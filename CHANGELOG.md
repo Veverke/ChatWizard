@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+### Updates — an installed Chat Wizard can now update itself, including a VSIX install
+
+- **What the user saw.** A build installed from a VSIX never moved on by itself. VS Code installs a VSIX with `installGivenVersion`, records it as a **pinned** extension, and `shouldAutoUpdateExtension()` refuses to update a pinned extension — so the per-extension **Auto Update** switch starts off and `extensions.autoUpdate: true` does not override it (issue #147). No extension API can flip that switch, so the old notification could only *offer* the Marketplace page, and a user who dismissed it was asked again the next day.
+- **What it does now.** The daily check is a real update path (`src/update/extensionUpdateNotifier.ts`, wired by `src/update/marketplaceUpdateHost.ts`): **Update Now** installs the published build in place through `workbench.extensions.installExtension` and then offers **Reload Window** — pinned or not — with a Marketplace fallback when the install fails; **Skip This Version** stops the prompt for that version (a newer one is still announced), and dismissing the toast is not a skip. **Chat Wizard: Check for Updates** runs the same check on demand, ignoring both the 24-hour interval and the new `chatwizard.updateCheck.enabled` setting (default `true`, which silences only the automatic check). It is still one Marketplace query a day, still sends only the extension id, and still records the attempt before the request so an offline machine is not retried on every activation.
+- **Covered by `test/unit/extensionUpdateNotifier.test.ts`** (19 cases: the interval and the pre-request stamp, a silent automatic failure versus a manual warning, the three buttons, install-then-reload, a failed install degrading to the Marketplace, a state store that refuses to write, skipped versions, manual overrides, and the up-to-date answers).
+
 ### Sessions — a chat used minutes ago sorts first in its date group (issue #112)
 
 - **What the user saw.** A chat that was just used did not come first in its date group. It sat where an old stamp put it — often a whole bucket too low, so a conversation continued this morning was filed under **Last Month** — and the group's own order no longer matched the clock.

@@ -176,7 +176,7 @@ Every source participates in search, the Prompt Library, Code Blocks, analytics,
 ## Install
 
 1. **VS Code Marketplace** — search for **ChatWizard** in the Extensions view and click *Install* (or install from [Open VSX](https://open-vsx.org/extension/Veverke/chatwizard) in VSCodium / Cursor / Windsurf).
-2. **From a VSIX** — *Extensions: Install from VSIX…* from the Command Palette.
+2. **From a VSIX** — *Extensions: Install from VSIX…* from the Command Palette. A VSIX install is *pinned*, so VS Code's Auto Update stays off for it; **Chat Wizard: Check for Updates** (or the daily prompt) installs the next version in place.
 3. Open the **Chat Wizard** icon in the Activity Bar. Sessions are indexed automatically on startup (`onStartupFinished`).
 
 **Requirements:** VS Code **1.85+** and at least one supported AI tool installed. No account, no API key, no extra setup.
@@ -218,7 +218,8 @@ Every source participates in search, the Prompt Library, Code Blocks, analytics,
 - **Local by default.** All indexing, searching and analytics run on your machine. Nothing is uploaded, and there is no account or telemetry service.
 - **Read-only toward your tools.** Chat Wizard only reads the session files your AI tools write — it never edits them. It keeps its own sidecar metadata, SQLite cache and archive under its global storage folder (or `chatwizard.sharedCacheDir` if you want to share them across IDEs).
 - **Live updates.** File watchers pick up new and changed sessions (including in-progress chats) and refresh the views.
-- **The only network access** is opt-in or one-off: the semantic model download (once, verified), optional cloud sync to *your* GitHub Gist, the local MCP/REST servers (bound to `127.0.0.1`), and a daily Marketplace update check.
+- **The only network access** is opt-in or one-off: the semantic model download (once, verified), optional cloud sync to *your* GitHub Gist, the local MCP/REST servers (bound to `127.0.0.1`), and a daily Marketplace update check (extension id only — no version data, no usage information).
+- **Updates reach you even from a VSIX.** VS Code keeps its own *Auto Update* switched off for an extension installed from a VSIX (the install is recorded as a pinned version), and no extension can turn it back on. Chat Wizard therefore checks the Marketplace itself once a day and offers **Update Now**, which installs the published build in place — or run **Chat Wizard: Check for Updates** at any time. `chatwizard.updateCheck.enabled: false` silences the automatic check.
 - **MCP & REST are hardened.** Bearer-token auth, bound to loopback, read-only endpoints, token stored in VS Code secret storage and never logged.
 
 ---

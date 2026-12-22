@@ -933,6 +933,12 @@
         "title": "Show Agent Log Stats",
         "category": "Chat Wizard",
         "icon": "$(graph)"
+      },
+      {
+        "command": "chatwizard.checkForUpdates",
+        "title": "Check for Updates",
+        "category": "Chat Wizard",
+        "icon": "$(cloud-download)"
       }
     ],
     "menus": {
@@ -1915,6 +1921,11 @@
             "type": "boolean",
             "default": true,
             "description": "When true (default), the KB performs a 2nd LLM pass over all raw category labels to merge variants, deduplicate, and subsume narrow categories into broader ones before building the final top-level grouping."
+          },
+          "chatwizard.updateCheck.enabled": {
+            "type": "boolean",
+            "default": true,
+            "description": "Check the VS Code Marketplace once a day for a newer Chat Wizard and offer to install it. VS Code keeps its own Auto Update switched off for an extension installed from a VSIX (the version is pinned), so this check is what keeps such installs current. Set to false to silence the automatic check; the 'Chat Wizard: Check for Updates' command still checks when you run it. The check sends only the extension id — no version data, no usage information."
           }
         }
       },

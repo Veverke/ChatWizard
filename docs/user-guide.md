@@ -1577,6 +1577,14 @@ The Commands panel has no separate enable flag: it reuses the source toggles abo
 | `chatwizard.tooltipLabelColor` | `""` | Label colour in session hover tooltips (blank = theme default) |
 | `chatwizard.didYouKnowInterval` | `900` | Seconds between 🐿️ nudges (`0` = disabled) |
 
+### Updates
+
+VS Code switches its own **Auto Update** off for an extension installed from a VSIX: a VSIX install is recorded as a *pinned* version, so no newer build is fetched, whatever `extensions.autoUpdate` says — and no extension API can turn that back on. Chat Wizard therefore checks the VS Code Marketplace itself — at most once a day, when a window activates — and when a newer version exists offers **Update Now** (installs the published build in place, then offers a reload), **Skip This Version** (stops asking about that version; a newer one is still announced) and **Open Marketplace**. The check sends only the extension id — no version data, no usage information — and every decision is logged in the **Chat Wizard** output channel.
+
+| Setting | Default | Description |
+|---------|---------|-------------|
+| `chatwizard.updateCheck.enabled` | `true` | Daily Marketplace check and update prompt (`false` = only **Chat Wizard: Check for Updates** checks) |
+
 ---
 
 
@@ -1596,7 +1604,7 @@ Each of the seven category commands opens a QuickPick with these actions:
 | **Chat Wizard: Session…** | Set Session Status… · Filter by Status… · Add/Remove Bookmark… · Add/Remove/Clear Tags · Tag Active Session · Regenerate Title · Regenerate All Titles · Regenerate Summary · Pin/Unpin · Group Sessions… · Inject as Context… · Reveal in Explorer · Add Annotation… · Generate Digest · Combine Chats (current view)… |
 | **Chat Wizard: Export…** | Export All Sessions… · Export Selected Sessions… · Export Folder to Markdown… · Export Session Excerpt… · Export Session to Markdown · Export Selected from Tree… · Export to Obsidian · Export to Notion · Forget Notion API Key |
 | **Chat Wizard: Folder & Archive…** | Create Folder · Create Subfolder · Rename Folder · Delete Folder · Move Session to Folder… · Archive Session · Delete Archived Session · Show Archive Statistics |
-| **Chat Wizard: Settings…** | Manage Watched Workspaces · Rescan Sessions · Start MCP Server · Stop MCP Server · Copy MCP Config to Clipboard · Rotate MCP Token · Set Up Global Copilot Instructions · Connect GitHub Copilot · Show File Session History |
+| **Chat Wizard: Settings…** | Manage Watched Workspaces · Rescan Sessions · Start MCP Server · Stop MCP Server · Copy MCP Config to Clipboard · Rotate MCP Token · Set Up Global Copilot Instructions · Connect GitHub Copilot · Show File Session History · Check for Updates |
 
 ### Standalone palette commands
 
@@ -1623,6 +1631,7 @@ Each of the seven category commands opens a QuickPick with these actions:
 | **Chat Wizard: Show Failures Only** | Toggle failed commands / tool calls / errors |
 | **Chat Wizard: Clear Agent Log Filters** | Reset all Commands filters |
 | **Chat Wizard: Show Agent Log Stats** | Markdown report with totals, success rate and per-agent/per-session breakdowns |
+| **Chat Wizard: Check for Updates** | Check the Marketplace now (ignores the daily interval) and install a newer version in place |
 
 ### Context-menu and toolbar actions
 
