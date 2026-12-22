@@ -4,7 +4,7 @@ import * as vscode from 'vscode';
 import { SessionIndex } from '../index/sessionIndex';
 import { SessionSummary, SessionSource } from '../types/index';
 import { FullTextSearchEngine } from './fullTextEngine';
-import { SearchResult, SearchFilter, SearchResponse } from './types';
+import { SearchResult, SearchFilter, SearchResponse, SearchIndexStatus } from './types';
 import { friendlySourceName, sourceCodiconId } from '../ui/sourceUi';
 
 export interface SearchResultItem extends vscode.QuickPickItem {
@@ -25,6 +25,16 @@ export interface SearchPanelOptions {
      * box reports the query plus the distinct IDs of the sessions it matched.
      */
     onApplyFilter?: (query: string, matchedSessionIds: string[]) => void;
+    /**
+     * Current readiness of the keyword index.
+     *
+     * Supplied by the extension host, which is the only place that knows how many
+     * sessions exist versus how many are already indexed. Without it a search over
+     * a half-built index is indistinguishable from a search that genuinely has no
+     * matches, which is exactly how "search sometimes returns nothing for a minute
+     * after startup" felt.
+     */
+    getIndexStatus?: () => SearchIndexStatus;
 }
 
 // ---------------------------------------------------------------------------
@@ -101,6 +111,89 @@ export function collectMatchedSessionIds(response: SearchResponse): string[] {
 }
 
 // ---------------------------------------------------------------------------
+// Index-readiness notices (exported for unit/e2e tests)
+// ---------------------------------------------------------------------------
+
+/** Query length kept in a notice row so a pasted log line stays readable. */
+const NOTICE_QUERY_MAX = 60;
+
+/** True while the index is still being built, or provably holds fewer sessions than the view knows about. */
+export function isSearchIndexIncomplete(status: SearchIndexStatus): boolean {
+    return status.isIndexing || status.indexedSessions < status.totalSessions;
+}
+
+/** A non-selectable QuickPick row that explains the state of the index. */
+function noticeRow(label: string, description?: string, detail?: string): SearchResultItem {
+    return {
+        label,
+        description,
+        detail,
+        result: undefined as unknown as SearchResult,
+        summary: undefined as unknown as SessionSummary,
+        alwaysShow: true,
+    };
+}
+
+/**
+ * Rows that explain the state of the index around a result list.
+ *
+ * Returned rows are meant to be placed **above** the result rows. They exist
+ * because the keyword index is populated progressively (cache restore → watcher
+ * batch → archive batch): a query typed while sessions are still arriving must
+ * not look identical to a query that genuinely has no matches.
+ *
+ * - nothing indexed yet → spinner "Building the search index…"
+ * - no matches, still loading → spinner "No matches yet — the index is still loading"
+ * - no matches, index complete → "No matches for …" with a hint
+ * - matches, still loading → spinner "Index still loading — more matches may appear"
+ */
+export function buildSearchNotices(
+    response: SearchResponse,
+    query: string,
+    status?: SearchIndexStatus,
+): SearchResultItem[] {
+    const rows: SearchResultItem[] = [];
+    const incomplete = status !== undefined && isSearchIndexIncomplete(status);
+    const progress = status === undefined || status.totalSessions === 0
+        ? undefined
+        : `${status.indexedSessions} of ${status.totalSessions} session${status.totalSessions === 1 ? '' : 's'} indexed`;
+    const hasMatches = response.totalCount > 0;
+    const trimmed = query.trim();
+    const shownQuery = trimmed.length > NOTICE_QUERY_MAX
+        ? `${trimmed.slice(0, NOTICE_QUERY_MAX - 1)}…`
+        : trimmed;
+
+    if (status !== undefined && status.indexedSessions === 0 && incomplete) {
+        rows.push(noticeRow(
+            '$(loading~spin) Building the search index…',
+            progress,
+            'Chats become searchable as they are indexed — results refresh automatically.',
+        ));
+    } else if (!hasMatches && incomplete) {
+        rows.push(noticeRow(
+            '$(loading~spin) No matches yet — the search index is still loading',
+            progress,
+            'Chats indexed after this search appear automatically while the panel is open.',
+        ));
+    } else if (!hasMatches && shownQuery.length > 0) {
+        rows.push(noticeRow(
+            `$(search) No matches for “${shownQuery}”`,
+            status !== undefined ? `${status.indexedSessions} session${status.indexedSessions === 1 ? '' : 's'} searched` : undefined,
+            'Try fewer or shorter words, or prefix the query with / for a regex.',
+        ));
+    }
+
+    if (hasMatches && incomplete) {
+        rows.push(noticeRow(
+            '$(loading~spin) Index still loading — more matches may appear',
+            progress,
+        ));
+    }
+
+    return rows;
+}
+
+// ---------------------------------------------------------------------------
 // Source filter button
 // ---------------------------------------------------------------------------
 
@@ -157,6 +250,9 @@ export class SearchPanel {
      * behaviour: results are clickable and open the matched session. With it, the
      * panel runs in **filter mode** — a read-only preview plus a ✓ OK button that
      * hands the query and its matching session IDs back to the caller.
+     *
+     * When `options.getIndexStatus` is supplied the panel also explains a partial
+     * index (spinner rows, live refresh) instead of showing an empty list.
      */
     static show(
         context: vscode.ExtensionContext,
@@ -221,6 +317,41 @@ export class SearchPanel {
         quickPick.buttons = buildButtons();
 
         let debounceTimer: ReturnType<typeof setTimeout> | undefined;
+        let indexRefreshTimer: ReturnType<typeof setInterval> | undefined;
+
+        /**
+         * Stop re-running the query when the index finishes loading (or the panel
+         * closes). Safe to call at any time.
+         */
+        function stopIndexRefresh(): void {
+            if (indexRefreshTimer !== undefined) {
+                clearInterval(indexRefreshTimer);
+                indexRefreshTimer = undefined;
+            }
+        }
+
+        /**
+         * While the index is still being built, re-run the current query so matches
+         * appear without the user retyping. Sessions arrive progressively (cache
+         * restore → watcher batch → archive batch), and "it works if I search
+         * again later" is exactly what this removes.
+         */
+        function keepRefreshingWhileIndexing(): void {
+            const status = options.getIndexStatus?.();
+            if (status === undefined || !isSearchIndexIncomplete(status)) {
+                stopIndexRefresh();
+                return;
+            }
+            if (indexRefreshTimer !== undefined) { return; }
+            indexRefreshTimer = setInterval(() => {
+                const current = options.getIndexStatus?.();
+                if (current === undefined || !isSearchIndexIncomplete(current)) {
+                    stopIndexRefresh();
+                    return;
+                }
+                if (quickPick.value) { runSearch(quickPick.value); }
+            }, 1_500);
+        }
 
         function runSearch(value: string): void {
             const isRegex = value.startsWith('/');
@@ -229,6 +360,7 @@ export class SearchPanel {
             if (!text) {
                 lastMatchedSessionIds = [];
                 quickPick.items = [];
+                stopIndexRefresh();
                 return;
             }
 
@@ -238,6 +370,8 @@ export class SearchPanel {
             }
             filter.searchPrompts = msgTypeFilter !== 'responses';
             filter.searchResponses = msgTypeFilter !== 'prompts';
+
+            const status = options.getIndexStatus?.();
 
             let response: SearchResponse;
             try {
@@ -249,7 +383,13 @@ export class SearchPanel {
             }
 
             lastMatchedSessionIds = collectMatchedSessionIds(response);
-            quickPick.items = buildSearchItems(response, summaryMap);
+            // Readiness notices first: a spinner row while the index is still
+            // filling up keeps "not ready yet" distinguishable from "no matches".
+            quickPick.items = [
+                ...buildSearchNotices(response, text, status),
+                ...buildSearchItems(response, summaryMap),
+            ];
+            keepRefreshingWhileIndexing();
         }
 
         quickPick.onDidChangeValue((value) => {
@@ -307,6 +447,7 @@ export class SearchPanel {
 
         quickPick.onDidHide(() => {
             if (debounceTimer !== undefined) { clearTimeout(debounceTimer); }
+            stopIndexRefresh();
             quickPick.dispose();
         });
 
@@ -332,8 +473,9 @@ export class SearchPanel {
         index: SessionIndex,
         engine: FullTextSearchEngine,
         onApplyFilter: (query: string, matchedSessionIds: string[]) => void,
-        initialValue?: string
+        initialValue?: string,
+        getIndexStatus?: () => SearchIndexStatus,
     ): void {
-        SearchPanel.show(context, index, engine, { initialValue, onApplyFilter });
+        SearchPanel.show(context, index, engine, { initialValue, onApplyFilter, getIndexStatus });
     }
 }

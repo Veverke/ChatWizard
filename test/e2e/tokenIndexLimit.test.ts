@@ -1,11 +1,11 @@
-﻿// test/suite/tokenIndexLimit.test.ts
+﻿// test/e2e/tokenIndexLimit.test.ts
 // S11: No limit on inverted index token count
 
 import * as assert from 'assert';
 import { FullTextSearchEngine } from '../../src/search/fullTextEngine';
 import { Session, Message } from '../../src/types/index';
 
-// â”€â”€ Fixture helpers â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+// -- Fixture helpers ---------------------------------------------------------
 
 let _id = 0;
 
@@ -26,9 +26,9 @@ function session(id: string, content: string): Session {
     };
 }
 
-// â”€â”€ Tests â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+// -- Tests -------------------------------------------------------------------
 
-suite('S11 â€” Token Index Limit', () => {
+suite('S11 - Token Index Limit', () => {
 
     // 1. Max token length: tokens > 50 chars must not appear in the index or hapax store.
     test('tokens longer than 50 chars are discarded', () => {
@@ -57,8 +57,8 @@ suite('S11 â€” Token Index Limit', () => {
         assert.strictEqual(stats.indexedTokenCount, 3, '"start", the 50-char token, and "end"');
     });
 
-    // 3. Single-session tokens go to hapax and are NOT searchable.
-    test('single-session tokens are in hapax and not returned by search', () => {
+    // 3. Single-session tokens live in hapax but are still searchable.
+    test('single-session tokens are in hapax and remain searchable', () => {
         const engine = new FullTextSearchEngine();
         engine.index(session('s-hapax', 'uniqueXYZ specialterm'));
 
@@ -66,12 +66,17 @@ suite('S11 â€” Token Index Limit', () => {
         assert.strictEqual(stats.indexedTokenCount, 0, 'nothing promoted yet');
         assert.strictEqual(stats.hapaxTokenCount, 2);
 
-        // Search must return empty â€” hapax tokens are intentionally unsearchable.
-        assert.strictEqual(engine.search({ text: 'uniqueXYZ' }).results.length, 0);
+        // Regression: the hapax store is a separate bucket, not a dead end.
+        // Skipping it made every unique term - a PR number, an error id, a URL
+        // slug - invisible to search until a second session happened to mention
+        // it, which is the "search finds nothing, then works again later" report.
+        const response = engine.search({ text: 'uniqueXYZ' });
+        assert.strictEqual(response.results.length, 1, 'a token in exactly one session must be findable');
+        assert.strictEqual(response.results[0].sessionId, 's-hapax');
     });
 
-    // 4. Tokens in â‰¥2 sessions are promoted to main index and ARE searchable.
-    test('tokens in â‰¥2 sessions are promoted and searchable', () => {
+    // 4. Tokens in 2+ sessions are promoted to main index and ARE searchable.
+    test('tokens in 2+ sessions are promoted and searchable', () => {
         const engine = new FullTextSearchEngine();
         engine.index(session('s-promo-1', 'sharedterm context'));
         engine.index(session('s-promo-2', 'sharedterm other'));
@@ -81,12 +86,15 @@ suite('S11 â€” Token Index Limit', () => {
         assert.strictEqual(engine.search({ text: 'sharedterm' }).results.length, 2);
     });
 
-    // 5. Hapax token is promoted when a second session is indexed.
-    test('hapax token is promoted when second session indexes it', () => {
+    // 5. A hapax token stays findable before and after promotion.
+    test('hapax token is searchable before and after promotion', () => {
         const engine = new FullTextSearchEngine();
         engine.index(session('s-p1', 'rareword alpha'));
 
-        assert.strictEqual(engine.search({ text: 'rareword' }).results.length, 0, 'not yet promoted');
+        assert.strictEqual(
+            engine.search({ text: 'rareword' }).results.length, 1,
+            'found while still in the hapax store',
+        );
 
         engine.index(session('s-p2', 'rareword beta'));
 
@@ -155,4 +163,3 @@ suite('S11 â€” Token Index Limit', () => {
         assert.strictEqual(engine.size, 0);
     });
 });
-

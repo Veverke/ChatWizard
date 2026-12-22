@@ -139,12 +139,16 @@ suite('Full-Text Search', function () {
         const binaryResults = engine.search({ text: 'binary' });
         const flexboxResults = engine.search({ text: 'flexbox' });
 
-        // These terms might still be below MIN_DOC_FREQ if they only appear in one session.
-        // If they are hapax legomena the engine returns 0 — that's expected behaviour,
-        // not a bug. We fall back to verifying the search completes without error and
-        // returns a valid SearchResponse structure.
-        assert.ok(Array.isArray(binaryResults.results), 'binary search should return a results array');
-        assert.ok(Array.isArray(flexboxResults.results), 'flexbox search should return a results array');
+        // Each term appears in exactly one session (hapax). The hapax store is
+        // searched, so rare/unique terms must be findable — this used to return 0.
+        assert.ok(
+            binaryResults.results.some(r => r.sessionId === claudeBS.id),
+            'binary must be found in the Claude session',
+        );
+        assert.ok(
+            flexboxResults.results.some(r => r.sessionId === copilotCSS.id),
+            'flexbox must be found in the Copilot CSS session',
+        );
     });
 
     // ── Test 25c: Regex search ────────────────────────────────────────────

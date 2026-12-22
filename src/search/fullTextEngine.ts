@@ -126,7 +126,7 @@ export function tokenizeQuery(query: string): string[] {
 export interface IndexStats {
     /** Unique tokens in the main inverted index (docFreq ≥ MIN_DOC_FREQ). */
     indexedTokenCount: number;
-    /** Tokens seen in exactly 1 session — held in hapax store, not searchable via index. */
+    /** Tokens seen in exactly 1 session — held in the hapax store, searched separately. */
     hapaxTokenCount: number;
     /** indexedTokenCount + hapaxTokenCount. */
     totalTokenCount: number;
@@ -157,7 +157,13 @@ export class FullTextSearchEngine {
 
     /**
      * Single-session tokens not yet promoted to the main index (hapax legomena).
-     * These are excluded from search results to keep the main index bounded.
+     *
+     * They keep their own postings map instead of joining the main index, but they
+     * are still searchable: a token that appears in exactly one session is usually
+     * the *most* distinctive thing a user searches for — a PR number (`148`), an
+     * error id, a URL slug, the name of a feature. `_searchByTokens` consults this
+     * store, so a rare term is findable from the very first session it appears in
+     * instead of only after a second session happens to mention it.
      */
     private readonly hapaxStore = new Map<string, { sessionId: string; postings: Set<string> }>();
 
@@ -394,15 +400,20 @@ export class FullTextSearchEngine {
         let candidateSet: Set<string> | undefined;
 
         for (const token of queryTokens) {
-            // Try exact token first; fall back to de-pluralized form (e.g. "BDDs" → "BDD").
-            let postings = this.invertedIndex.get(token);
+            // A query token's postings live in the main inverted index once it
+            // appears in ≥ 2 sessions, and in the hapax store while it appears in
+            // exactly one. Consult both: skipping the hapax store made every
+            // unique term (a PR number, an error id, a URL slug) unfindable even
+            // though its postings were right there.
+            let postings = this._postingsFor(token);
             if ((postings === undefined || postings.size === 0) && token.length >= 4 && token.endsWith('s')) {
+                // De-pluralized fallback (e.g. "BDDs" → "BDD").
                 const stem = token.slice(0, -1);
-                if (stem.length >= 3) { postings = this.invertedIndex.get(stem); }
+                if (stem.length >= 3) { postings = this._postingsFor(stem); }
             }
             if (postings === undefined || postings.size === 0) {
-                // Token is absent from the main index (hapax, or a boundary fragment of a
-                // longer word — e.g. querying "he thing" where the text contains "the thing").
+                // Token is absent everywhere (a boundary fragment of a longer word —
+                // e.g. querying "he thing" where the text contains "the thing").
                 // Skip it: remaining tokens still narrow the candidate set, and findFirstMatch
                 // below performs the definitive substring verification.
                 continue;
@@ -555,6 +566,17 @@ export class FullTextSearchEngine {
                 });
             }
         }
+    }
+
+    /**
+     * Set of postings (`sessionId:messageIndex`) for one token, wherever the token
+     * currently lives: the main inverted index (docFreq ≥ MIN_DOC_FREQ) or the
+     * hapax store (docFreq = 1).
+     */
+    private _postingsFor(token: string): Set<string> | undefined {
+        const indexed = this.invertedIndex.get(token);
+        if (indexed !== undefined && indexed.size > 0) { return indexed; }
+        return this.hapaxStore.get(token)?.postings;
     }
 
     private _removeFromInvertedIndex(sessionId: string): void {
