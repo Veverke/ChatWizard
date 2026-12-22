@@ -59,6 +59,8 @@ import { TelemetryRecorder } from './telemetry/telemetryRecorder';
 import { registerManageWorkspacesCommand } from './commands/manageWorkspaces';
 import { registerPaletteCommands } from './commands/paletteCommands';
 import { registerSessionLifecycleCommands } from './commands/sessionLifecycleCommands';
+import { openOriginalChat } from './commands/openOriginalChat';
+import type { OriginalChatRef } from './commands/openOriginalChat';
 import { buildSortMenuItems, DEFAULT_SORT, formatSortCriterion } from './commands/sortMenuData';
 import { SemanticIndexer, defaultVsCodeApi, SEMANTIC_CONSENT_KEY } from './search/semanticIndexer';
 import { EmbeddingEngine } from './search/embeddingEngine';
@@ -2410,6 +2412,62 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
         vscode.commands.registerCommand('chatwizard.revealSessionInExplorer', async (item: SessionTreeItem) => {
             await revealSessionFile(item.summary.id, item.summary.filePath, !!item.summary.archived);
         })
+    );
+    // ── "Open original chat" — hand the user back to the tool that produced
+    // the conversation. Copilot sessions open through VS Code's own chat
+    // session resources, Claude Code through `claude --resume <id>`; every
+    // other source (and any archived session) falls back to the file, which is
+    // all their storage allows.
+    const openOriginalChatFor = async (ref: OriginalChatRef): Promise<void> => {
+        const outcome = await openOriginalChat(ref);
+        switch (outcome.status) {
+            case 'opened':
+                channel.appendLine(`[open-original] ${ref.source} session ${ref.id} → ${outcome.target}`);
+                return;
+            case 'archived': {
+                const action = await vscode.window.showWarningMessage(
+                    `The original ${friendlySourceName(ref.source)} chat no longer exists — ` +
+                    'this session is served from the ChatWizard archive.',
+                    'Reveal Archived Copy'
+                );
+                if (action) { await revealSessionFile(ref.id, ref.filePath ?? '', true); }
+                return;
+            }
+            case 'vscode-too-old': {
+                const action = await vscode.window.showInformationMessage(
+                    `Reopening a Copilot chat needs VS Code ${outcome.required} or newer ` +
+                    `(this build is ${outcome.current}).`,
+                    'Reveal Session File'
+                );
+                if (action) { await revealSessionFile(ref.id, ref.filePath ?? '', !!ref.archived); }
+                return;
+            }
+            case 'unsupported-source':
+                void vscode.window.showInformationMessage(
+                    'Opening the original chat is supported for GitHub Copilot and Claude Code sessions. ' +
+                    `Use "Reveal in Explorer" to open this ${friendlySourceName(outcome.source)} session's file.`
+                );
+                return;
+            case 'failed':
+                channel.appendLine(
+                    `[open-original] failed for ${ref.source} session ${ref.id}: ${outcome.reason}`
+                );
+                void vscode.window.showErrorMessage(
+                    `Chat Wizard: could not open the original chat — ${outcome.reason}`
+                );
+                return;
+        }
+    };
+    SessionWebviewPanel._openOriginalChatSession = openOriginalChatFor;
+    context.subscriptions.push(
+        vscode.commands.registerCommand(
+            'chatwizard.openOriginalChat',
+            async (item: SessionTreeItem | OriginalChatRef) => {
+                const ref = (item as SessionTreeItem)?.summary ?? item;
+                if (!ref || typeof ref.id !== 'string' || !ref.source) { return; }
+                await openOriginalChatFor(ref);
+            }
+        )
     );
     context.subscriptions.push(
         vscode.commands.registerCommand('chatwizard.archiveSession', async (item: SessionTreeItem) => {

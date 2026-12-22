@@ -493,6 +493,8 @@ After each successful parse, the raw session content is saved to `<extension glo
 
 Archived sessions appear in the Sessions panel with a **`· archived`** suffix and a tooltip: _"This session is no longer available from its source — served from ChatWizard archive."_
 
+> **Reopening the source chat.** An archived session is one the source tool no longer has, so **▶ Open Original Chat** refuses it and points at the archive copy instead. The same is true for a chat you archived manually: the source file is deleted by design.
+
 **Show Archive Statistics:**
 ```
 Ctrl+Shift+P → Chat Wizard: Settings… → Show Archive Statistics
@@ -524,6 +526,7 @@ Right-click any session for the full action menu:
 | Export Session to Markdown | Save this session as a `.md` file |
 | Export Selected… | Export the current multi-selection |
 | Inject as Context… | Export the session and open a new Copilot Chat pre-filled with it |
+| Open Original Chat | Jump back into the conversation: GitHub Copilot chats reopen in their chat session (VS Code 1.147+), Claude Code chats resume with `claude --resume <id>` in that folder. Other sources and archived chats fall back to the file |
 | Reveal in Explorer | Open the file's folder in your OS file explorer, with the source file selected |
 | Archive Session | Force an immediate archive snapshot |
 | Delete Archived Session | Remove the archive copy (the live session is unaffected) |
@@ -544,7 +547,7 @@ Click any session to open it in the **session reader** — a syntax-highlighted,
 
 ### Reader Layout
 
-- **Header** — source badge, title, workspace, date, model, message count, token estimate, status chip, tag chips, AI summary, and — when something was removed — `Removed: N turns` plus an **original full conversation** link. It ends with a **📂 Reveal in Explorer** link that opens the folder holding the session file, with that file already selected (for an archived session the ChatWizard archive copy is revealed instead) — the reader's twin of the Sessions view's right-click action.
+- **Header** — source badge, title, workspace, date, model, message count, token estimate, status chip, tag chips, AI summary, and — when something was removed — `Removed: N turns` plus an **original full conversation** link. For a GitHub Copilot or Claude Code chat whose source still exists, the header also carries a **▶ Open original chat** link — Copilot reopens the session in its chat editor/panel, Claude Code resumes it with `claude --resume <id>` in a terminal — so a transcript being read here can be continued where it was written. It ends with a **📂 Reveal in Explorer** link that opens the folder holding the session file, with that file already selected (for an archived session the ChatWizard archive copy is revealed instead) — the reader's twin of the Sessions view's right-click action.
 - **Entities row** — always-visible `Entities [type] [entity]` dropdowns (see [Entities Row](#entities-row)).
 - **Transcript** — prompts and responses with role labels (`You` / `Copilot`, `Claude`, …), timestamps and syntax-highlighted code blocks.
 - **Action chips inside the turn** — what a response *did* is rendered in the reply itself: a `command` chip (command line, working directory, exit code, output summary), a `fileEdit` chip (its diff) and a chip per other tool call. Nothing is duplicated in a separate summary row (see [Actions in the Turn](#actions-in-the-turn)).
@@ -1601,7 +1604,7 @@ Each of the seven category commands opens a QuickPick with these actions:
 | **Chat Wizard: View…** | Code Blocks · Prompt Library · Analytics Dashboard · Timeline |
 | **Chat Wizard: Search…** | Full-Text Search · Search Annotations · Find Sessions by Topic (Semantic) |
 | **Chat Wizard: Filter & Sort…** | Filter Sessions… · Select Folders to Filter… · Clear Folder Filter · Configure Sort Order… · Filter Code Blocks… |
-| **Chat Wizard: Session…** | Set Session Status… · Filter by Status… · Add/Remove Bookmark… · Add/Remove/Clear Tags · Tag Active Session · Regenerate Title · Regenerate All Titles · Regenerate Summary · Pin/Unpin · Group Sessions… · Inject as Context… · Reveal in Explorer · Add Annotation… · Generate Digest · Combine Chats (current view)… |
+| **Chat Wizard: Session…** | Set Session Status… · Filter by Status… · Add/Remove Bookmark… · Add/Remove/Clear Tags · Tag Active Session · Regenerate Title · Regenerate All Titles · Regenerate Summary · Pin/Unpin · Group Sessions… · Inject as Context… · Open Original Chat · Reveal in Explorer · Add Annotation… · Generate Digest · Combine Chats (current view)… |
 | **Chat Wizard: Export…** | Export All Sessions… · Export Selected Sessions… · Export Folder to Markdown… · Export Session Excerpt… · Export Session to Markdown · Export Selected from Tree… · Export to Obsidian · Export to Notion · Forget Notion API Key |
 | **Chat Wizard: Folder & Archive…** | Create Folder · Create Subfolder · Rename Folder · Delete Folder · Move Session to Folder… · Archive Session · Delete Archived Session · Show Archive Statistics |
 | **Chat Wizard: Settings…** | Manage Watched Workspaces · Rescan Sessions · Start MCP Server · Stop MCP Server · Copy MCP Config to Clipboard · Rotate MCP Token · Set Up Global Copilot Instructions · Connect GitHub Copilot · Show File Session History · Check for Updates |
@@ -1639,7 +1642,7 @@ These stay out of the palette because they act on the item you are pointing at:
 
 | Area | Actions |
 |------|---------|
-| Session context menu | Pin/Unpin · Export to Markdown · Export Selected… · Inject as Context… · Reveal in Explorer · Archive Session · Delete Archived Session · Add/Remove Tag · Regenerate Summary · Regenerate Title(s) · Set Session Status… · Add/Remove Bookmark… · Move Session to Folder… |
+| Session context menu | Pin/Unpin · Export to Markdown · Export Selected… · Inject as Context… · Open Original Chat · Reveal in Explorer · Archive Session · Delete Archived Session · Add/Remove Tag · Regenerate Summary · Regenerate Title(s) · Set Session Status… · Add/Remove Bookmark… · Move Session to Folder… |
 | Folder context menu | Create Subfolder · Rename Folder · Delete Folder · Export Folder to Markdown… |
 | Session title bar | Filter Sessions · Select Folders to Filter… · Clear Folder Filter (only while a folder filter is on) · Group Sessions… · Create Folder · Combine Chats · Sort Sessions… (every field × direction, plus Configure Sort Order… and Reset to Default) · Export All · Export Selected · Filter by Status |
 | Code Blocks title bar | Filter Code Blocks · Group/Ungroup · sort by Date / Workspace / Length / Session Title / Language |

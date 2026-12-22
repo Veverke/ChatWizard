@@ -219,6 +219,12 @@
         "icon": "$(pinned)"
       },
       {
+        "command": "chatwizard.openOriginalChat",
+        "title": "▶ Open Original Chat",
+        "category": "Chat Wizard",
+        "icon": "$(link-external)"
+      },
+      {
         "command": "chatwizard.revealSessionInExplorer",
         "title": "📂 Reveal in Explorer",
         "category": "Chat Wizard",
@@ -1190,6 +1196,11 @@
           "group": "inline@2"
         },
         {
+          "command": "chatwizard.openOriginalChat",
+          "when": "viewItem =~ /^session($|\\.)/",
+          "group": "3_reveal@0"
+        },
+        {
           "command": "chatwizard.revealSessionInExplorer",
           "when": "viewItem =~ /^session($|\\.)/",
           "group": "3_reveal@1"
@@ -1584,6 +1595,10 @@
         },
         {
           "command": "chatwizard.addSessionToFolder",
+          "when": "false"
+        },
+        {
+          "command": "chatwizard.openOriginalChat",
           "when": "false"
         },
         {

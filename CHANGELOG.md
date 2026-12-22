@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+### Sessions — "Open Original Chat" hands a saved chat back to Copilot or Claude Code
+
+- **What the user saw.** ChatWizard knew exactly which tool wrote a transcript, which session id the tool used and where the file lived — but the only way back into the conversation was **Reveal in Explorer**, which opens a folder. Continuing the chat meant finding it again by hand in Copilot's session list or by remembering the Claude Code id.
+- **What it does now.** A chat's context menu and the reader header (next to **Reveal in Explorer**) gain **▶ Open Original Chat**. For **GitHub Copilot** the session is reopened through VS Code's own chat-session resource — `vscode-chat-session://local/<base64url(id)>` for Chat-view transcripts (exactly what `LocalChatSessionUri.forSession` builds) and `copilotcli:/<id>` for Copilot CLI / agent-host transcripts — passed to `vscode.open`, which routes through the opener service so the session is *revealed* instead of its JSON being opened as text. For **Claude Code** it opens a terminal in the chat's workspace folder and runs `claude --resume <session-id>`, which is how the CLI reopens a transcript.
+- **Why the other sources are not covered.** Their storage is private and has no supported reopen entry point (Cursor and Windsurf share one `state.vscdb`, Cline/Roo use task folders, Continue/Amazon Q/Gemini/Tabnine keep their own caches). Those sessions — and any session served from the ChatWizard archive, whose source file the tool already pruned — get an explicit message instead of a dead link, with a one-click fallback that reveals the file (or the archive copy).
+- **Guard rails.** Copilot deep links are gated at VS Code **1.147** (the release where the resource route is verified); older hosts report the requirement and offer the file. Claude Code ids are validated against `^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$` before they reach a shell, so an id read from a transcript can never inject a second statement, and a workspace folder is only used as the cwd when it still exists on disk.
+- **Covered by** the new `test/unit/openOriginalChat.test.ts` (16 cases: the exact resource for local vs. agent-host Copilot sessions, base64url without padding, the version floor, a rejected `vscode.open`, Claude resume + cwd handling, unsafe ids, archived sessions, unsupported sources) and `test/unit/sessionWebviewPanel.openOriginalChat.test.ts` (13 cases: header markup and click wiring, the source/archived gate, the handler/fallback path, and the context-menu contribution).
+
 ### Reader — navigating between search results jumps straight to the match
 
 - **What the user saw.** Pressing Enter / the ▲▼ buttons in a saved chat's search box did not reliably move the chat to the highlighted text — it lagged behind, and with many matches it sometimes did not move at all. Hits inside a tool-call / command chip or a filtered-out turn were counted but scrolling to them showed nothing.

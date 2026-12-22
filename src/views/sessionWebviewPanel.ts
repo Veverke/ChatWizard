@@ -4,6 +4,7 @@ import * as path from 'path';
 import { Session, Message, ExtractedEntities, SessionBookmark } from '../types/index';
 import type { SidecarMetadataStore } from '../index/sidecarMetadataStore';
 import type { ICacheManager } from '../cache/cacheManager';
+import type { OriginalChatRef } from '../commands/openOriginalChat';
 import { cwThemeCss, syntaxHighlighterCss, cwInteractiveJs } from '../webview/cwTheme';
 import { friendlyModelName } from '../analytics/modelNames';
 import { friendlySourceName } from '../ui/sourceUi';
@@ -239,6 +240,16 @@ export class SessionWebviewPanel {
         ((sessionId: string, filePath: string, archived: boolean) => void | Promise<void>) | undefined;
 
     /**
+     * Opens a session in the tool that produced it — the metadata header's
+     * "▶ Open original chat" link. `extension.ts` wires the real handler (it
+     * dispatches to Copilot chat resources / `claude --resume` and owns the
+     * fallbacks); without that wiring the reader fires the
+     * `chatwizard.openOriginalChat` command with the rendered session instead.
+     */
+    static _openOriginalChatSession:
+        ((session: OriginalChatRef) => void | Promise<void>) | undefined;
+
+    /**
      * Re-reads a capped session's transcript **without** the parser's read
      * budget, returning the complete session (and re-publishing it into the
      * index/cache) or `undefined` when the source cannot be re-read.
@@ -429,6 +440,8 @@ export class SessionWebviewPanel {
                     );
                 } else if ((msg as any).type === 'openOriginalConversation') {
                     void SessionWebviewPanel._openOriginalConversation(session.id);
+                } else if ((msg as any).type === 'openOriginalChat') {
+                    void SessionWebviewPanel._openOriginalChat(session.id);
                 } else if ((msg as any).type === 'revealInExplorer') {
                     void SessionWebviewPanel._revealInExplorer(session.id);
                 }
@@ -533,6 +546,9 @@ export class SessionWebviewPanel {
                 : null,
             sourceNotes:      session.sourceNotes ?? [],
             filePath:         session.filePath,
+            // An archived chat's origin is gone from the source tool, so the
+            // header hides "Open original chat" (the file is the archive copy).
+            archived:         session.archived === true || session.userArchived === true,
             branch:           session.gitContext?.branch ?? session.chronicleData?.branch ?? null,
             tags:             state.tags ?? [],
             entityGroups:     buildEntityTypeGroups(state.entities),
@@ -1533,6 +1549,8 @@ export class SessionWebviewPanel {
     <span id="session-removed-field" class="cw-meta-removed" style="display:none"><span class="cw-meta-label">Removed:</span> <span id="session-removed-count"></span> &nbsp;<a href="#" id="session-original-link" title="Open the complete conversation as it was before any turn was removed">original full conversation</a></span>
     <span class="meta-sep" style="display:none" id="session-truncated-sep"> &nbsp;·&nbsp; </span>
     <span id="session-truncated-field" class="cw-meta-truncated" style="display:none"><span class="cw-meta-label">&#9888; Truncated:</span> <span id="session-truncated-count"></span> &nbsp;<span class="cw-meta-truncated-hint">payloads shortened by <code>chatwizard.maxBlockPayloadChars</code> &mdash; open the chip to see how far it goes</span> &nbsp;<a href="#" id="session-truncated-settings" title="Open the chatwizard.maxBlockPayloadChars setting">change limit</a></span>
+    <span class="meta-sep" style="display:none" id="session-original-chat-sep"> &nbsp;·&nbsp; </span>
+    <span id="session-original-chat-field" class="cw-meta-location" style="display:none"><a href="#" id="session-original-chat-link" title="Open this conversation in the tool that produced it (GitHub Copilot or Claude Code)">&#9654; Open original chat</a></span>
     <span class="meta-sep" style="display:none" id="session-reveal-sep"> &nbsp;·&nbsp; </span>
     <span id="session-reveal-field" class="cw-meta-location" style="display:none"><a href="#" id="session-reveal-link" title="Open the folder containing this chat session, with the session file selected">&#128194; Reveal in Explorer</a></span>
   </div>
@@ -2040,6 +2058,16 @@ ${cwInteractiveJs()}
       e.preventDefault();
       e.stopPropagation();
       vscode.postMessage({ type: 'openSetting', key: 'chatwizard.maxBlockPayloadChars' });
+    });
+  }
+
+  // ── "Open original chat" — jump back into Copilot / Claude Code ───────────
+  var originalChatLink = document.getElementById('session-original-chat-link');
+  if (originalChatLink) {
+    originalChatLink.addEventListener('click', function(e) {
+      e.preventDefault();
+      e.stopPropagation();
+      vscode.postMessage({ type: 'openOriginalChat' });
     });
   }
 
@@ -2763,7 +2791,11 @@ ${cwInteractiveJs()}
       var showTruncated = truncatedN > 0;
       // "Reveal in Explorer" — open the folder holding this session file
       var showReveal  = !!data.filePath;
-      if (metaEl && (showModel || showReq || showBranch || showDate || showRemoved || showTruncated || showReveal)) {
+      // "Open original chat" — only the sources with a reopen entry point
+      // (Copilot chat resources, Claude Code resume), and only while the source
+      // tool still has the conversation (an archived chat's origin is gone).
+      var showOriginalChat = (data.source === 'copilot' || data.source === 'claude') && !data.archived;
+      if (metaEl && (showModel || showReq || showBranch || showDate || showRemoved || showTruncated || showOriginalChat || showReveal)) {
         if (showDate && dateField && dateEl) {
           var d = new Date(data.createdAt);
           dateEl.textContent = isNaN(d.getTime()) ? data.createdAt : d.toLocaleDateString(undefined, { year: 'numeric', month: 'short', day: 'numeric' });
@@ -2803,10 +2835,19 @@ ${cwInteractiveJs()}
             + (showDate ? 1 : 0) + (showRemoved ? 1 : 0);
           truncatedSep.style.display = (showTruncated && beforeTruncated >= 1) ? 'inline' : 'none';
         }
+        // "Open original chat" — before the file link, so "Reveal" stays last
+        var originalChatField = document.getElementById('session-original-chat-field');
+        var originalChatSep   = document.getElementById('session-original-chat-sep');
+        var beforeOriginalChat = (showModel ? 1 : 0) + (showReq ? 1 : 0) + (showBranch ? 1 : 0)
+          + (showDate ? 1 : 0) + (showRemoved ? 1 : 0) + (showTruncated ? 1 : 0);
+        if (originalChatField) { originalChatField.style.display = showOriginalChat ? 'inline' : 'none'; }
+        if (originalChatSep) {
+          originalChatSep.style.display = (showOriginalChat && beforeOriginalChat >= 1) ? 'inline' : 'none';
+        }
         // "Reveal in Explorer" link — always last, so it trails the other fields
         var revealField = document.getElementById('session-reveal-field');
         var revealSepEl = document.getElementById('session-reveal-sep');
-        var beforeReveal = (showModel ? 1 : 0) + (showReq ? 1 : 0) + (showBranch ? 1 : 0) + (showDate ? 1 : 0) + (showRemoved ? 1 : 0) + (showTruncated ? 1 : 0);
+        var beforeReveal = (showModel ? 1 : 0) + (showReq ? 1 : 0) + (showBranch ? 1 : 0) + (showDate ? 1 : 0) + (showRemoved ? 1 : 0) + (showTruncated ? 1 : 0) + (showOriginalChat ? 1 : 0);
         if (revealField) { revealField.style.display = showReveal ? 'inline' : 'none'; }
         if (revealSepEl) { revealSepEl.style.display = (showReveal && beforeReveal >= 1) ? 'inline' : 'none'; }
         if (dateSep) { dateSep.style.display = (showDate && ((showModel ? 1 : 0) + (showReq ? 1 : 0) + (showBranch ? 1 : 0) >= 1)) ? 'inline' : 'none'; }
@@ -3473,6 +3514,37 @@ ${cwInteractiveJs()}
             return;
         }
         await vscode.commands.executeCommand('revealFileInOS', vscode.Uri.file(session.filePath));
+    }
+
+    /**
+     * Opens the conversation in the tool that produced it — the metadata
+     * header's "▶ Open original chat" link.
+     *
+     * The wired handler owns source dispatch and the user-facing fallbacks.
+     * Without that wiring (unit tests, bare hosts) the same session reference
+     * is handed to the `chatwizard.openOriginalChat` command, exactly like the
+     * tree's context-menu action.
+     */
+    static async _openOriginalChat(sessionId: string): Promise<void> {
+        const session = SessionWebviewPanel._panelState.get(sessionId)?.session;
+        if (!session) { return; }
+
+        const ref: OriginalChatRef = {
+            id: session.id,
+            source: session.source,
+            title: session.title,
+            filePath: session.filePath,
+            workspacePath: session.workspacePath,
+            archived: session.archived === true,
+            userArchived: session.userArchived === true,
+        };
+
+        const handler = SessionWebviewPanel._openOriginalChatSession;
+        if (handler) {
+            await handler(ref);
+            return;
+        }
+        await vscode.commands.executeCommand('chatwizard.openOriginalChat', ref);
     }
 
     /**
