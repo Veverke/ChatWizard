@@ -1,7 +1,8 @@
 // src/views/sessionEntities.ts
 // Pure helpers backing the two entity dropdowns in the session reader:
-//   1st dropdown — entity type (Files, Tools, Languages, …), sorted alphabetically
-//   2nd dropdown — entity values of the selected type, sorted alphabetically
+//   1st dropdown — entity type (Files, Tools, Languages, Pull Requests, …),
+//                  sorted alphabetically
+//   2nd dropdown — entity values of the selected type, sorted
 //
 // The grouping happens in the extension host (not the webview) so it is unit-testable
 // and the webview only has to build <option> elements from an already-sorted payload.
@@ -10,8 +11,12 @@
 // (e.g. `[tool] Docker`, `[language] TypeScript`). They are split into one group
 // per sub-type and the `[type]` marker is stripped from the values, so neither the
 // dropdown nor the search it triggers ever sees the marker.
+//
+// Pull requests are the one structured type: each value carries the URL of the
+// PR on its platform, so the reader can show a clickable reference next to the
+// dropdowns (`EntityTypeGroup.urls`).
 
-import type { ExtractedEntities } from '../types/index';
+import type { ExtractedEntities, PullRequestEntity } from '../types/index';
 
 /** Field name of a regex-extracted entity type in `ExtractedEntities`. */
 export type EntityTypeKey = 'filePaths' | 'functionNames' | 'errors' | 'decisions' | 'uris';
@@ -22,9 +27,29 @@ export interface EntityTypeGroup {
     key: string;
     /** Human-readable type label shown in the first dropdown (e.g. `Files`, `Tools`). */
     label: string;
-    /** Entity values of this type — de-duplicated, alphabetical, never empty. */
+    /** Entity values of this type — de-duplicated, sorted, never empty. */
     items: string[];
+    /**
+     * Value → URL for entity types whose values link somewhere (pull requests).
+     * Absent when no value of the group has a known URL; values missing from the
+     * map are simply not clickable.
+     */
+    urls?: Record<string, string>;
+    /**
+     * Value → alternative search terms for entity types whose value can appear
+     * in the transcript under another spelling (a PR is `#123` in prose but
+     * `…/pull/123` in a link). The reader searches the value first and only
+     * tries these terms when that search finds nothing. Absent when the value
+     * has no alternates.
+     */
+    searchTerms?: Record<string, string[]>;
 }
+
+/** Group label of the pull-request entity type. */
+export const PULL_REQUEST_GROUP_LABEL = 'Pull Requests';
+
+/** Stable group key of the pull-request entity type. */
+export const PULL_REQUEST_GROUP_KEY = 'pullRequests';
 
 /** Regex-extracted entity types, in declaration order (the final list is sorted by label). */
 export const ENTITY_TYPE_DEFS: ReadonlyArray<{ key: EntityTypeKey; label: string }> = [
@@ -63,6 +88,34 @@ export const DEFAULT_SEMANTIC_LABEL = 'Concepts';
 
 /** Matches a leading `[type]` marker — e.g. `[tool] Docker` → type `tool`, value `Docker`. */
 const SEMANTIC_PREFIX_RE = /^\s*\[([A-Za-z][\w .+-]{0,29})\]\s*/;
+
+/**
+ * URL path segments that introduce a PR number, one per supported platform:
+ * GitHub `/pull/`, Bitbucket `/pull-requests/`, GitLab `/-/merge_requests/`,
+ * Azure DevOps `/pullrequest/`. Longest first so `/pull/` never claims a
+ * Bitbucket path by accident.
+ */
+const PULL_REQUEST_URL_PREFIXES = ['/pull-requests/', '/merge_requests/', '/pullrequest/', '/pull/'] as const;
+
+/**
+ * Alternative spellings the reader searches when the dropdown value (`#123`)
+ * does not occur in the transcript.
+ *
+ * A PR is frequently present only as its platform URL — `#123` never appears in
+ * prose — so the path suffix of the known URL (`/pull/123`, `/merge_requests/123`,
+ * …) is the one term guaranteed to be in the conversation. Returns `[]` when no
+ * PR URL is known: without a link the `#123` spelling is the only one possible.
+ */
+export function buildPullRequestSearchTerms(pullRequest: PullRequestEntity): string[] {
+    if (!pullRequest?.url) { return []; }
+
+    for (const prefix of PULL_REQUEST_URL_PREFIXES) {
+        if (pullRequest.url.includes(prefix)) {
+            return [`${prefix}${pullRequest.number}`];
+        }
+    }
+    return [];
+}
 
 /** A semantic entity split into its optional `[type]` marker and its bare value. */
 export interface SemanticValue {
@@ -182,8 +235,82 @@ function addValues(
 }
 
 /**
+ * Builds the `Pull Requests` group from the PRs the extractor identified.
+ *
+ * Values are the PR numbers the reader searches for (`#123`), ordered by
+ * number — ascending, so the dropdown reads like a PR list rather than like an
+ * alphabetical one (`#1`, `#10`, `#2`). When two repositories in the same
+ * session share a number, the repository is prepended to *both* labels
+ * (`owner/repo#123`) so the two entries stay distinguishable in the dropdown
+ * (and in the search they trigger).
+ *
+ * `urls` maps each label to its platform URL, which is what makes the picked
+ * reference clickable in the reader.
+ *
+ * Returns `undefined` when the session references no PR.
+ */
+export function buildPullRequestGroup(
+    pullRequests?: readonly PullRequestEntity[] | null,
+): EntityTypeGroup | undefined {
+    if (!pullRequests || pullRequests.length === 0) { return undefined; }
+
+    // One record per (repo, number): persisted metadata may predate the
+    // extractor's own de-duplication, and a record with a URL beats one without.
+    const byKey = new Map<string, PullRequestEntity>();
+    for (const pullRequest of pullRequests) {
+        if (!pullRequest || typeof pullRequest.number !== 'number') { continue; }
+        if (!Number.isFinite(pullRequest.number) || pullRequest.number <= 0) { continue; }
+
+        const key = `${pullRequest.number}@${(pullRequest.repo ?? '').toLowerCase()}`;
+        const existing = byKey.get(key);
+        if (!existing || (!existing.url && pullRequest.url)) {
+            byKey.set(key, pullRequest);
+        }
+    }
+
+    const sorted = Array.from(byKey.values())
+        .sort((a, b) => a.number - b.number || compareAlphabetically(a.repo ?? '', b.repo ?? ''));
+    if (sorted.length === 0) { return undefined; }
+
+    // A number used by more than one repository needs the repository in its label.
+    const numberCounts = new Map<number, number>();
+    for (const pullRequest of sorted) {
+        numberCounts.set(pullRequest.number, (numberCounts.get(pullRequest.number) ?? 0) + 1);
+    }
+
+    const items: string[] = [];
+    const urls: Record<string, string> = {};
+    const searchTerms: Record<string, string[]> = {};
+    const seenLabels = new Set<string>();
+
+    for (const pullRequest of sorted) {
+        const collides = (numberCounts.get(pullRequest.number) ?? 0) > 1;
+        const label = collides && pullRequest.repo
+            ? `${pullRequest.repo}#${pullRequest.number}`
+            : `#${pullRequest.number}`;
+        if (seenLabels.has(label)) { continue; }
+        seenLabels.add(label);
+        items.push(label);
+        if (pullRequest.url) { urls[label] = pullRequest.url; }
+        const terms = buildPullRequestSearchTerms(pullRequest);
+        if (terms.length > 0) { searchTerms[label] = terms; }
+    }
+
+    if (items.length === 0) { return undefined; }
+
+    const group: EntityTypeGroup = {
+        key: PULL_REQUEST_GROUP_KEY,
+        label: PULL_REQUEST_GROUP_LABEL,
+        items,
+    };
+    if (Object.keys(urls).length > 0) { group.urls = urls; }
+    if (Object.keys(searchTerms).length > 0) { group.searchTerms = searchTerms; }
+    return group;
+}
+
+/**
  * Builds the dropdown model: only entity types that actually have values,
- * sorted alphabetically by label, each with alphabetically sorted values.
+ * sorted alphabetically by label, each with sorted values.
  *
  * Semantic entities (`[type] value`) are split into one group per sub-type —
  * `[tool] Docker` joins `Tools`, `[language] TypeScript` joins `Languages`, …
@@ -191,12 +318,27 @@ function addValues(
  * search it triggers) only ever contains the entity itself. Unprefixed semantic
  * values keep falling back to `Concepts`.
  *
+ * `Pull Requests` is built from structured PR entities (`entities.pullRequests`)
+ * and is the only group carrying `urls`, so picking one can offer a clickable
+ * reference to the PR platform. Its values keep their numeric order, and it
+ * carries `searchTerms` so a PR that appears only as a URL is still found.
+ *
  * Returns `[]` when there is nothing to show.
  */
 export function buildEntityTypeGroups(entities?: ExtractedEntities | null): EntityTypeGroup[] {
     if (!entities) { return []; }
 
     const groups = new Map<string, MutableEntityGroup>();
+
+    // 0. Pull requests — structured values whose labels carry a platform URL.
+    const pullRequestGroup = buildPullRequestGroup(entities.pullRequests);
+    if (pullRequestGroup) {
+        groups.set(PULL_REQUEST_GROUP_LABEL.toLowerCase(), {
+            key: pullRequestGroup.key,
+            label: pullRequestGroup.label,
+            values: [...pullRequestGroup.items],
+        });
+    }
 
     // 1. Regex-extracted entities (Files, Functions, Errors, Decisions, Uris)
     for (const def of ENTITY_TYPE_DEFS) {
@@ -228,7 +370,7 @@ export function buildEntityTypeGroups(entities?: ExtractedEntities | null): Enti
         addValues(groups, bucket.label, bucket.key, bucket.values);
     }
 
-    return Array.from(groups.values())
+    const result: EntityTypeGroup[] = Array.from(groups.values())
         .map(group => ({
             key: group.key,
             label: group.label,
@@ -236,4 +378,39 @@ export function buildEntityTypeGroups(entities?: ExtractedEntities | null): Enti
         }))
         .filter(group => group.items.length > 0)
         .sort((a, b) => compareAlphabetically(a.label, b.label));
+
+    // Pull requests keep their numeric order and their platform URLs instead of
+    // the alphabetical order every other group uses (`#2` before `#10`).
+    if (pullRequestGroup) {
+        const target = result.find(group => group.label === pullRequestGroup.label);
+        if (target) {
+            const pullRequestItems = new Set(pullRequestGroup.items.map(item => item.toLowerCase()));
+            target.items = [
+                ...pullRequestGroup.items,
+                ...target.items.filter(item => !pullRequestItems.has(item.toLowerCase())),
+            ];
+
+            if (pullRequestGroup.urls) {
+                const urls: Record<string, string> = {};
+                for (const item of target.items) {
+                    const url = pullRequestGroup.urls[item];
+                    if (url) { urls[item] = url; }
+                }
+                if (Object.keys(urls).length > 0) { target.urls = urls; }
+            }
+
+            // A PR that only appears as a URL is still reachable: the reader
+            // falls back to the URL's path suffix when `#123` is not found.
+            if (pullRequestGroup.searchTerms) {
+                const searchTerms: Record<string, string[]> = {};
+                for (const item of target.items) {
+                    const terms = pullRequestGroup.searchTerms[item];
+                    if (terms) { searchTerms[item] = terms; }
+                }
+                if (Object.keys(searchTerms).length > 0) { target.searchTerms = searchTerms; }
+            }
+        }
+    }
+
+    return result;
 }

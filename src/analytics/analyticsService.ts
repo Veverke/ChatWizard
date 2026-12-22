@@ -40,6 +40,7 @@
 import { ModelUsageData, Session, SessionSource, SessionSummary } from '../types/index';
 import type { SessionIndex, SessionIndexEvent } from '../index/sessionIndex';
 import { toSummary } from '../index/sessionIndex';
+import { compareSessionRecency } from '../utils/sessionRecency';
 import {
     aggregateSessionMetrics,
     AnalyticsData,
@@ -304,9 +305,11 @@ export class AnalyticsService {
     }
 
     /**
-     * Inserts a row at its `updatedAt`-descending position, with the same
-     * equal-value rule the index's summary cache uses (a new row goes *after*
-     * the entries it ties with), so tie-breaking downstream stays identical.
+     * Inserts a row at its activity-descending position, with **exactly the
+     * comparator the index's summary cache uses** (`compareSessionRecency`: last
+     * activity, then newer creation date, then id). Sharing the comparator is
+     * what keeps this mirror and `getAllSummaries()` in the same order — the
+     * downstream tie-breaking compares the two.
      */
     private _insertOrdered(row: AggregateRow): void {
         const rows = this._rows;
@@ -314,7 +317,7 @@ export class AnalyticsService {
         let hi = rows.length;
         while (lo < hi) {
             const mid = (lo + hi) >> 1;
-            if (row.summary.updatedAt > rows[mid].summary.updatedAt) { hi = mid; } else { lo = mid + 1; }
+            if (compareSessionRecency(row.summary, rows[mid].summary) < 0) { hi = mid; } else { lo = mid + 1; }
         }
         rows.splice(lo, 0, row);
         this._rowById.set(row.summary.id, row);

@@ -2,6 +2,7 @@
 
 import { Session, SessionSummary, Prompt, SessionSource, IndexedCodeBlock, ChronicleData, SessionMetadata } from '../types/index';
 import { candidateFileKeys, queryFileKeys } from '../utils/pathNormaliser';
+import { compareSessionRecency } from '../utils/sessionRecency';
 import type { SidecarMetadataStore } from './sidecarMetadataStore';
 
 export type SessionIndexEvent =
@@ -112,11 +113,20 @@ function toHead(session: Session): SessionHead {
  */
 export const DEFAULT_RESIDENT_BODY_BUDGET = 200;
 
-/** Sort comparator: descending by updatedAt (ISO strings sort lexicographically) */
+/**
+ * Sort comparator: **newest activity first**, ties broken by the newer
+ * `createdAt` (issue #112).
+ *
+ * This used to be a raw string comparison of `updatedAt`. ISO strings only sort
+ * chronologically while every producer writes the same shape — an offset stamp
+ * (`+02:00`) sorts before a UTC one that is actually later — and a tie kept the
+ * order the heads happened to be visited in, so a chat used a minute ago could
+ * sit below an older one. `compareSessionRecency` parses the instants, floors
+ * them at `createdAt` and breaks exact ties by id, which also keeps
+ * `_applyToSummaryCache`'s incremental insertion consistent with this sort.
+ */
 function byUpdatedAtDesc(a: SessionSummary, b: SessionSummary): number {
-    if (b.updatedAt > a.updatedAt) { return 1; }
-    if (b.updatedAt < a.updatedAt) { return -1; }
-    return 0;
+    return compareSessionRecency(a, b);
 }
 
 /**
@@ -415,12 +425,14 @@ export class SessionIndex {
         const summary = custom ? { ...head.summary, title: custom } : head.summary;
         byId.set(sessionId, summary);
 
-        // Binary search for the insertion point in the updatedAt-descending array.
+        // Binary search for the insertion point in the activity-descending array.
+        // `byUpdatedAtDesc` is the exact comparator `_buildSummaryCache()` sorts
+        // with, so the invariant holds for ties (creation date, then id) too.
         let lo = 0;
         let hi = cache.length;
         while (lo < hi) {
             const mid = (lo + hi) >> 1;
-            if (summary.updatedAt > cache[mid].updatedAt) { hi = mid; } else { lo = mid + 1; }
+            if (byUpdatedAtDesc(summary, cache[mid]) < 0) { hi = mid; } else { lo = mid + 1; }
         }
         cache.splice(lo, 0, summary);
     }

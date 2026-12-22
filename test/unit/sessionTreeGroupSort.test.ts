@@ -143,6 +143,36 @@ suite('Group rows honour the sort button', () => {
             'a title sort must reorder the bucket, not just the flat list');
     });
 
+    test('chats sharing a last-activity stamp fall back to their creation date', () => {
+        const index = new SessionIndex();
+        // Same last turn — a restored batch, or stamps with a second of
+        // resolution. Only the creation date separates them, and the
+        // oldest-created one is inserted first on purpose: the old comparator
+        // had no tie-break at all and kept exactly this order (issue #112).
+        index.upsert(makeSession('created-first', 'Alpha chat', ago(30), { createdAt: ago(600) }));
+        index.upsert(makeSession('created-last', 'Zebra chat', ago(30), { createdAt: ago(120) }));
+
+        const provider = new SessionTreeProvider(index);
+        provider.setGroupMode('date');
+
+        assert.deepStrictEqual(idsUnder(provider, bucketRow(provider)), ['created-last', 'created-first'],
+            'same last turn: the chat that was started later is the more recent one');
+    });
+
+    test('a chat with an unusable activity stamp is bucketed by its creation date', () => {
+        const index = new SessionIndex();
+        index.upsert(makeSession('broken', 'Broken stamp', '', { createdAt: ago(30) }));
+
+        const provider = new SessionTreeProvider(index);
+        provider.setGroupMode('date');
+
+        const buckets = provider.getChildren()
+            .filter((n): n is DateGroupTreeItem => n instanceof DateGroupTreeItem);
+        assert.deepStrictEqual(buckets.map(b => b.bucketLabel), [BUCKET],
+            'a missing updatedAt falls back to createdAt — never the literal "undefined NaN" bucket');
+        assert.deepStrictEqual(idsUnder(provider, buckets[0]), ['broken']);
+    });
+
     test('a length sort reorders the chats inside a date bucket', () => {
         const index = new SessionIndex();
         index.upsert(makeSession('short', 'Alpha chat', ago(30), { messages: messages('short', 2) }));

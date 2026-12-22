@@ -399,6 +399,9 @@ export class SessionWebviewPanel {
                     const errMsg = `[ChatWizard] Webview IIFE error for session ${session.id}: ${(msg as any).message}`;
                     SessionWebviewPanel._channel?.appendLine(errMsg);
                     console.error(errMsg);
+                } else if ((msg as any).type === 'openExternalUrl' && typeof (msg as any).url === 'string') {
+                    // Clickable entity reference (a PR) — open it on its platform.
+                    void SessionWebviewPanel._openExternalUrl(String((msg as any).url));
                 } else if ((msg as any).type === 'openSetting' && (msg as any).key) {
                     // Jump to a specific ChatWizard setting (payload caps, …).
                     void vscode.commands.executeCommand(
@@ -918,6 +921,19 @@ export class SessionWebviewPanel {
     #entity-value-select { flex: 1 1 auto; min-width: 9em; max-width: 34em; }
     .cw-entity-select:focus { border-color: var(--vscode-focusBorder, #007fd4); }
     .cw-entity-select:disabled { opacity: 0.55; }
+    /* Clickable reference to the platform page of the picked entity (PRs) */
+    #entity-ref-link {
+      flex: 0 1 auto;
+      min-width: 0;
+      max-width: 26em;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      color: var(--vscode-textLink-foreground, #3794ff);
+      text-decoration: underline;
+      cursor: pointer;
+    }
+    #entity-ref-link:hover { color: var(--vscode-textLink-activeForeground, #3794ff); }
     .toolbar {
       position: sticky;
       top: 0;
@@ -1524,6 +1540,7 @@ export class SessionWebviewPanel {
     <span class="cw-entity-label">Entities</span>
     <select id="entity-type-select" class="cw-entity-select" aria-label="Entity type" title="Filter entities by type" disabled></select>
     <select id="entity-value-select" class="cw-entity-select" aria-label="Entity value" title="Select an entity to search for it in this session" disabled></select>
+    <a id="entity-ref-link" href="#" rel="noreferrer" style="display:none" title="Open this entity on its platform"></a>
   </div>
   <div id="bookmarks-section">
     <summary style="cursor:pointer;opacity:0.65;user-select:none;font-size:0.82em;">&#9733; Bookmarks</summary>
@@ -2375,14 +2392,49 @@ ${cwInteractiveJs()}
   });
 
   // ── Entity dropdowns ───────────────────────────────────────────────────────
-  // Always-visible one-line row: Entities [type] [entity].
+  // Always-visible one-line row: Entities [type] [entity] (link).
   // 1st dropdown: entity type (already sorted alphabetically by the host).
-  // 2nd dropdown: the values of the selected type (also pre-sorted by the host).
+  // 2nd dropdown: the values of the selected type (pre-sorted by the host).
   // Choosing a value reuses the search bar: the term is typed in and searched,
-  // which scrolls the reader to the first occurrence.
+  // which scrolls the reader to the first occurrence — the chat reference.
+  // Values that carry a URL (pull requests) additionally show a clickable
+  // reference next to the dropdowns, so the PR opens on its platform.
   var entTypeSel   = document.getElementById('entity-type-select');
   var entValueSel  = document.getElementById('entity-value-select');
+  var entRefLink   = document.getElementById('entity-ref-link');
   var _entityGroups = [];
+  function hideEntityRefLink() {
+    if (!entRefLink) { return; }
+    entRefLink.style.display = 'none';
+    entRefLink.removeAttribute('href');
+    entRefLink.removeAttribute('title');
+    entRefLink.textContent = '';
+  }
+  function showEntityRefLink(label, url) {
+    if (!entRefLink || !url) { hideEntityRefLink(); return; }
+    entRefLink.setAttribute('href', url);
+    entRefLink.setAttribute('title', 'Open ' + url);
+    entRefLink.textContent = label + ' \\u2197';
+    entRefLink.style.display = '';
+  }
+  function entityUrlOf(group, label) {
+    if (!group || !group.urls || !label) { return null; }
+    var url = group.urls[label];
+    return typeof url === 'string' && url ? url : null;
+  }
+  // The value itself is always searched first; the host may add alternate
+  // spellings (a PR listed as #12 that the chat only shows as .../pull/12).
+  function entitySearchTerms(group, label) {
+    var terms = [label];
+    var extra = group && group.searchTerms && label ? group.searchTerms[label] : null;
+    if (!extra || !extra.length) { return terms; }
+    for (var i = 0; i < extra.length; i++) {
+      if (typeof extra[i] === 'string' && extra[i] && terms.indexOf(extra[i]) === -1) {
+        terms.push(extra[i]);
+      }
+    }
+    return terms;
+  }
   function addPlaceholderOption(sel, text) {
     var opt = document.createElement('option');
     opt.value = '';
@@ -2391,6 +2443,7 @@ ${cwInteractiveJs()}
   }
   function populateEntityValues() {
     if (!entTypeSel || !entValueSel) { return; }
+    hideEntityRefLink();
     var group = _entityGroups[parseInt(entTypeSel.value, 10)];
     var items = group ? group.items : [];
     entValueSel.innerHTML = '';
@@ -2430,11 +2483,20 @@ ${cwInteractiveJs()}
     entTypeSel.value = '0';
     populateEntityValues();
   }
+  // Searches a picked entity and scrolls to its first chat reference. A term
+  // with alternates (a PR listed as #12 that the chat only links as a URL) is
+  // retried with the next spelling when nothing is found. A search that
+  // scheduled a full-transcript load owns the query and is left alone.
   function searchForEntity(value) {
-    if (!value) { return; }
-    srchInput.value = value;
-    srchCounter.textContent = '';
-    runSearch(value);
+    var terms = Array.isArray(value) ? value : [value];
+    for (var i = 0; i < terms.length; i++) {
+      var term = terms[i];
+      if (!term) { continue; }
+      srchInput.value = term;
+      srchCounter.textContent = '';
+      runSearch(term);
+      if (cwMarks.length > 0 || cwMsgMarks.length > 0 || _pendingSearchQuery) { return; }
+    }
   }
   if (entTypeSel) { entTypeSel.addEventListener('change', populateEntityValues); }
   if (entValueSel) {
@@ -2443,7 +2505,21 @@ ${cwInteractiveJs()}
       var group = _entityGroups[parseInt(entTypeSel.value, 10)];
       var idx   = parseInt(entValueSel.value, 10);
       if (!group || isNaN(idx) || group.items[idx] === undefined) { return; }
-      searchForEntity(group.items[idx]);
+      var label = group.items[idx];
+      var url   = entityUrlOf(group, label);
+      if (url) { showEntityRefLink(label, url); } else { hideEntityRefLink(); }
+      searchForEntity(entitySearchTerms(group, label));
+    });
+  }
+  // The reference is a real anchor (middle-click / copy link work), but the
+  // navigation itself is handed to the host: only http(s) URLs are opened here.
+  if (entRefLink) {
+    entRefLink.addEventListener('click', function(e) {
+      e.preventDefault();
+      e.stopPropagation();
+      var url = entRefLink.getAttribute('href') || '';
+      if (!url || url === '#') { return; }
+      vscode.postMessage({ type: 'openExternalUrl', url: url });
     });
   }
 
@@ -3297,6 +3373,32 @@ ${cwInteractiveJs()}
             return;
         }
         await vscode.commands.executeCommand('revealFileInOS', vscode.Uri.file(session.filePath));
+    }
+
+    /**
+     * Opens a link from the reader in the user's browser — the clickable PR
+     * reference next to the entity dropdowns.
+     *
+     * Only `http(s)` URLs are accepted: the reference is built from message
+     * text, so anything else (`file:`, `command:`, `vscode:`) must never reach
+     * `openExternal`. Failures are logged instead of raised — the reader keeps
+     * working even when the OS has no browser handler.
+     */
+    static async _openExternalUrl(url: string): Promise<void> {
+        if (typeof url !== 'string' || !/^https?:\/\//i.test(url)) {
+            SessionWebviewPanel._channel?.appendLine(
+                `[ChatWizard] Refused to open non-http(s) link from the reader: ${String(url).slice(0, 200)}`
+            );
+            return;
+        }
+
+        try {
+            await vscode.env.openExternal(vscode.Uri.parse(url));
+        } catch (err) {
+            SessionWebviewPanel._channel?.appendLine(
+                `[ChatWizard] Could not open ${url}: ${err instanceof Error ? err.message : String(err)}`
+            );
+        }
     }
 
     /** Minimal filename-safe slug for the generated original-conversation file. */

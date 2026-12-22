@@ -243,8 +243,11 @@ suite('TreeView Pagination', () => {
         const sessions: Session[] = [];
         for (let i = 0; i < 100; i++) {
             const sess = makeSession(i);
-            // Give each session a distinct date
-            sess.updatedAt = `2026-01-01T${String(i).padStart(2, '0')}:00:00.000Z`;
+            // Give each session a distinct date. `i` must be a *valid* wall-clock
+            // time: the old `T${i}:00:00` string produced `T24:00:00` … `T99:00:00`
+            // for most of the list, i.e. unparsable stamps that only sorted because
+            // the comparison was lexicographic on the raw string.
+            sess.updatedAt = new Date(Date.UTC(2026, 0, 1, 0, i)).toISOString();
             sessions.push(sess);
         }
         index.batchUpsert(sessions);

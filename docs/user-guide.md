@@ -289,14 +289,14 @@ Sessions appear as a list. Click any session to open it in a Markdown reader wit
 
 The tree renders **200 rows at a time**. When a filter or grouping still has more matches, a **Load More Sessions** row sits at the bottom of the list; clicking it runs `chatwizard.loadMoreSessions` and appends the next 200 sessions. Changing a filter, sort order or grouping resets the view to the first 200.
 
-Every row carries its metadata to the right of the title: the workspace folder, the **local date and time of the last chat turn** (`16-Jul-26 14:32`), the message count and the file size — so two chats that share a title (two `Untitled Session`s, two `Refactor auth flow`s) are still told apart at a glance. Hovering the row labels the same stamp **Last turn** and adds how fresh it is (`5 min ago`, `3 h ago`, `2 d ago`) while the turn is less than a week old. The timestamp is the session's `updatedAt` — the same value the view sorts and groups by — and it is re-rendered whenever a chat changes, so a conversation you are having right now keeps moving up the list with its time advancing.
+Every row carries its metadata to the right of the title: the workspace folder, the **local date and time of the last chat turn** (`16-Jul-26 14:32`), the message count and the file size — so two chats that share a title (two `Untitled Session`s, two `Refactor auth flow`s) are still told apart at a glance. Hovering the row labels the same stamp **Last turn** and adds how fresh it is (`5 min ago`, `3 h ago`, `2 d ago`) while the turn is less than a week old. The timestamp is the session's **last activity** — the newest of the turn timestamps the source recorded (for a Copilot agent chat that is the last event in its transcript, even when Copilot's own metadata file stopped being updated) — and it is re-rendered whenever a chat changes, so a conversation you are having right now keeps moving up the list with its time advancing. It is the same value the view sorts and groups by.
 
 ### Sorting & Grouping
 
 Use the toolbar icons to toggle grouping and change sort order.
 
 **Group by** (toolbar → **Group Sessions…**):
-- **Date** — Today / Yesterday / This Week / This Month / Older
+- **Date** — This Week / Last Week / This Month / Last Month / then one bucket per calendar month (`March 2025`). Each bucket is ordered by **last activity**, newest first, with the newer **creation date** breaking a tie; the sort picker below applies inside a bucket too, so choosing *Title* re-orders the chats within each group.
 - **Branch** — git branch names (requires Chronicle; `chatwizard.chronicle.enableLocalIndex`)
 - **Work Item** — Jira / Azure DevOps / GitHub issue IDs extracted with `chatwizard.workItemPattern`
 - **Tag** — one group per tag (untagged sessions fall into their own bucket)
@@ -306,7 +306,7 @@ Use the toolbar icons to toggle grouping and change sort order.
 
 **Sort by** (toolbar → **Sort Sessions…**): a single button opens a picker that lists every option — the applied one is ticked:
 
-- **Date ↓ / ↑** — newest / oldest first
+- **Date ↓ / ↑** — most / least recently active first (a chat used minutes ago always comes first; equal activity falls back to the newer creation date)
 - **Workspace ↑ / ↓** — A → Z / Z → A
 - **Length ↓ / ↑** — most / fewest messages first
 - **Title ↑ / ↓** — A → Z / Z → A
@@ -588,7 +588,7 @@ A response arrives with its reasoning / tool-call text too, so an aborted run (n
 1. Press `Ctrl+F` or type in the search box in the sticky toolbar.
 2. The reader **loads the rest of the conversation automatically** (the counter says *Loading all messages…*) and re-runs the query when the last batch lands, so the counter and the ▲/▼ navigation cover the whole transcript — not just the rendered excerpt.
 3. Use the **whole-word** and **regex** toggles next to the search box to narrow the match; `Enter` jumps to the next hit, `Shift+Enter` to the previous one, and `Esc` clears the query.
-4. Picking an entity from the Entities row runs the same search and scrolls to the first occurrence.
+4. Picking an entity from the Entities row runs the same search and scrolls to the first occurrence; picking a pull request also reveals a clickable link that opens the PR on its platform.
 
 ### Load All Messages
 
@@ -695,11 +695,13 @@ The always-visible **Entities** row summarises what the conversation mentions an
 | Errors | `TypeError: Cannot read`, `SQLITE_BUSY`, `ENOENT`, `403 Forbidden` |
 | Decisions | "we chose", "the approach is" |
 | Uris | `https://example.com/docs`, `www.…` |
+| Pull Requests | `#123`, full PR/MR links (GitHub, GitLab, Bitbucket, Azure DevOps) |
 | LLM sub-types | Frameworks, APIs, Concepts, Tools, Languages |
 
 - **Type** lists only types that actually have values, sorted alphabetically.
-- **Entity** lists that type's values, de-duplicated and sorted; the internal `[type]` marker is stripped.
+- **Entity** lists that type's values, de-duplicated and sorted; the internal `[type]` marker is stripped. Pull requests keep their numeric order (`#2` before `#10`).
 - Picking a value fills the search box and jumps to its first occurrence in the transcript.
+- Picking a **pull request** also shows a clickable reference next to the dropdowns that opens the PR on its platform. When the number is not written in the chat (only the PR URL is), the reader retries the search with the URL's path (`/pull/123`, `/-/merge_requests/123`, …).
 - Sessions without entities keep the row visible in a disabled *No entities* state.
 
 Entities are also filterable from the MCP server: `chatwizard_search` accepts `entityType` and `entityValue`.
@@ -1399,12 +1401,14 @@ A second background job extracts structured entities from session content and st
 | Error codes | `SQLITE_BUSY`, `ENOENT`, `TypeError: Cannot read` |
 | Decision phrases | `"I decided to use"`, `"we chose"`, `"the approach is"` |
 | URIs | `http://www.google.com`, `https://example.com/docs`, `www.…` |
+| Pull requests | PR URLs on GitHub / GitLab / Bitbucket / Azure DevOps, plus bare `PR #123` mentions resolved against the session's repository (`https://github.com/owner/repo/pull/123`) |
 | Semantic entities (LLM) | Frameworks, APIs, Concepts, Tools, Languages — stored as `[type] value` |
 
 **In the session reader:** an always-visible one-line **Entities** row shows two dropdowns — `Entities [type] [entity]`:
 
-- **Type** — the entity types that were actually extracted (`Files`, `Functions`, `Errors`, `Decisions`, `Uris`, plus the LLM sub-types `Frameworks`, `APIs`, `Concepts`, `Tools`, `Languages`), sorted alphabetically. Only types with at least one value are listed. Each `[type] value` semantic entity is grouped under its own sub-type (`[tool] Docker` → **Tools**, `[language] TypeScript` → **Languages**); unknown prefixes become their own pluralized type.
-- **Entity** — the values of the selected type, sorted alphabetically (duplicates removed). The `[type]` marker is stripped, so the dropdown only shows the entity itself (e.g. `Docker`, not `[tool] Docker`). Picking a value fills the reader's search box with it and runs the search, so the webview scrolls to the first occurrence in the conversation.
+- **Type** — the entity types that were actually extracted (`Files`, `Functions`, `Errors`, `Decisions`, `Uris`, `Pull Requests`, plus the LLM sub-types `Frameworks`, `APIs`, `Concepts`, `Tools`, `Languages`), sorted alphabetically. Only types with at least one value are listed. Each `[type] value` semantic entity is grouped under its own sub-type (`[tool] Docker` → **Tools**, `[language] TypeScript` → **Languages**); unknown prefixes become their own pluralized type.
+- **Entity** — the values of the selected type, sorted alphabetically (duplicates removed). The `[type]` marker is stripped, so the dropdown only shows the entity itself (e.g. `Docker`, not `[tool] Docker`). Picking a value fills the reader's search box with it and runs the search, so the webview scrolls to the first occurrence in the conversation. Pull requests keep their numeric order (`#2` before `#10`); when two repositories in one session share a number, both values carry the repository (`owner/repo#123`).
+- **Pull request reference** — picking a PR additionally shows a clickable `#123 ↗` link next to the dropdowns; the click is handed to the extension host, which opens the PR page on its platform in your browser (only `http(s)` URLs are opened). When the chat only contains the PR *URL* and never `#123`, the reader retries the search with the URL path (`/pull/123`, `/merge_requests/123`, …), so the transcript still scrolls to the reference.
 
 When a session has no extracted entities the row stays visible with a disabled **No entities** state.
 

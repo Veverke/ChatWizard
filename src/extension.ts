@@ -28,6 +28,7 @@ import {
     getDateBucket,
     branchGroupKey,
 } from './views/sessionTreeProvider';
+import { sessionActivityIso } from './utils/sessionRecency';
 import { CodeBlockTreeProvider, CodeBlockFilter, CbSortMode, CodeBlockSessionRef, CbGroupMode } from './views/codeBlockTreeProvider';
 import { SessionWebviewPanel } from './views/sessionWebviewPanel';
 import { FullTextSearchEngine } from './search/fullTextEngine';
@@ -3099,7 +3100,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
             if (!groupItem?.bucketLabel) { return; }
             const { resolveSessionTitle } = await import('./utils/titleNormalizer.js');
             const summaries = provider.getSortedSummaries()
-                .filter(s => getDateBucket(s.updatedAt) === groupItem.bucketLabel);
+                .filter(s => getDateBucket(sessionActivityIso(s)) === groupItem.bucketLabel);
             if (summaries.length === 0) {
                 void vscode.window.showInformationMessage('No sessions found in this group.');
                 return;
@@ -4179,7 +4180,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
                 const all = provider.getSortedSummaries();
                 let ids: string[] = [];
                 if (item instanceof DateGroupTreeItem) {
-                    ids = all.filter(s => getDateBucket(s.updatedAt) === item.bucketLabel).map(s => s.id);
+                    ids = all.filter(s => getDateBucket(sessionActivityIso(s)) === item.bucketLabel).map(s => s.id);
                 } else if (item instanceof ContextGroupTreeItem) {
                     const pattern = vscode.workspace.getConfiguration('chatwizard').get<string>('workItemPattern', '');
                     ids = all.filter(s => {

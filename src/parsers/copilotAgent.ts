@@ -313,6 +313,28 @@ function firstLine(text: string): string {
 }
 
 /**
+ * The newest of the given ISO timestamps, ignoring missing/unparsable values.
+ *
+ * Used for the session's activity stamp: Copilot records it in more than one
+ * place (the `workspace.yaml` metadata and every `events.jsonl` event) and they
+ * disagree on a live chat, so "last activity" is the **maximum** fact known
+ * about the session, not whichever carrier happens to be read first. The
+ * original string is returned so a caller keeps the producer's exact format.
+ */
+function latestIso(...candidates: Array<string | undefined>): string | undefined {
+    let best: string | undefined;
+    let bestMs = Number.NEGATIVE_INFINITY;
+    for (const candidate of candidates) {
+        if (!candidate) { continue; }
+        const ms = Date.parse(candidate);
+        if (Number.isNaN(ms) || ms <= bestMs) { continue; }
+        best = candidate;
+        bestMs = ms;
+    }
+    return best;
+}
+
+/**
  * Reads the raw `workspace.yaml` metadata of an agent-host session.
  *
  * Returns an empty object when the file is missing or unreadable — a chat
@@ -852,17 +874,21 @@ export function parseCopilotAgentSession(
     // only place a chat *rename* is recorded (see `copilotAgentTitleFromMeta`).
     const meta: Record<string, string> = readCopilotAgentWorkspaceMeta(sessionDir);
 
-    const emptySession = (): Session => ({
-        id: sessionId,
-        title: 'Untitled Session',
-        source: 'copilot',
-        workspaceId: workspaceId ?? COPILOT_AGENT_WORKSPACE_ID,
-        workspacePath: meta['cwd'] || meta['git_root'] || undefined,
-        messages: [],
-        filePath: eventsFile,
-        createdAt: meta['created_at'] ?? new Date(0).toISOString(),
-        updatedAt: meta['updated_at'] ?? new Date(0).toISOString(),
-    });
+    const emptySession = (): Session => {
+        const createdAt = meta['created_at'] ?? new Date(0).toISOString();
+        return {
+            id: sessionId,
+            title: 'Untitled Session',
+            source: 'copilot',
+            workspaceId: workspaceId ?? COPILOT_AGENT_WORKSPACE_ID,
+            workspacePath: meta['cwd'] || meta['git_root'] || undefined,
+            messages: [],
+            filePath: eventsFile,
+            createdAt,
+            // Same rule as the full parse below: never before creation.
+            updatedAt: latestIso(meta['updated_at'], createdAt) ?? createdAt,
+        };
+    };
 
     // ── events.jsonl (required) ──────────────────────────────────────────────
     let raw: string;
@@ -1102,8 +1128,21 @@ export function parseCopilotAgentSession(
     const title = copilotAgentSourceTitle(sessionId, meta) ?? (firstLine(firstUser) || 'Untitled Session');
 
     let createdAt = meta['created_at'] || firstTs;
-    let updatedAt = meta['updated_at'] || lastTs;
+    // `updated_at` is the chat's last **activity**, not "when Copilot last
+    // rewrote `workspace.yaml`". That file stops being refreshed while the
+    // session goes on — measured on real agent sessions it can lag the
+    // transcript by weeks — so treating it as authoritative pinned a chat that
+    // was used minutes ago to the day it started: the Sessions view sorted it
+    // (and bucketed it, e.g. "Last Month") as an old chat, which is issue #112.
+    // The newest fact wins: the metadata rewrite, the last timestamped event,
+    // or the last timestamped message.
+    const lastMessageTs = [...messages].reverse().find(m => typeof m.timestamp === 'string' && m.timestamp.length > 0)?.timestamp;
+    let updatedAt = latestIso(meta['updated_at'], lastTs, lastMessageTs);
     if (!createdAt || !updatedAt) {
+        // A transcript with no timestamps at all still has a write time. `mtime`
+        // is only ever a *fallback*: a bulk touch (a backup tool, a checkout, a
+        // restore) moves it past the conversation, so it must never outrank a
+        // real event stamp.
         try {
             const mtime = fs.statSync(eventsFile).mtime.toISOString();
             if (!createdAt) { createdAt = mtime; }
@@ -1112,6 +1151,9 @@ export function parseCopilotAgentSession(
             // ignore — epoch fallback below
         }
     }
+    // Creation is the floor: a producer with a skewed clock must not make a chat
+    // look like it ended before it began.
+    updatedAt = latestIso(updatedAt, createdAt);
 
     return {
         session: {

@@ -11,9 +11,13 @@
 import * as assert from 'assert';
 import {
     buildEntityTypeGroups,
+    buildPullRequestGroup,
+    buildPullRequestSearchTerms,
     compareAlphabetically,
     normalizeEntityValues,
     parseSemanticValue,
+    PULL_REQUEST_GROUP_KEY,
+    PULL_REQUEST_GROUP_LABEL,
     semanticTypeLabel,
 } from '../../src/views/sessionEntities';
 import { SessionWebviewPanel } from '../../src/views/sessionWebviewPanel';
@@ -245,6 +249,109 @@ suite('sessionEntities – entity dropdown model', () => {
             assert.deepStrictEqual(buildEntityTypeGroups(entities({ semantic: ['[tool]   '] })), []);
         });
     });
+
+    suite('buildPullRequestGroup', () => {
+        test('returns nothing when the session references no PR', () => {
+            assert.strictEqual(buildPullRequestGroup(undefined), undefined);
+            assert.strictEqual(buildPullRequestGroup(null), undefined);
+            assert.strictEqual(buildPullRequestGroup([]), undefined);
+        });
+
+        test('lists PR numbers in numeric order with their platform URLs', () => {
+            const group = buildPullRequestGroup([
+                { number: 10, repo: 'o/r', host: 'github.com', url: 'https://github.com/o/r/pull/10' },
+                { number: 2, repo: 'o/r', host: 'github.com', url: 'https://github.com/o/r/pull/2' },
+            ]);
+            assert.strictEqual(group?.label, PULL_REQUEST_GROUP_LABEL);
+            assert.strictEqual(group?.key, PULL_REQUEST_GROUP_KEY);
+            assert.deepStrictEqual(group?.items, ['#2', '#10']);
+            assert.deepStrictEqual(group?.urls, {
+                '#2': 'https://github.com/o/r/pull/2',
+                '#10': 'https://github.com/o/r/pull/10',
+            });
+            assert.deepStrictEqual(group?.searchTerms, {
+                '#2': ['/pull/2'],
+                '#10': ['/pull/10'],
+            });
+        });
+
+        test('builds the URL-path fallback searched when `#n` is not in the chat', () => {
+            assert.deepStrictEqual(
+                buildPullRequestSearchTerms({ number: 7, url: 'https://github.com/o/r/pull/7' }),
+                ['/pull/7'],
+            );
+            assert.deepStrictEqual(
+                buildPullRequestSearchTerms({ number: 7, url: 'https://bitbucket.org/o/r/pull-requests/7' }),
+                ['/pull-requests/7'],
+            );
+            assert.deepStrictEqual(
+                buildPullRequestSearchTerms({ number: 7, url: 'https://gitlab.com/g/r/-/merge_requests/7' }),
+                ['/merge_requests/7'],
+            );
+            assert.deepStrictEqual(
+                buildPullRequestSearchTerms({ number: 7, url: 'https://dev.azure.com/org/P/_git/r/pullrequest/7' }),
+                ['/pullrequest/7'],
+            );
+            assert.deepStrictEqual(buildPullRequestSearchTerms({ number: 7 }), []);
+            assert.deepStrictEqual(buildPullRequestSearchTerms({ number: 7, url: 'https://example.com/x' }), []);
+        });
+
+        test('prepends the repository only when two repositories share a number', () => {
+            const group = buildPullRequestGroup([
+                { number: 5, repo: 'o/one', url: 'https://github.com/o/one/pull/5' },
+                { number: 5, repo: 'o/two', url: 'https://github.com/o/two/pull/5' },
+                { number: 6, repo: 'o/one', url: 'https://github.com/o/one/pull/6' },
+            ]);
+            assert.deepStrictEqual(group?.items, ['o/one#5', 'o/two#5', '#6']);
+            assert.strictEqual(group?.urls?.['o/two#5'], 'https://github.com/o/two/pull/5');
+        });
+
+        test('keeps a PR listed even when its platform URL is unknown', () => {
+            const group = buildPullRequestGroup([{ number: 8 }]);
+            assert.deepStrictEqual(group?.items, ['#8']);
+            assert.strictEqual(group?.urls, undefined);
+            assert.strictEqual(group?.searchTerms, undefined);
+        });
+
+        test('drops malformed entries and duplicates', () => {
+            const group = buildPullRequestGroup([
+                { number: Number.NaN },
+                { number: 0 },
+                { number: 3, repo: 'o/r' },
+                { number: 3, repo: 'o/r', url: 'https://github.com/o/r/pull/3' },
+            ] as never);
+            assert.deepStrictEqual(group?.items, ['#3']);
+            assert.deepStrictEqual(group?.urls, { '#3': 'https://github.com/o/r/pull/3' });
+        });
+    });
+
+    suite('buildEntityTypeGroups – pull requests', () => {
+        test('adds a Pull Requests group next to the other entity types', () => {
+            const groups = buildEntityTypeGroups(entities({
+                filePaths: ['src/a.ts'],
+                pullRequests: [{ number: 4, repo: 'o/r', url: 'https://github.com/o/r/pull/4' }],
+            }));
+            assert.deepStrictEqual(groups.map(g => g.label), ['Files', 'Pull Requests']);
+            const pullRequests = groups.find(g => g.label === PULL_REQUEST_GROUP_LABEL);
+            assert.deepStrictEqual(pullRequests?.items, ['#4']);
+            assert.deepStrictEqual(pullRequests?.urls, { '#4': 'https://github.com/o/r/pull/4' });
+            assert.deepStrictEqual(pullRequests?.searchTerms, { '#4': ['/pull/4'] });
+        });
+
+        test('keeps the numeric PR order inside the merged model', () => {
+            const groups = buildEntityTypeGroups(entities({
+                pullRequests: [
+                    { number: 9, repo: 'o/r', url: 'https://github.com/o/r/pull/9' },
+                    { number: 10, repo: 'o/r', url: 'https://github.com/o/r/pull/10' },
+                ],
+            }));
+            assert.deepStrictEqual(groups[0].items, ['#9', '#10']);
+        });
+
+        test('adds no PR group when the extractor found none', () => {
+            assert.deepStrictEqual(buildEntityTypeGroups(entities({ filePaths: ['a.ts'] })).length, 1);
+        });
+    });
 });
 
 suite('SessionWebviewPanel – entities row markup', () => {
@@ -288,8 +395,8 @@ suite('SessionWebviewPanel – entities row markup', () => {
 
     test('selecting an entity value seeds the search box and runs the search', () => {
         assert.ok(html.includes('function searchForEntity(value)'));
-        assert.ok(html.includes('srchInput.value = value;'));
-        assert.ok(html.includes('runSearch(value);'));
+        assert.ok(html.includes('srchInput.value = term;'));
+        assert.ok(html.includes('runSearch(term);'));
         assert.ok(html.includes("entValueSel.addEventListener('change'"));
     });
 
@@ -301,5 +408,40 @@ suite('SessionWebviewPanel – entities row markup', () => {
         assert.ok(html.includes("addPlaceholderOption(entTypeSel, 'No entities')"));
         assert.ok(html.includes('entTypeSel.disabled = true;'));
         assert.ok(html.includes('entValueSel.disabled = items.length === 0;'));
+    });
+
+    test('renders a hidden clickable reference next to the dropdowns', () => {
+        assert.ok(html.includes('id="entity-ref-link"'));
+        assert.ok(html.includes('#entity-ref-link {'));
+
+        const rowStart = html.indexOf('<div id="session-entities"');
+        const rowEnd = html.indexOf('</div>', rowStart);
+        const row = html.slice(rowStart, rowEnd);
+        assert.ok(row.includes('id="entity-ref-link"'), 'reference belongs to the entities row');
+        assert.ok(
+            row.indexOf('entity-value-select') < row.indexOf('entity-ref-link'),
+            'reference follows the value dropdown',
+        );
+    });
+
+    test('picking a PR moves to the chat reference and shows its platform link', () => {
+        assert.ok(html.includes('function showEntityRefLink(label, url)'));
+        assert.ok(html.includes('function hideEntityRefLink()'));
+        assert.ok(html.includes('function entityUrlOf(group, label)'));
+        assert.ok(html.includes('if (url) { showEntityRefLink(label, url); } else { hideEntityRefLink(); }'));
+        assert.ok(html.includes('searchForEntity(entitySearchTerms(group, label));'));
+    });
+
+    test('retries a PR search with its URL spelling when `#n` is not found', () => {
+        assert.ok(html.includes('function entitySearchTerms(group, label)'));
+        assert.ok(html.includes('group.searchTerms[label]'));
+        assert.ok(html.includes(
+            'if (cwMarks.length > 0 || cwMsgMarks.length > 0 || _pendingSearchQuery) { return; }',
+        ));
+    });
+
+    test('the reference link is opened by the host, not navigated in the webview', () => {
+        assert.ok(html.includes("vscode.postMessage({ type: 'openExternalUrl', url: url })"));
+        assert.ok(html.includes('e.preventDefault();'));
     });
 });

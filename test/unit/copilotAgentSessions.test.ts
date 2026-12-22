@@ -361,10 +361,76 @@ suite('Copilot agent-host — parseCopilotAgentSession', () => {
         assert.strictEqual(session.workspacePath, 'C:\\Repos\\Mine\\ChatWizard');
         assert.strictEqual(session.model, 'gpt-6-luna');
         assert.strictEqual(session.createdAt, '2026-11-12T23:23:17.872Z');
-        assert.strictEqual(session.updatedAt, '2026-11-12T23:23:47.027Z');
+        // Last ACTIVITY, not the metadata rewrite: `workspace.yaml` says
+        // 23:23:47 (issue #112 — Copilot stops refreshing that file while the
+        // chat goes on), while the transcript's last event is 23:23:56.
+        assert.strictEqual(session.updatedAt, '2026-11-12T23:23:56.000Z');
         assert.strictEqual(session.filePath, path.join(dir, 'events.jsonl'));
         assert.ok((session.fileSizeBytes ?? 0) > 0);
     });
+    // ── Last activity (issue #112) ───────────────────────────────────────────
+    //
+    // Copilot stops rewriting `workspace.yaml` long before a session ends: on a
+    // real index, 90 of 96 agent chats carried a metadata `updated_at` older
+    // than their own last turn (one by three weeks). Taking it as authoritative
+    // made a chat that was used minutes ago sort — and bucket ("Last Month") —
+    // as an old one. These pin the rule: the newest known fact wins, and the
+    // chat can never look older than its own creation.
+
+    test('a stale workspace.yaml updated_at does not hide later activity', () => {
+        const staleYaml = WORKSPACE_YAML.replace(
+            'updated_at: 2026-11-12T23:23:47.027Z',
+            'updated_at: 2026-11-01T08:00:00.000Z'
+        );
+        const dir = writeSession(root, SESSION_ID, EVENTS, staleYaml);
+
+        const { session } = parseCopilotAgentSession(dir);
+
+        assert.strictEqual(session.updatedAt, '2026-11-12T23:23:56.000Z',
+            'the transcript\'s last timestamped event is the last activity');
+    });
+
+    test('a workspace.yaml rewrite newer than the transcript still wins', () => {
+        const newerYaml = WORKSPACE_YAML.replace(
+            'updated_at: 2026-11-12T23:23:47.027Z',
+            'updated_at: 2026-11-20T09:30:00.000Z'
+        );
+        const dir = writeSession(root, SESSION_ID, EVENTS, newerYaml);
+
+        const { session } = parseCopilotAgentSession(dir);
+
+        assert.strictEqual(session.updatedAt, '2026-11-20T09:30:00.000Z',
+            'a later metadata rewrite is activity too');
+    });
+
+    test('updatedAt never precedes createdAt', () => {
+        const clockSkewYaml = WORKSPACE_YAML
+            .replace('created_at: 2026-11-12T23:23:17.872Z', 'created_at: 2026-11-30T00:00:00.000Z')
+            .replace('updated_at: 2026-11-12T23:23:47.027Z', 'updated_at: 2026-11-02T00:00:00.000Z');
+        const dir = writeSession(root, SESSION_ID, EVENTS, clockSkewYaml);
+
+        const { session } = parseCopilotAgentSession(dir);
+
+        assert.strictEqual(session.createdAt, '2026-11-30T00:00:00.000Z');
+        assert.strictEqual(session.updatedAt, '2026-11-30T00:00:00.000Z',
+            'creation is the floor of activity');
+    });
+
+    test('a transcript without any timestamp falls back to the file mtime', () => {
+        const untimed = [
+            { type: 'session.start', data: { selectedModel: 'gpt-6-luna' }, id: 'u1' },
+            { type: 'user.message', data: { content: 'no timestamps anywhere' }, id: 'u2' },
+        ];
+        const dir = writeSession(root, SESSION_ID, untimed, null);
+
+        const { session } = parseCopilotAgentSession(dir);
+
+        const mtime = fs.statSync(path.join(dir, 'events.jsonl')).mtime.toISOString();
+        assert.strictEqual(session.updatedAt, mtime);
+        assert.strictEqual(session.createdAt, mtime);
+    });
+
+
 
     test('renders user/assistant turns and keeps tool-only turns as chip-only messages', () => {
         const dir = writeSession(root, SESSION_ID, EVENTS);

@@ -23,6 +23,7 @@ function makeSession(overrides: Partial<Session> & { id: string }): Session {
         workspaceId: 'ws',
         workspacePath: '/ws',
         filePath: `/ws/${overrides.id}.jsonl`,
+        chronicleData: overrides.chronicleData,
     };
 }
 
@@ -225,6 +226,57 @@ suite('entityExtractor', () => {
             });
             const result = extractEntities(session);
             assert.ok(result.filePaths.length <= 50);
+        });
+
+        test('identifies pull requests from PR URLs in the conversation', () => {
+            const session = makeSession({
+                id: 's1',
+                messages: [
+                    msg('user', 'I opened https://github.com/Veverke/ChatWizard/pull/42 for this.'),
+                ],
+            });
+            assert.deepStrictEqual(extractEntities(session).pullRequests, [{
+                number: 42,
+                repo: 'Veverke/ChatWizard',
+                host: 'github.com',
+                url: 'https://github.com/Veverke/ChatWizard/pull/42',
+            }]);
+        });
+
+        test('turns a bare `PR #12` into a platform link using the session repository', () => {
+            const session = makeSession({
+                id: 's1',
+                messages: [msg('assistant', 'Raised PR #12 and asked for a review.')],
+                chronicleData: {
+                    overview: null,
+                    workDone: null,
+                    technicalDetails: null,
+                    nextSteps: null,
+                    createdAt: null,
+                    repository: 'Veverke/ChatWizard',
+                },
+            });
+            const pullRequests = extractEntities(session).pullRequests ?? [];
+            assert.strictEqual(pullRequests.length, 1);
+            assert.strictEqual(pullRequests[0].number, 12);
+            assert.strictEqual(pullRequests[0].url, 'https://github.com/Veverke/ChatWizard/pull/12');
+        });
+
+        test('finds PR references in the session title too', () => {
+            const session = makeSession({
+                id: 's1',
+                title: 'Review PR #7',
+                messages: [msg('user', 'Take a look when you can.')],
+            });
+            assert.deepStrictEqual(
+                extractEntities(session).pullRequests?.map(pr => pr.number),
+                [7],
+            );
+        });
+
+        test('reports no pull requests when none are mentioned', () => {
+            const session = makeSession({ id: 's1', messages: [msg('user', 'Just chatting.')] });
+            assert.deepStrictEqual(extractEntities(session).pullRequests, []);
         });
     });
 });

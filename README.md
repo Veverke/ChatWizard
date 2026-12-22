@@ -103,7 +103,7 @@ Plus: a rich **session reader**, **file-centric history** (which sessions touche
 - **In-transcript search** that automatically loads the *entire* conversation (not just the first 50 messages) before reporting matches, plus a **Load all messages** button.
 - **Actions shown in the turn** — a `command` chip (command line, exit code, output summary) and a `fileEdit` chip (its diff) sit inside the reply that performed them, so the transcript answers "what did this reply actually run?" without a second summary row.
 - **Remove a turn** you do not want to keep: the conversation and every index update accordingly, while an **original full conversation** link can always rebuild the untouched chat from the local database.
-- **Entities** row: auto-extracted files, functions, errors, decisions, URIs and LLM-detected tools/frameworks/languages — pick one and the reader jumps to it.
+- **Entities** row: auto-extracted files, functions, errors, decisions, URIs, **pull requests** and LLM-detected tools/frameworks/languages — pick one and the reader jumps to it; a PR also gets a clickable link that opens it on its platform.
 
 ### ♻️ Reuse instead of re-asking
 
