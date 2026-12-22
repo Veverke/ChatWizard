@@ -354,7 +354,7 @@ All active filters are reflected in the view title; the same button clears them.
 Ctrl+Shift+P → Chat Wizard: Filter & Sort… → Filter Sessions… → Session contains…
 ```
 
-Type a query and the QuickPick lists the matching sessions with the matching snippet — **as a preview only**:
+Type a query and the QuickPick lists the matching sessions with the matching snippet and the session's match count (`3 matches`) — **as a preview only**:
 
 - clicking (or pressing Enter on) a result does **not** open it; the rows are there so you can judge the query,
 - the **✓ OK** button in the search box applies the search: the Sessions view then shows **only the matching sessions** (`⊘ contains:"your query"` appears in the view title),
@@ -717,7 +717,7 @@ Two search modes let you find past sessions: keyword-based full-text search and 
 
 **Keyboard shortcut:** Open via `Ctrl+Shift+P` → **Chat Wizard: Search… → Full-Text Search**
 
-Results show a snippet from the matching message with the match highlighted, labelled as `You:` or `Copilot:` (etc.).  
+Results show a snippet from the matching message with the match highlighted, labelled as `You:` or `Copilot:` (etc.), and each row says how many messages in that session matched (`3 matches`).  
 Selecting a result opens the session scrolled to the matching message.
 
 **Examples:**
@@ -738,7 +738,7 @@ Selecting a result opens the session scrolled to the matching message.
 - **Source** — cycles `All → Copilot → Claude → Antigravity → Cursor → Cline → Roo Code → Windsurf → Aider → All`. Other sources (Continue.dev, Amazon Q, Gemini Code Assist, Tabnine) are still searched under **All**.
 - **Role** — All / Prompts only / Responses only.
 
-> When results are truncated, a banner reports *Showing top N of M results — refine your query*. Regex queries are also time-boxed per session to keep pathological patterns from freezing the window.
+> When results are truncated, a banner reports *Showing top N of M results — refine your query*. The per-row match count (`3 matches`) is counted across every match, not just the results the banner could show. Regex queries are also time-boxed per session to keep pathological patterns from freezing the window.
 
 **While the index is still loading.** Sessions are indexed as they are read on startup, so the panel says so instead of showing a bare empty list:
 

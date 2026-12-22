@@ -325,7 +325,11 @@ suite('Search scenarios — workspace isolation', () => {
         engine.index(makeSession('s-devops', makeTranscript('PR #148 merged into main'), { workspaceId: 'c:/src/devops' }));
 
         const scoped = engine.search({ text: '148', filter: { workspaceId: 'c:/src/elsewhere' } });
-        assert.deepStrictEqual(scoped, { results: [], totalCount: 0 });
+        assert.strictEqual(scoped.totalCount, 0);
+        assert.deepStrictEqual(scoped.results, []);
+        // Counts are taken over the whole result set, so a miss also reports an
+        // empty per-session count map.
+        assert.strictEqual(scoped.matchesBySession?.size, 0);
     });
 
     test('the workspace folder path is not chat content — filter by workspace instead', () => {

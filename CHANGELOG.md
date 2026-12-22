@@ -2,6 +2,13 @@
 
 ## [Unreleased]
 
+### Search — every result row says how many matches its session has
+
+- **What the user saw.** A preview row showed one snippet under the session title (`You: …`), so a chat that matched in five messages looked exactly like one that mentioned the term once. Telling two rows apart meant opening them.
+- **Why the obvious count would be wrong.** `buildSearchItems()` de-duplicates the hits to one row per session (its best-scoring hit), and nothing carried how many hits that session had. Counting `response.results` in the panel is close but under-reports: `FullTextSearchEngine.search()` caps the list at **MAX_RESULTS (500) before sorting**, so a session's remaining hits can fall outside the returned window — the row would read `1 match` for a chat that matched seven times.
+- **What it does now.** `search()` counts matches per session over the **whole** result set, before the cap, and returns it as `SearchResponse.matchesBySession`; `buildSearchItems()` appends `3 matches` (singular `1 match`) to the row's description, next to the workspace and the date. Both surfaces that share the builder — **Chat Wizard: Search…** and the **Session contains…** preview — show it. A hand-built response without the map falls back to `countMatchesBySession()`, which counts the hits the response does carry.
+- **Covered by** new cases in `test/e2e/searchPanelFilter.test.ts` (plural/singular wording, the `countMatchesBySession()` fallback, and a capped response that still reports a session's full count) and `test/e2e/searchResultSorting.test.ts` (603 hits across 601 sessions still report `busy` = 3 after the 500-result cap, and the map covers all 600 capped sessions). The `searchPanelFilter` suites were also unreachable until now — `visibleSessionIds()`'s body was split around them, nesting every suite in a function that never runs — so they now execute.
+
 ### Updates — an installed Chat Wizard can now update itself, including a VSIX install
 
 - **What the user saw.** A build installed from a VSIX never moved on by itself. VS Code installs a VSIX with `installGivenVersion`, records it as a **pinned** extension, and `shouldAutoUpdateExtension()` refuses to update a pinned extension — so the per-extension **Auto Update** switch starts off and `extensions.autoUpdate: true` does not override it (issue #147). No extension API can flip that switch, so the old notification could only *offer* the Marketplace page, and a user who dismissed it was asked again the next day.

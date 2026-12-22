@@ -356,6 +356,15 @@ export class FullTextSearchEngine {
 
         const totalCount = results.length;
 
+        // Matches per session over the *whole* result set — counted before the
+        // cap below, because the preview list drops every hit past MAX_RESULTS:
+        // counting the returned window instead would report `1 match` for a
+        // session whose other hits fell outside it.
+        const matchesBySession = new Map<string, number>();
+        for (const result of results) {
+            matchesBySession.set(result.sessionId, (matchesBySession.get(result.sessionId) ?? 0) + 1);
+        }
+
         // Cap to MAX_RESULTS before sort to keep sort complexity O(MAX_RESULTS log MAX_RESULTS).
         const toSort = totalCount > MAX_RESULTS ? results.slice(0, MAX_RESULTS) : results;
 
@@ -378,7 +387,7 @@ export class FullTextSearchEngine {
             return bUpdated < aUpdated ? -1 : bUpdated > aUpdated ? 1 : 0;
         });
 
-        return { results: toSort, totalCount };
+        return { results: toSort, totalCount, matchesBySession };
     }
 
     // ── Private helpers ──────────────────────────────────────────────────────
