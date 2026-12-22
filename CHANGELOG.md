@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+### Reader — navigating between search results jumps straight to the match
+
+- **What the user saw.** Pressing Enter / the ▲▼ buttons in a saved chat's search box did not reliably move the chat to the highlighted text — it lagged behind, and with many matches it sometimes did not move at all. Hits inside a tool-call / command chip or a filtered-out turn were counted but scrolling to them showed nothing.
+- **Why it lagged.** The active hit was revealed with `scrollIntoView({ behavior: 'smooth', block: 'center' })` — the only smooth scroll in the reader, and every rapid keypress cancels the animation the previous press started, so the viewport never catches up. Each press also re-applied the active class to **every** mark (`cwMarks.forEach`), an O(n) style invalidation over the whole result set.
+- **Why some hits "would not scroll".** Search marked text inside collapsed block chips (`<details class="cw-block-chip">`), inside clipped payload boxes (`pre.cw-block-pre`, `max-height: 320px; overflow: auto`) and inside turns hidden by the role filter (`display: none`). `scrollIntoView` on such a node is a no-op, so the counter advanced while the page stood still.
+- **What it does now.** Navigation uses the same instant `cwScrollTo()` helper as every other jump and scrolls **only when the match is not already in the visible area** — below the sticky toolbar and above the viewport bottom, with the toolbar height subtracted, and an `elementFromPoint` check so a hit clipped inside a scrolled-out payload box still counts as off-screen. Before scrolling, collapsed chips above the hit are opened and the inner payload box is scrolled to it. Only the previous and the new hit are re-styled. Turns hidden by the role filter are skipped by both search stages, and changing the filter re-runs the active search so the counter always matches what is on screen.
+- **Covered by** the new `test/unit/sessionWebviewPanel.searchNav.test.ts` (7 cases against the real shell script: instant scroll, no movement for an on-screen hit, O(1) re-styling, the sticky-toolbar/clip-aware visibility test, chip reveal, and filtered turns being excluded).
+
 ### Search — every result row says how many matches its session has
 
 - **What the user saw.** A preview row showed one snippet under the session title (`You: …`), so a chat that matched in five messages looked exactly like one that mentioned the term once. Telling two rows apart meant opening them.
