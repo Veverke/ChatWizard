@@ -724,13 +724,27 @@ Selecting a result opens the session scrolled to the matching message.
 |------|-------|
 | Find sessions about a specific error | `ECONNREFUSED 5432` |
 | Find all sessions where you asked about migrations | `database migration` |
+| Find the chat that reviewed a PR | `148` |
+| Find a chat from a link you remember | `github.com/acme/devops/pull/148` |
 | Regex search for a function name | `/handleAuthError` |
+
+**What matches:** plain text is matched case-insensitively as a *phrase* — `refuses to start` finds the exact wording, while `docker start` (same words, different order) does not. Punctuation, numbers, file paths and URLs are matched literally, so `#148`, `/pull/148`, `src/devops/pipeline.yml` and `C++` all work. A term used by **only one** chat (a PR number, an error id, a URL slug, a title word) is just as searchable as a common one — rare terms are not filtered out of the index.
+
+> Typing a single character (`a`) returns nothing on purpose: it would match every chat.
 
 **Filters available in the search QuickPick:**
 - **Source** — cycles `All → Copilot → Claude → Antigravity → Cursor → Cline → Roo Code → Windsurf → Aider → All`. Other sources (Continue.dev, Amazon Q, Gemini Code Assist, Tabnine) are still searched under **All**.
 - **Role** — All / Prompts only / Responses only.
 
 > When results are truncated, a banner reports *Showing top N of M results — refine your query*. Regex queries are also time-boxed per session to keep pathological patterns from freezing the window.
+
+**While the index is still loading.** Sessions are indexed as they are read on startup, so the panel says so instead of showing a bare empty list:
+
+- `⏳ Building the search index…` — nothing is searchable yet;
+- `⏳ No matches yet — the search index is still loading` with the `x of y sessions indexed` count;
+- `⏳ Index still loading — more matches may appear` above results that are already found.
+
+The query is re-run automatically while the index fills up, so results appear without retyping. A genuinely empty result is explicit: *No matches for "…"* with the number of sessions searched, and a hint that `/` switches to regex mode.
 
 **Same search, as a filter.** The Sessions view's **Filter Sessions… → Session contains…** opens this QuickPick in filter mode: the rows are a preview, a **✓ OK** button replaces click-to-open, and accepting keeps those sessions in the tree. See [Session contains…](#session-contains).
 

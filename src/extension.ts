@@ -32,6 +32,7 @@ import { CodeBlockTreeProvider, CodeBlockFilter, CbSortMode, CodeBlockSessionRef
 import { SessionWebviewPanel } from './views/sessionWebviewPanel';
 import { FullTextSearchEngine } from './search/fullTextEngine';
 import { SearchPanel } from './search/searchPanel';
+import type { SearchIndexStatus } from './search/types';
 import { AnnotationSearchPanel } from './search/annotationSearchPanel';
 import { registerExportCommands, performExport } from './export/exportCommands';
 import { exportSessionAsHtml } from './export/sessionHtmlExporter';
@@ -722,6 +723,29 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     // The batch event fired by batchUpsert() (inside startWatcher) will index all sessions.
     const engine = new FullTextSearchEngine();
     engine.setMetadataGetter(id => index.getSidecarMeta(id));
+    /**
+     * True until the first session batch has been indexed.
+     *
+     * Sessions reach the engine progressively (cache restore upserts, then the
+     * watcher's initial batch, then the archive restore batch), so a search issued
+     * during startup only covers part of the history. Search surfaces read this via
+     * {@link getSearchIndexStatus} so they can say "still indexing" instead of
+     * rendering an empty list that looks like "no matches".
+     */
+    let searchIndexLoading = true;
+    const getSearchIndexStatus = (): SearchIndexStatus => {
+        const indexedSessions = engine.size;
+        return {
+            indexedSessions,
+            // While loading, the view may already know about sessions the engine has
+            // not received yet. Once loading is over the engine is authoritative, so
+            // a stray summary can never leave the panel spinning "still indexing".
+            totalSessions: searchIndexLoading
+                ? Math.max(indexedSessions, index.getAllSummaries().length)
+                : indexedSessions,
+            isIndexing: searchIndexLoading,
+        };
+    };
     // Incremental updates: only re-index the changed session instead of full rebuild
     const searchIndexListener = index.addTypedChangeListener((event) => {
         if (event.type === 'upsert') {
@@ -730,6 +754,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
             engine.remove(event.sessionId);
         } else if (event.type === 'batch') {
             for (const session of event.sessions) { engine.index(session); }
+            searchIndexLoading = false;
             const stats = engine.indexStats();
             channel.appendLine(
                 `[Chat Wizard] Search index ready — ` +
@@ -740,6 +765,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
             );
         } else if (event.type === 'clear') {
             engine.clear();
+            searchIndexLoading = true;
         }
     });
     context.subscriptions.push(searchIndexListener);
@@ -1968,6 +1994,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
                         );
                     },
                     current.content,
+                    getSearchIndexStatus,
                 );
                 // The filter is applied asynchronously by the OK button above.
                 return;
@@ -2825,7 +2852,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     context.subscriptions.push(
         vscode.commands.registerCommand('chatwizard.search', () => {
             telemetry.record('search.opened');
-            SearchPanel.show(context, index, engine);
+            SearchPanel.show(context, index, engine, { getIndexStatus: getSearchIndexStatus });
         })
     );
 
@@ -3903,6 +3930,9 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
         watcher = w;
         watcherRef.current = w;
         context.subscriptions.push(w);
+        // The initial batch normally clears this flag; do it here too so a failed
+        // batch event can never leave the search panel reporting "still indexing".
+        searchIndexLoading = false;
 
         // ── Feature: Automatic chat-history classification ─────────────────────
         // Started after the initial index pass so the first (delayed) run sees the

@@ -78,3 +78,21 @@ export interface SearchResponse {
     /** Total matches found before any cap was applied; equals results.length if no truncation */
     totalCount: number;
 }
+
+/**
+ * Readiness of the keyword index.
+ *
+ * Sessions reach the index progressively — restored cache entries are upserted as
+ * they are read, the watcher publishes one batch after its first scan and the
+ * archive restore publishes another — so a search issued during startup sees a
+ * partial index. Search surfaces use this to say so instead of showing an empty
+ * list that is indistinguishable from "no matches".
+ */
+export interface SearchIndexStatus {
+    /** Sessions already indexed and therefore searchable. */
+    indexedSessions: number;
+    /** Sessions the index is expected to hold once loading finishes (≥ indexedSessions). */
+    totalSessions: number;
+    /** True while sessions are still being discovered/parsed. */
+    isIndexing: boolean;
+}
