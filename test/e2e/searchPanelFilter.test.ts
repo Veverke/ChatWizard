@@ -11,7 +11,7 @@
 
 import * as assert from 'assert';
 
-import { buildSearchItems, collectMatchedSessionIds } from '../../src/search/searchPanel';
+import { buildSearchItems, collectMatchedSessionIds, countMatchesBySession } from '../../src/search/searchPanel';
 import { FullTextSearchEngine } from '../../src/search/fullTextEngine';
 import { SearchResponse, SearchResult } from '../../src/search/types';
 import { SessionIndex } from '../../src/index/sessionIndex';
@@ -53,8 +53,12 @@ function makeHit(overrides: Partial<SearchResult> = {}): SearchResult {
     };
 }
 
-function makeResponse(results: SearchResult[], totalCount = results.length): SearchResponse {
-    return { results, totalCount };
+function makeResponse(
+    results: SearchResult[],
+    totalCount = results.length,
+    matchesBySession?: Map<string, number>,
+): SearchResponse {
+    return { results, totalCount, matchesBySession };
 }
 
 function makeSession(id: string, userContent: string, assistantContent = 'Sure.'): Session {
@@ -76,6 +80,12 @@ function makeSession(id: string, userContent: string, assistantContent = 'Sure.'
 
 async function visibleSessionIds(provider: SessionTreeProvider): Promise<string[]> {
     const rootChildren = await provider.getChildren(undefined);
+    const ids: string[] = [];
+    for (const child of rootChildren) {
+        if (child instanceof SessionTreeItem) { ids.push(child.summary.id); }
+    }
+    return ids.sort();
+}
 
 // ---------------------------------------------------------------------------
 // collectMatchedSessionIds
@@ -106,6 +116,27 @@ suite('collectMatchedSessionIds', () => {
 });
 
 // ---------------------------------------------------------------------------
+// countMatchesBySession
+// ---------------------------------------------------------------------------
+
+suite('countMatchesBySession', () => {
+    test('counts one match per hit, per session', () => {
+        const counts = countMatchesBySession([
+            makeHit({ sessionId: 'a' }),
+            makeHit({ sessionId: 'b' }),
+            makeHit({ sessionId: 'a', messageIndex: 4 }),
+        ]);
+
+        assert.strictEqual(counts.get('a'), 2);
+        assert.strictEqual(counts.get('b'), 1);
+    });
+
+    test('returns an empty map for an empty result list', () => {
+        assert.strictEqual(countMatchesBySession([]).size, 0);
+    });
+});
+
+// ---------------------------------------------------------------------------
 // buildSearchItems (preview rows)
 // ---------------------------------------------------------------------------
 
@@ -120,6 +151,39 @@ suite('buildSearchItems — Session contains… preview', () => {
         assert.strictEqual(items.length, 1);
         assert.strictEqual(items[0].summary.id, 'sess-1');
         assert.strictEqual(items[0].result.score, 9, 'the highest-scoring hit represents the session');
+    });
+
+    test('the description says how many matches the session has', () => {
+        const summary = makeSummary();
+        const items = buildSearchItems(makeResponse([
+            makeHit({ score: 9 }),
+            makeHit({ score: 4, messageIndex: 5 }),
+            makeHit({ score: 1, messageIndex: 7 }),
+        ]), new Map([[summary.id, summary]]));
+
+        assert.strictEqual(items.length, 1);
+        assert.ok(items[0].description?.includes('3 matches'), `description was: ${items[0].description}`);
+    });
+
+    test('a single match is worded in the singular', () => {
+        const summary = makeSummary();
+        const items = buildSearchItems(makeResponse([makeHit()]), new Map([[summary.id, summary]]));
+
+        assert.ok(items[0].description?.includes('1 match'), `description was: ${items[0].description}`);
+        assert.ok(!items[0].description?.includes('1 matches'), `description was: ${items[0].description}`);
+    });
+
+    test('a capped response still reports every match of a session', () => {
+        // The engine counts before capping at MAX_RESULTS, so a row must not
+        // read "1 match" for a session whose other hits fell outside the window.
+        const summary = makeSummary();
+        const items = buildSearchItems(
+            makeResponse([makeHit()], 900, new Map([[summary.id, 7]])),
+            new Map([[summary.id, summary]]),
+        );
+
+        assert.strictEqual(items.length, 2, 'banner + one preview row');
+        assert.ok(items[1].description?.includes('7 matches'), `description was: ${items[1].description}`);
     });
 
     test('label carries the source icon and the session title', () => {
@@ -171,13 +235,6 @@ suite('buildSearchItems — Session contains… preview', () => {
         assert.strictEqual(items.length, 0);
     });
 });
-
-    const ids: string[] = [];
-    for (const child of rootChildren) {
-        if (child instanceof SessionTreeItem) { ids.push(child.summary.id); }
-    }
-    return ids.sort();
-}
 
 // ---------------------------------------------------------------------------
 // End to end: search response → filter → Sessions view

@@ -44,6 +44,8 @@ export interface SearchPanelOptions {
 /**
  * Maps a raw search response to QuickPick items — at most one item per session
  * (results arrive score-descending, so the first hit per session is the best).
+ * Each row's description names how many matches its session has, so a chat that
+ * matched in five messages is not mistaken for a one-line mention.
  * Pure function: no VS Code API calls.
  */
 export function buildSearchItems(
@@ -51,6 +53,11 @@ export function buildSearchItems(
     summaryMap: Map<string, SessionSummary>,
 ): SearchResultItem[] {
     const items: SearchResultItem[] = [];
+
+    // Prefer the engine's counts: it counts every match before capping at
+    // MAX_RESULTS, so a session whose other hits were truncated out of
+    // `response.results` still reports its real count.
+    const matchCounts = response.matchesBySession ?? countMatchesBySession(response.results);
 
     if (response.totalCount > response.results.length) {
         items.push({
@@ -75,7 +82,9 @@ export function buildSearchItems(
         const label = `${srcIcon}  ${summary.title}`;
 
         const workspace = summary.workspacePath ?? summary.workspaceId;
-        const description = `${workspace}  ·  ${summary.updatedAt.slice(0, 10)}`;
+        // Every row stands for one session; say how many of its messages matched.
+        const matches = matchCounts.get(result.sessionId) ?? 1;
+        const description = `${workspace}  ·  ${summary.updatedAt.slice(0, 10)}  ·  ${matches} match${matches === 1 ? '' : 'es'}`;
 
         // Prefix snippet with which side of the conversation matched
         const assistantName = friendlySourceName(summary.source);
@@ -93,6 +102,23 @@ export function buildSearchItems(
     }
 
     return items;
+}
+
+/**
+ * Matches per session in a result list.
+ *
+ * The fallback used when a {@link SearchResponse} carries no
+ * `matchesBySession` (a hand-built response or a test): every hit the response
+ * holds is one match for its session. Note that `SearchResponse.results` is
+ * capped at MAX_RESULTS, so counts obtained this way only cover what was
+ * returned — `FullTextSearchEngine.search()` supplies the complete counts.
+ */
+export function countMatchesBySession(results: readonly SearchResult[]): Map<string, number> {
+    const counts = new Map<string, number>();
+    for (const result of results) {
+        counts.set(result.sessionId, (counts.get(result.sessionId) ?? 0) + 1);
+    }
+    return counts;
 }
 
 /**

@@ -295,7 +295,7 @@ suite('Analytics aggregate — incremental updates stay exact (HP-4)', () => {
         assert.deepStrictEqual(data.topTerms, []);
     });
 
-    test('tied updatedAt values keep the index order (insertion after equal values)', () => {
+    test('tied updatedAt values land exactly where the index puts them', () => {
         const index = new SessionIndex();
         const service = new AnalyticsService(index);
         const tied = '2026-03-15T12:00:00.000Z';
@@ -315,6 +315,19 @@ suite('Analytics aggregate — incremental updates stay exact (HP-4)', () => {
             legacyAnalytics(index).longestByTokens.map(m => m.sessionId),
             'equal totals must be ordered like the index reports them',
         );
+
+        // A tie is ordered by creation date, then by id (issue #112) — not by the
+        // order the upserts happened to arrive in. Insert an id that sorts
+        // *before* the rows already mirrored, and the aggregate must still match
+        // a from-scratch build.
+        index.upsert(makeSession(4, { id: 'tie-z', updatedAt: tied }));
+        service.getAnalytics();
+        assert.deepStrictEqual(service.getAnalytics(), legacyAnalytics(index),
+            'an appended tie keeps the index order');
+
+        index.upsert(makeSession(5, { id: 'tie-a2', updatedAt: tied }));
+        assert.deepStrictEqual(service.getAnalytics(), legacyAnalytics(index),
+            'a tie that sorts before its neighbours is inserted, not appended');
     });
 
     test('a sidecar custom title reaches the aggregate exactly like the engine', () => {

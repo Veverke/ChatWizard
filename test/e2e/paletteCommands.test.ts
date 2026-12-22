@@ -82,6 +82,7 @@ const EXPECTED_LEAF_COMMANDS: ReadonlySet<string> = new Set([
     'chatwizard.setupGlobalInstructions',
     'chatwizard.connectCopilot',
     'chatwizard.showFileHistory',
+    'chatwizard.checkForUpdates',
 ]);
 
 // Authoritative set of top-level category command IDs contributed to the palette.

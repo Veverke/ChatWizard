@@ -289,14 +289,14 @@ Sessions appear as a list. Click any session to open it in a Markdown reader wit
 
 The tree renders **200 rows at a time**. When a filter or grouping still has more matches, a **Load More Sessions** row sits at the bottom of the list; clicking it runs `chatwizard.loadMoreSessions` and appends the next 200 sessions. Changing a filter, sort order or grouping resets the view to the first 200.
 
-Every row carries its metadata to the right of the title: the workspace folder, the **local date and time of the last chat turn** (`16-Jul-26 14:32`), the message count and the file size — so two chats that share a title (two `Untitled Session`s, two `Refactor auth flow`s) are still told apart at a glance. Hovering the row labels the same stamp **Last turn** and adds how fresh it is (`5 min ago`, `3 h ago`, `2 d ago`) while the turn is less than a week old. The timestamp is the session's `updatedAt` — the same value the view sorts and groups by — and it is re-rendered whenever a chat changes, so a conversation you are having right now keeps moving up the list with its time advancing.
+Every row carries its metadata to the right of the title: the workspace folder, the **local date and time of the last chat turn** (`16-Jul-26 14:32`), the message count and the file size — so two chats that share a title (two `Untitled Session`s, two `Refactor auth flow`s) are still told apart at a glance. Hovering the row labels the same stamp **Last turn** and adds how fresh it is (`5 min ago`, `3 h ago`, `2 d ago`) while the turn is less than a week old. The timestamp is the session's **last activity** — the newest of the turn timestamps the source recorded (for a Copilot agent chat that is the last event in its transcript, even when Copilot's own metadata file stopped being updated) — and it is re-rendered whenever a chat changes, so a conversation you are having right now keeps moving up the list with its time advancing. It is the same value the view sorts and groups by.
 
 ### Sorting & Grouping
 
 Use the toolbar icons to toggle grouping and change sort order.
 
 **Group by** (toolbar → **Group Sessions…**):
-- **Date** — Today / Yesterday / This Week / This Month / Older
+- **Date** — This Week / Last Week / This Month / Last Month / then one bucket per calendar month (`March 2025`). Each bucket is ordered by **last activity**, newest first, with the newer **creation date** breaking a tie; the sort picker below applies inside a bucket too, so choosing *Title* re-orders the chats within each group.
 - **Branch** — git branch names (requires Chronicle; `chatwizard.chronicle.enableLocalIndex`)
 - **Work Item** — Jira / Azure DevOps / GitHub issue IDs extracted with `chatwizard.workItemPattern`
 - **Tag** — one group per tag (untagged sessions fall into their own bucket)
@@ -306,7 +306,7 @@ Use the toolbar icons to toggle grouping and change sort order.
 
 **Sort by** (toolbar → **Sort Sessions…**): a single button opens a picker that lists every option — the applied one is ticked:
 
-- **Date ↓ / ↑** — newest / oldest first
+- **Date ↓ / ↑** — most / least recently active first (a chat used minutes ago always comes first; equal activity falls back to the newer creation date)
 - **Workspace ↑ / ↓** — A → Z / Z → A
 - **Length ↓ / ↑** — most / fewest messages first
 - **Title ↑ / ↓** — A → Z / Z → A
@@ -354,7 +354,7 @@ All active filters are reflected in the view title; the same button clears them.
 Ctrl+Shift+P → Chat Wizard: Filter & Sort… → Filter Sessions… → Session contains…
 ```
 
-Type a query and the QuickPick lists the matching sessions with the matching snippet — **as a preview only**:
+Type a query and the QuickPick lists the matching sessions with the matching snippet and the session's match count (`3 matches`) — **as a preview only**:
 
 - clicking (or pressing Enter on) a result does **not** open it; the rows are there so you can judge the query,
 - the **✓ OK** button in the search box applies the search: the Sessions view then shows **only the matching sessions** (`⊘ contains:"your query"` appears in the view title),
@@ -493,6 +493,8 @@ After each successful parse, the raw session content is saved to `<extension glo
 
 Archived sessions appear in the Sessions panel with a **`· archived`** suffix and a tooltip: _"This session is no longer available from its source — served from ChatWizard archive."_
 
+> **Reopening the source chat.** An archived session is one the source tool no longer has, so **▶ Open Original Chat** refuses it and points at the archive copy instead. The same is true for a chat you archived manually: the source file is deleted by design.
+
 **Show Archive Statistics:**
 ```
 Ctrl+Shift+P → Chat Wizard: Settings… → Show Archive Statistics
@@ -524,6 +526,7 @@ Right-click any session for the full action menu:
 | Export Session to Markdown | Save this session as a `.md` file |
 | Export Selected… | Export the current multi-selection |
 | Inject as Context… | Export the session and open a new Copilot Chat pre-filled with it |
+| Open Original Chat | Jump back into the conversation: GitHub Copilot chats reopen in their chat session (VS Code 1.147+), Claude Code chats resume with `claude --resume <id>` in that folder. Other sources and archived chats fall back to the file |
 | Reveal in Explorer | Open the file's folder in your OS file explorer, with the source file selected |
 | Archive Session | Force an immediate archive snapshot |
 | Delete Archived Session | Remove the archive copy (the live session is unaffected) |
@@ -544,7 +547,7 @@ Click any session to open it in the **session reader** — a syntax-highlighted,
 
 ### Reader Layout
 
-- **Header** — source badge, title, workspace, date, model, message count, token estimate, status chip, tag chips, AI summary, and — when something was removed — `Removed: N turns` plus an **original full conversation** link. It ends with a **📂 Reveal in Explorer** link that opens the folder holding the session file, with that file already selected (for an archived session the ChatWizard archive copy is revealed instead) — the reader's twin of the Sessions view's right-click action.
+- **Header** — source badge, title, workspace, date, model, message count, token estimate, status chip, tag chips, AI summary, and — when something was removed — `Removed: N turns` plus an **original full conversation** link. For a GitHub Copilot or Claude Code chat whose source still exists, the header also carries a **▶ Open original chat** link — Copilot reopens the session in its chat editor/panel, Claude Code resumes it with `claude --resume <id>` in a terminal — so a transcript being read here can be continued where it was written. It ends with a **📂 Reveal in Explorer** link that opens the folder holding the session file, with that file already selected (for an archived session the ChatWizard archive copy is revealed instead) — the reader's twin of the Sessions view's right-click action.
 - **Entities row** — always-visible `Entities [type] [entity]` dropdowns (see [Entities Row](#entities-row)).
 - **Transcript** — prompts and responses with role labels (`You` / `Copilot`, `Claude`, …), timestamps and syntax-highlighted code blocks.
 - **Action chips inside the turn** — what a response *did* is rendered in the reply itself: a `command` chip (command line, working directory, exit code, output summary), a `fileEdit` chip (its diff) and a chip per other tool call. Nothing is duplicated in a separate summary row (see [Actions in the Turn](#actions-in-the-turn)).
@@ -588,7 +591,7 @@ A response arrives with its reasoning / tool-call text too, so an aborted run (n
 1. Press `Ctrl+F` or type in the search box in the sticky toolbar.
 2. The reader **loads the rest of the conversation automatically** (the counter says *Loading all messages…*) and re-runs the query when the last batch lands, so the counter and the ▲/▼ navigation cover the whole transcript — not just the rendered excerpt.
 3. Use the **whole-word** and **regex** toggles next to the search box to narrow the match; `Enter` jumps to the next hit, `Shift+Enter` to the previous one, and `Esc` clears the query.
-4. Picking an entity from the Entities row runs the same search and scrolls to the first occurrence.
+4. Picking an entity from the Entities row runs the same search and scrolls to the first occurrence; picking a pull request also reveals a clickable link that opens the PR on its platform.
 
 ### Load All Messages
 
@@ -695,11 +698,13 @@ The always-visible **Entities** row summarises what the conversation mentions an
 | Errors | `TypeError: Cannot read`, `SQLITE_BUSY`, `ENOENT`, `403 Forbidden` |
 | Decisions | "we chose", "the approach is" |
 | Uris | `https://example.com/docs`, `www.…` |
+| Pull Requests | `#123`, full PR/MR links (GitHub, GitLab, Bitbucket, Azure DevOps) |
 | LLM sub-types | Frameworks, APIs, Concepts, Tools, Languages |
 
 - **Type** lists only types that actually have values, sorted alphabetically.
-- **Entity** lists that type's values, de-duplicated and sorted; the internal `[type]` marker is stripped.
+- **Entity** lists that type's values, de-duplicated and sorted; the internal `[type]` marker is stripped. Pull requests keep their numeric order (`#2` before `#10`).
 - Picking a value fills the search box and jumps to its first occurrence in the transcript.
+- Picking a **pull request** also shows a clickable reference next to the dropdowns that opens the PR on its platform. When the number is not written in the chat (only the PR URL is), the reader retries the search with the URL's path (`/pull/123`, `/-/merge_requests/123`, …).
 - Sessions without entities keep the row visible in a disabled *No entities* state.
 
 Entities are also filterable from the MCP server: `chatwizard_search` accepts `entityType` and `entityValue`.
@@ -715,7 +720,7 @@ Two search modes let you find past sessions: keyword-based full-text search and 
 
 **Keyboard shortcut:** Open via `Ctrl+Shift+P` → **Chat Wizard: Search… → Full-Text Search**
 
-Results show a snippet from the matching message with the match highlighted, labelled as `You:` or `Copilot:` (etc.).  
+Results show a snippet from the matching message with the match highlighted, labelled as `You:` or `Copilot:` (etc.), and each row says how many messages in that session matched (`3 matches`).  
 Selecting a result opens the session scrolled to the matching message.
 
 **Examples:**
@@ -736,7 +741,7 @@ Selecting a result opens the session scrolled to the matching message.
 - **Source** — cycles `All → Copilot → Claude → Antigravity → Cursor → Cline → Roo Code → Windsurf → Aider → All`. Other sources (Continue.dev, Amazon Q, Gemini Code Assist, Tabnine) are still searched under **All**.
 - **Role** — All / Prompts only / Responses only.
 
-> When results are truncated, a banner reports *Showing top N of M results — refine your query*. Regex queries are also time-boxed per session to keep pathological patterns from freezing the window.
+> When results are truncated, a banner reports *Showing top N of M results — refine your query*. The per-row match count (`3 matches`) is counted across every match, not just the results the banner could show. Regex queries are also time-boxed per session to keep pathological patterns from freezing the window.
 
 **While the index is still loading.** Sessions are indexed as they are read on startup, so the panel says so instead of showing a bare empty list:
 
@@ -1399,12 +1404,14 @@ A second background job extracts structured entities from session content and st
 | Error codes | `SQLITE_BUSY`, `ENOENT`, `TypeError: Cannot read` |
 | Decision phrases | `"I decided to use"`, `"we chose"`, `"the approach is"` |
 | URIs | `http://www.google.com`, `https://example.com/docs`, `www.…` |
+| Pull requests | PR URLs on GitHub / GitLab / Bitbucket / Azure DevOps, plus bare `PR #123` mentions resolved against the session's repository (`https://github.com/owner/repo/pull/123`) |
 | Semantic entities (LLM) | Frameworks, APIs, Concepts, Tools, Languages — stored as `[type] value` |
 
 **In the session reader:** an always-visible one-line **Entities** row shows two dropdowns — `Entities [type] [entity]`:
 
-- **Type** — the entity types that were actually extracted (`Files`, `Functions`, `Errors`, `Decisions`, `Uris`, plus the LLM sub-types `Frameworks`, `APIs`, `Concepts`, `Tools`, `Languages`), sorted alphabetically. Only types with at least one value are listed. Each `[type] value` semantic entity is grouped under its own sub-type (`[tool] Docker` → **Tools**, `[language] TypeScript` → **Languages**); unknown prefixes become their own pluralized type.
-- **Entity** — the values of the selected type, sorted alphabetically (duplicates removed). The `[type]` marker is stripped, so the dropdown only shows the entity itself (e.g. `Docker`, not `[tool] Docker`). Picking a value fills the reader's search box with it and runs the search, so the webview scrolls to the first occurrence in the conversation.
+- **Type** — the entity types that were actually extracted (`Files`, `Functions`, `Errors`, `Decisions`, `Uris`, `Pull Requests`, plus the LLM sub-types `Frameworks`, `APIs`, `Concepts`, `Tools`, `Languages`), sorted alphabetically. Only types with at least one value are listed. Each `[type] value` semantic entity is grouped under its own sub-type (`[tool] Docker` → **Tools**, `[language] TypeScript` → **Languages**); unknown prefixes become their own pluralized type.
+- **Entity** — the values of the selected type, sorted alphabetically (duplicates removed). The `[type]` marker is stripped, so the dropdown only shows the entity itself (e.g. `Docker`, not `[tool] Docker`). Picking a value fills the reader's search box with it and runs the search, so the webview scrolls to the first occurrence in the conversation. Pull requests keep their numeric order (`#2` before `#10`); when two repositories in one session share a number, both values carry the repository (`owner/repo#123`).
+- **Pull request reference** — picking a PR additionally shows a clickable `#123 ↗` link next to the dropdowns; the click is handed to the extension host, which opens the PR page on its platform in your browser (only `http(s)` URLs are opened). When the chat only contains the PR *URL* and never `#123`, the reader retries the search with the URL path (`/pull/123`, `/merge_requests/123`, …), so the transcript still scrolls to the reference.
 
 When a session has no extracted entities the row stays visible with a disabled **No entities** state.
 
@@ -1573,6 +1580,14 @@ The Commands panel has no separate enable flag: it reuses the source toggles abo
 | `chatwizard.tooltipLabelColor` | `""` | Label colour in session hover tooltips (blank = theme default) |
 | `chatwizard.didYouKnowInterval` | `900` | Seconds between 🐿️ nudges (`0` = disabled) |
 
+### Updates
+
+VS Code switches its own **Auto Update** off for an extension installed from a VSIX: a VSIX install is recorded as a *pinned* version, so no newer build is fetched, whatever `extensions.autoUpdate` says — and no extension API can turn that back on. Chat Wizard therefore checks the VS Code Marketplace itself — at most once a day, when a window activates — and when a newer version exists offers **Update Now** (installs the published build in place, then offers a reload), **Skip This Version** (stops asking about that version; a newer one is still announced) and **Open Marketplace**. The check sends only the extension id — no version data, no usage information — and every decision is logged in the **Chat Wizard** output channel.
+
+| Setting | Default | Description |
+|---------|---------|-------------|
+| `chatwizard.updateCheck.enabled` | `true` | Daily Marketplace check and update prompt (`false` = only **Chat Wizard: Check for Updates** checks) |
+
 ---
 
 
@@ -1589,10 +1604,10 @@ Each of the seven category commands opens a QuickPick with these actions:
 | **Chat Wizard: View…** | Code Blocks · Prompt Library · Analytics Dashboard · Timeline |
 | **Chat Wizard: Search…** | Full-Text Search · Search Annotations · Find Sessions by Topic (Semantic) |
 | **Chat Wizard: Filter & Sort…** | Filter Sessions… · Select Folders to Filter… · Clear Folder Filter · Configure Sort Order… · Filter Code Blocks… |
-| **Chat Wizard: Session…** | Set Session Status… · Filter by Status… · Add/Remove Bookmark… · Add/Remove/Clear Tags · Tag Active Session · Regenerate Title · Regenerate All Titles · Regenerate Summary · Pin/Unpin · Group Sessions… · Inject as Context… · Reveal in Explorer · Add Annotation… · Generate Digest · Combine Chats (current view)… |
+| **Chat Wizard: Session…** | Set Session Status… · Filter by Status… · Add/Remove Bookmark… · Add/Remove/Clear Tags · Tag Active Session · Regenerate Title · Regenerate All Titles · Regenerate Summary · Pin/Unpin · Group Sessions… · Inject as Context… · Open Original Chat · Reveal in Explorer · Add Annotation… · Generate Digest · Combine Chats (current view)… |
 | **Chat Wizard: Export…** | Export All Sessions… · Export Selected Sessions… · Export Folder to Markdown… · Export Session Excerpt… · Export Session to Markdown · Export Selected from Tree… · Export to Obsidian · Export to Notion · Forget Notion API Key |
 | **Chat Wizard: Folder & Archive…** | Create Folder · Create Subfolder · Rename Folder · Delete Folder · Move Session to Folder… · Archive Session · Delete Archived Session · Show Archive Statistics |
-| **Chat Wizard: Settings…** | Manage Watched Workspaces · Rescan Sessions · Start MCP Server · Stop MCP Server · Copy MCP Config to Clipboard · Rotate MCP Token · Set Up Global Copilot Instructions · Connect GitHub Copilot · Show File Session History |
+| **Chat Wizard: Settings…** | Manage Watched Workspaces · Rescan Sessions · Start MCP Server · Stop MCP Server · Copy MCP Config to Clipboard · Rotate MCP Token · Set Up Global Copilot Instructions · Connect GitHub Copilot · Show File Session History · Check for Updates |
 
 ### Standalone palette commands
 
@@ -1619,6 +1634,7 @@ Each of the seven category commands opens a QuickPick with these actions:
 | **Chat Wizard: Show Failures Only** | Toggle failed commands / tool calls / errors |
 | **Chat Wizard: Clear Agent Log Filters** | Reset all Commands filters |
 | **Chat Wizard: Show Agent Log Stats** | Markdown report with totals, success rate and per-agent/per-session breakdowns |
+| **Chat Wizard: Check for Updates** | Check the Marketplace now (ignores the daily interval) and install a newer version in place |
 
 ### Context-menu and toolbar actions
 
@@ -1626,7 +1642,7 @@ These stay out of the palette because they act on the item you are pointing at:
 
 | Area | Actions |
 |------|---------|
-| Session context menu | Pin/Unpin · Export to Markdown · Export Selected… · Inject as Context… · Reveal in Explorer · Archive Session · Delete Archived Session · Add/Remove Tag · Regenerate Summary · Regenerate Title(s) · Set Session Status… · Add/Remove Bookmark… · Move Session to Folder… |
+| Session context menu | Pin/Unpin · Export to Markdown · Export Selected… · Inject as Context… · Open Original Chat · Reveal in Explorer · Archive Session · Delete Archived Session · Add/Remove Tag · Regenerate Summary · Regenerate Title(s) · Set Session Status… · Add/Remove Bookmark… · Move Session to Folder… |
 | Folder context menu | Create Subfolder · Rename Folder · Delete Folder · Export Folder to Markdown… |
 | Session title bar | Filter Sessions · Select Folders to Filter… · Clear Folder Filter (only while a folder filter is on) · Group Sessions… · Create Folder · Combine Chats · Sort Sessions… (every field × direction, plus Configure Sort Order… and Reset to Default) · Export All · Export Selected · Filter by Status |
 | Code Blocks title bar | Filter Code Blocks · Group/Ungroup · sort by Date / Workspace / Length / Session Title / Language |

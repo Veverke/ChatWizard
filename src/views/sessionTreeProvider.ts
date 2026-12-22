@@ -4,6 +4,7 @@ import { SessionIndex } from '../index/sessionIndex';
 import { Session, SessionSummary, SessionSource, SessionFolder, SessionFolderOrigin, FolderStats } from '../types/index';
 import { FolderStore } from '../index/folderStore';
 import { extractWorkItemsFromSession } from '../utils/workItemExtractor';
+import { compareSessionRecency, sessionActivityIso } from '../utils/sessionRecency';
 import { friendlySourceName, sourceCodiconId } from '../ui/sourceUi';
 import { sourceBrandIconUris } from '../ui/sourceBrandIcons';
 
@@ -570,7 +571,13 @@ export interface SessionFilter {
 function compareBy(key: SortKey, a: SessionSummary, b: SessionSummary): number {
     switch (key) {
         case 'date':
-            return a.updatedAt.localeCompare(b.updatedAt);
+            // Ascending by *activity* — the sort stack negates this for `Date ↓`,
+            // so the default order is "most recently active first", with the
+            // newer `createdAt` breaking a tie (issue #112). `updatedAt` may be
+            // older than `createdAt` in a skewed transcript, and stamps from
+            // different producers may carry different offsets, so this compares
+            // parsed instants instead of strings.
+            return compareSessionRecency(b, a);
         case 'workspace': {
             const wa = path.basename(a.workspacePath ?? a.workspaceId);
             const wb = path.basename(b.workspacePath ?? b.workspaceId);
@@ -1283,7 +1290,7 @@ export class SessionTreeProvider implements vscode.TreeDataProvider<SessionTreeN
         // When grouping is active, SessionTreeItems are nested under a group header.
         if (element instanceof SessionTreeItem) {
             if (this._groupMode === 'date') {
-                const bucket = getDateBucket(element.summary.updatedAt);
+                const bucket = getDateBucket(sessionActivityIso(element.summary));
                 const all = this._buildOrderedSummaries();
                 const bucketed = this._buildBuckets(all);
                 const grp = bucketed.find(b => b.label === bucket);
@@ -1628,7 +1635,10 @@ export class SessionTreeProvider implements vscode.TreeDataProvider<SessionTreeN
     private _buildBuckets(summaries: SessionSummary[]): { label: string; items: SessionSummary[] }[] {
         const bucketMap = new Map<string, SessionSummary[]>();
         for (const s of summaries) {
-            const label = getDateBucket(s.updatedAt);
+            // Bucket on the *activity* stamp (`updatedAt`, or `createdAt` when
+            // that is missing/unusable) — the same value the date sort orders by,
+            // so a row is never filed under a bucket its order disagrees with.
+            const label = getDateBucket(sessionActivityIso(s));
             let arr = bucketMap.get(label);
             if (!arr) { arr = []; bucketMap.set(label, arr); }
             arr.push(s);
@@ -1904,7 +1914,7 @@ export class SessionTreeProvider implements vscode.TreeDataProvider<SessionTreeN
             const all = this._buildOrderedSummaries();
             const pinnedSet = new Set(this._pinnedIds);
             const bucketItems = this._inViewOrder(
-                all.filter(s => getDateBucket(s.updatedAt) === element.bucketLabel),
+                all.filter(s => getDateBucket(sessionActivityIso(s)) === element.bucketLabel),
                 pinnedSet,
             );
             return bucketItems

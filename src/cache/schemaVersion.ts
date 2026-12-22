@@ -85,7 +85,16 @@
  *       10 holds the reasoning but neither the labels nor the notices, and a
  *       finished transcript never changes on disk — so `parse_version` is
  *       stamped again and every cached agent chat is re-parsed once.
+ *  12 — Copilot agent-host *last activity* (issue #112). `updatedAt` was taken
+ *       from `workspace.yaml`'s `updated_at`, which Copilot stops rewriting while
+ *       a session continues: 90 of 96 agent chats in a real index carried a stamp
+ *       older than their own last turn (up to three weeks), so a chat that was
+ *       used minutes ago sorted — and was bucketed ("Last Month") — as an old
+ *       one. The newest of the metadata stamp, the last timestamped event and the
+ *       last timestamped message now wins, floored at `createdAt`. A cached row
+ *       keeps the stale stamp and its file may never change again, so
+ *       `parse_version` is stamped again and each agent chat is re-parsed once.
  * */
 
 /** Current schema version. */
-export const CACHE_SCHEMA_VERSION = 11;
+export const CACHE_SCHEMA_VERSION = 12;

@@ -5,6 +5,7 @@
 //   - Error messages and HTTP status codes
 //   - Decision phrases
 //   - Absolute URIs (http(s):// and www. links) — Feature 53
+//   - Pull requests (PR URLs and `PR #123` mentions) — reader entity type "PRs"
 //   - Semantic entities (frameworks, APIs, concepts, tools, languages) via LLM
 //
 // extractEntities() is a pure function — no I/O, fully unit-testable.
@@ -14,9 +15,10 @@
 import { Session, ExtractedEntities } from '../types/index';
 import { SidecarMetadataStore } from '../index/sidecarMetadataStore';
 import { extractEntitiesWithLlm } from './entityLlmExtractor';
+import { extractPullRequests, parseRepoHint } from './pullRequestExtractor';
 
 /** Current version of the extractor — bump when extraction logic changes to invalidate caches. */
-export const ENTITIES_VERSION = 4;
+export const ENTITIES_VERSION = 5;
 
 // ─── Regex patterns ───────────────────────────────────────────────────────────
 
@@ -91,8 +93,14 @@ export function extractEntities(session: Session): ExtractedEntities {
     const errors = extractErrors(allContent);
     const decisions = extractDecisions(allContent);
     const uris = extractUris(allContent);
+    // PR references can live in the title too ("Opened PR #12"), and a bare
+    // `PR #123` needs the session's repository to become a platform link.
+    const pullRequests = extractPullRequests(
+        `${session.title}\n${allContent}`,
+        parseRepoHint(session.chronicleData?.repository),
+    );
 
-    return { filePaths, functionNames, errors, decisions, uris };
+    return { filePaths, functionNames, errors, decisions, uris, pullRequests };
 }
 
 function extractUnique(text: string, re: RegExp, maxItems: number): string[] {

@@ -65,6 +65,31 @@ suite('S10 â€” Search Result Sorting', () => {
 
         assert.strictEqual(response.results.length, 500, 'results capped at 500');
         assert.strictEqual(response.totalCount, 600, 'totalCount reflects all matches');
+        assert.strictEqual(response.matchesBySession?.size, 600, 'per-session counts cover the whole result set');
+    });
+
+    test('matchesBySession counts every hit of a session, even past the 500 cap', () => {
+        const engine = new FullTextSearchEngine();
+        const busy = makeSession('busy', 'matchword one');
+        busy.messages = [
+            makeMessage('user',      'matchword one'),
+            makeMessage('assistant', 'matchword two'),
+            makeMessage('user',      'matchword three'),
+        ];
+        engine.index(busy);
+        for (let i = 0; i < 600; i++) {
+            engine.index(makeSession(`noise-${i}`, `matchword noise${i}`));
+        }
+
+        const response = engine.search({ text: 'matchword' });
+
+        assert.strictEqual(response.totalCount, 603);
+        assert.strictEqual(response.results.length, 500, 'results capped at 500');
+        assert.strictEqual(
+            response.matchesBySession?.get('busy'),
+            3,
+            'all three hits are counted before the cap is applied',
+        );
     });
 
     test('totalCount equals results.length when matches <= 500', () => {

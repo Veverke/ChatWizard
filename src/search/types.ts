@@ -77,6 +77,20 @@ export interface SearchResponse {
     results: SearchResult[];
     /** Total matches found before any cap was applied; equals results.length if no truncation */
     totalCount: number;
+    /**
+     * Matches per session across the **whole** result set, counted before the
+     * MAX_RESULTS cap was applied.
+     *
+     * A preview row represents one session with its best-scoring hit, so the
+     * search panel reads this to say how many matching messages that session
+     * has. Counting only `results` would under-report a session whose remaining
+     * hits were cut off by the cap — the row would read `1 match` for a chat
+     * that matched five times.
+     *
+     * Optional: hand-built responses (tests, callers) may omit it, and the panel
+     * then counts `results` instead.
+     */
+    matchesBySession?: ReadonlyMap<string, number>;
 }
 
 /**

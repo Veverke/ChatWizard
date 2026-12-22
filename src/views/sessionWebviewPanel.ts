@@ -4,6 +4,7 @@ import * as path from 'path';
 import { Session, Message, ExtractedEntities, SessionBookmark } from '../types/index';
 import type { SidecarMetadataStore } from '../index/sidecarMetadataStore';
 import type { ICacheManager } from '../cache/cacheManager';
+import type { OriginalChatRef } from '../commands/openOriginalChat';
 import { cwThemeCss, syntaxHighlighterCss, cwInteractiveJs } from '../webview/cwTheme';
 import { friendlyModelName } from '../analytics/modelNames';
 import { friendlySourceName } from '../ui/sourceUi';
@@ -239,6 +240,16 @@ export class SessionWebviewPanel {
         ((sessionId: string, filePath: string, archived: boolean) => void | Promise<void>) | undefined;
 
     /**
+     * Opens a session in the tool that produced it — the metadata header's
+     * "▶ Open original chat" link. `extension.ts` wires the real handler (it
+     * dispatches to Copilot chat resources / `claude --resume` and owns the
+     * fallbacks); without that wiring the reader fires the
+     * `chatwizard.openOriginalChat` command with the rendered session instead.
+     */
+    static _openOriginalChatSession:
+        ((session: OriginalChatRef) => void | Promise<void>) | undefined;
+
+    /**
      * Re-reads a capped session's transcript **without** the parser's read
      * budget, returning the complete session (and re-publishing it into the
      * index/cache) or `undefined` when the source cannot be re-read.
@@ -399,6 +410,9 @@ export class SessionWebviewPanel {
                     const errMsg = `[ChatWizard] Webview IIFE error for session ${session.id}: ${(msg as any).message}`;
                     SessionWebviewPanel._channel?.appendLine(errMsg);
                     console.error(errMsg);
+                } else if ((msg as any).type === 'openExternalUrl' && typeof (msg as any).url === 'string') {
+                    // Clickable entity reference (a PR) — open it on its platform.
+                    void SessionWebviewPanel._openExternalUrl(String((msg as any).url));
                 } else if ((msg as any).type === 'openSetting' && (msg as any).key) {
                     // Jump to a specific ChatWizard setting (payload caps, …).
                     void vscode.commands.executeCommand(
@@ -426,6 +440,8 @@ export class SessionWebviewPanel {
                     );
                 } else if ((msg as any).type === 'openOriginalConversation') {
                     void SessionWebviewPanel._openOriginalConversation(session.id);
+                } else if ((msg as any).type === 'openOriginalChat') {
+                    void SessionWebviewPanel._openOriginalChat(session.id);
                 } else if ((msg as any).type === 'revealInExplorer') {
                     void SessionWebviewPanel._revealInExplorer(session.id);
                 }
@@ -530,6 +546,9 @@ export class SessionWebviewPanel {
                 : null,
             sourceNotes:      session.sourceNotes ?? [],
             filePath:         session.filePath,
+            // An archived chat's origin is gone from the source tool, so the
+            // header hides "Open original chat" (the file is the archive copy).
+            archived:         session.archived === true || session.userArchived === true,
             branch:           session.gitContext?.branch ?? session.chronicleData?.branch ?? null,
             tags:             state.tags ?? [],
             entityGroups:     buildEntityTypeGroups(state.entities),
@@ -918,6 +937,19 @@ export class SessionWebviewPanel {
     #entity-value-select { flex: 1 1 auto; min-width: 9em; max-width: 34em; }
     .cw-entity-select:focus { border-color: var(--vscode-focusBorder, #007fd4); }
     .cw-entity-select:disabled { opacity: 0.55; }
+    /* Clickable reference to the platform page of the picked entity (PRs) */
+    #entity-ref-link {
+      flex: 0 1 auto;
+      min-width: 0;
+      max-width: 26em;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      color: var(--vscode-textLink-foreground, #3794ff);
+      text-decoration: underline;
+      cursor: pointer;
+    }
+    #entity-ref-link:hover { color: var(--vscode-textLink-activeForeground, #3794ff); }
     .toolbar {
       position: sticky;
       top: 0;
@@ -1517,6 +1549,8 @@ export class SessionWebviewPanel {
     <span id="session-removed-field" class="cw-meta-removed" style="display:none"><span class="cw-meta-label">Removed:</span> <span id="session-removed-count"></span> &nbsp;<a href="#" id="session-original-link" title="Open the complete conversation as it was before any turn was removed">original full conversation</a></span>
     <span class="meta-sep" style="display:none" id="session-truncated-sep"> &nbsp;·&nbsp; </span>
     <span id="session-truncated-field" class="cw-meta-truncated" style="display:none"><span class="cw-meta-label">&#9888; Truncated:</span> <span id="session-truncated-count"></span> &nbsp;<span class="cw-meta-truncated-hint">payloads shortened by <code>chatwizard.maxBlockPayloadChars</code> &mdash; open the chip to see how far it goes</span> &nbsp;<a href="#" id="session-truncated-settings" title="Open the chatwizard.maxBlockPayloadChars setting">change limit</a></span>
+    <span class="meta-sep" style="display:none" id="session-original-chat-sep"> &nbsp;·&nbsp; </span>
+    <span id="session-original-chat-field" class="cw-meta-location" style="display:none"><a href="#" id="session-original-chat-link" title="Open this conversation in the tool that produced it (GitHub Copilot or Claude Code)">&#9654; Open original chat</a></span>
     <span class="meta-sep" style="display:none" id="session-reveal-sep"> &nbsp;·&nbsp; </span>
     <span id="session-reveal-field" class="cw-meta-location" style="display:none"><a href="#" id="session-reveal-link" title="Open the folder containing this chat session, with the session file selected">&#128194; Reveal in Explorer</a></span>
   </div>
@@ -1524,6 +1558,7 @@ export class SessionWebviewPanel {
     <span class="cw-entity-label">Entities</span>
     <select id="entity-type-select" class="cw-entity-select" aria-label="Entity type" title="Filter entities by type" disabled></select>
     <select id="entity-value-select" class="cw-entity-select" aria-label="Entity value" title="Select an entity to search for it in this session" disabled></select>
+    <a id="entity-ref-link" href="#" rel="noreferrer" style="display:none" title="Open this entity on its platform"></a>
   </div>
   <div id="bookmarks-section">
     <summary style="cursor:pointer;opacity:0.65;user-select:none;font-size:0.82em;">&#9733; Bookmarks</summary>
@@ -1879,10 +1914,12 @@ ${cwInteractiveJs()}
   filterPromptsEl.addEventListener('change', function() {
     if (filterPromptsEl.checked && filterResponsesEl.checked) { filterResponsesEl.checked = false; }
     applyRoleFilter();
+    if (srchInput.value) { runSearch(srchInput.value); }
   });
   filterResponsesEl.addEventListener('change', function() {
     if (filterResponsesEl.checked && filterPromptsEl.checked) { filterPromptsEl.checked = false; }
     applyRoleFilter();
+    if (srchInput.value) { runSearch(srchInput.value); }
   });
 
   // ── Copy-all: when nothing is selected, Ctrl+C / context-menu Copy copies the whole chat
@@ -2021,6 +2058,16 @@ ${cwInteractiveJs()}
       e.preventDefault();
       e.stopPropagation();
       vscode.postMessage({ type: 'openSetting', key: 'chatwizard.maxBlockPayloadChars' });
+    });
+  }
+
+  // ── "Open original chat" — jump back into Copilot / Claude Code ───────────
+  var originalChatLink = document.getElementById('session-original-chat-link');
+  if (originalChatLink) {
+    originalChatLink.addEventListener('click', function(e) {
+      e.preventDefault();
+      e.stopPropagation();
+      vscode.postMessage({ type: 'openOriginalChat' });
     });
   }
 
@@ -2196,9 +2243,13 @@ ${cwInteractiveJs()}
   }
 
   // ── Search ─────────────────────────────────────────────────────────────────
-  var cwMarks = [], cwIdx = -1;
+  // The element that currently carries the "active match" styling is tracked
+  // separately from the index, so navigating only touches the two elements
+  // whose state actually changes. Re-classing every mark on each Enter press
+  // is what made navigation through long result sets feel like it was dragging.
+  var cwMarks = [], cwIdx = -1, _activeMark = null;
   // Message-level marks for multi-line (stage-2) search
-  var cwMsgMarks = [], cwMsgIdx = -1;
+  var cwMsgMarks = [], cwMsgIdx = -1, _activeMsg = null;
   // Pending prompt-library highlight: auto-loads more batches until the target is in DOM
   var _pendingHighlight = null;
   var srchInput     = document.getElementById('search-input');
@@ -2212,23 +2263,30 @@ ${cwInteractiveJs()}
   function escRx(s) { return s.replace(/[.*+?^{}()|$[\]\\]/g, '\\$&'); }
   function clearMsgMarks() {
     cwMsgMarks.forEach(function(el) { el.classList.remove('cw-msg-hl', 'cw-msg-hl-active'); });
-    cwMsgMarks = []; cwMsgIdx = -1;
+    cwMsgMarks = []; cwMsgIdx = -1; _activeMsg = null;
   }
   function clearMarks() {
     cwMarks.forEach(function(mk) {
       var p = mk.parentNode;
       if (p) { p.replaceChild(document.createTextNode(mk.textContent), mk); p.normalize(); }
     });
-    cwMarks = []; cwIdx = -1;
+    cwMarks = []; cwIdx = -1; _activeMark = null;
     if (_deHighlighted) { _deHighlighted = false; highlightAll(); }
     clearMsgMarks();
   }
   function setActiveMsg(idx) {
-    cwMsgMarks.forEach(function(el, ii) {
-      el.classList.toggle('cw-msg-hl-active', ii === idx);
-      el.classList.toggle('cw-msg-hl', ii !== idx);
-    });
-    if (cwMsgMarks[idx]) { cwScrollTo(cwMsgMarks[idx]); }
+    var el = cwMsgMarks[idx] || null;
+    if (_activeMsg && _activeMsg !== el) {
+      _activeMsg.classList.remove('cw-msg-hl-active');
+      _activeMsg.classList.add('cw-msg-hl');
+    }
+    if (el) {
+      el.classList.remove('cw-msg-hl');
+      el.classList.add('cw-msg-hl-active');
+      // Leave the reader alone when the highlighted turn is already on screen.
+      if (!cwIsVisible(el)) { cwScrollTo(el); }
+    }
+    _activeMsg = el;
     srchCounter.textContent = cwMsgMarks.length > 0
       ? (idx + 1) + ' / ' + cwMsgMarks.length + ' message' + (cwMsgMarks.length === 1 ? '' : 's')
       : 'No matches';
@@ -2255,8 +2313,19 @@ ${cwInteractiveJs()}
     });
   }
   function setActive(idx) {
-    cwMarks.forEach(function(mk, ii) { mk.classList.toggle('cw-active', ii === idx); });
-    if (cwMarks[idx]) { cwMarks[idx].scrollIntoView({ behavior: 'smooth', block: 'center' }); }
+    var mk = cwMarks[idx] || null;
+    if (_activeMark && _activeMark !== mk) { _activeMark.classList.remove('cw-active'); }
+    if (mk) {
+      mk.classList.add('cw-active');
+      // Jump straight to the match (no smooth animation that the next press
+      // would cancel) and only when it is not already inside the visible area —
+      // a match the reader can still see must not move the chat under them.
+      if (!cwIsVisible(mk, true)) {
+        cwRevealMatch(mk);
+        cwScrollTo(mk);
+      }
+    }
+    _activeMark = mk;
     srchCounter.textContent = cwMarks.length > 0 ? (idx + 1) + ' / ' + cwMarks.length : 'No matches';
   }
   function runSearch(query) {
@@ -2265,7 +2334,7 @@ ${cwInteractiveJs()}
       var p = mk.parentNode;
       if (p) { p.replaceChild(document.createTextNode(mk.textContent), mk); p.normalize(); }
     });
-    cwMarks = []; cwIdx = -1;
+    cwMarks = []; cwIdx = -1; _activeMark = null;
     clearMsgMarks();
     if (!query) {
       _pendingSearchQuery = null;
@@ -2293,7 +2362,13 @@ ${cwInteractiveJs()}
       var rxPat = wholeWord ? '\\\\b' + escRx(query) + '\\\\b' : escRx(query);
       rx = new RegExp(rxPat, 'gi');
     }
-    document.querySelectorAll('.message-body').forEach(function(body) { walkBody(body, rx); });
+    // Messages hidden by the role filter are skipped: a match there could never
+    // be navigated to (scrolling a display:none turn is a no-op), so counting
+    // them would only create dead entries in the result list.
+    document.querySelectorAll('.message-body').forEach(function(body) {
+      if (!cwIsRendered(body)) { return; }
+      walkBody(body, rx);
+    });
     if (cwMarks.length > 0) { cwIdx = 0; setActive(cwIdx); return; }
 
     // Stage 2: whitespace-collapse match — uses the raw source content stored in data-raw
@@ -2307,6 +2382,7 @@ ${cwInteractiveJs()}
       normQueryRx = wholeWord ? new RegExp('\\\\b' + escRx(normQuery) + '\\\\b', 'i') : null;
     }
     document.querySelectorAll('.message-body').forEach(function(body) {
+      if (!cwIsRendered(body)) { return; }
       var raw = (body.dataset && body.dataset.raw !== undefined)
         ? body.dataset.raw
         : (body.innerText !== undefined ? body.innerText : (body.textContent || ''));
@@ -2314,7 +2390,12 @@ ${cwInteractiveJs()}
       var matched = normQueryRx ? normQueryRx.test(normBody) : normBody.indexOf(normQuery) !== -1;
       if (matched) { cwMsgMarks.push(body); }
     });
-    if (cwMsgMarks.length > 0) { cwMsgIdx = 0; setActiveMsg(cwMsgIdx); return; }
+    if (cwMsgMarks.length > 0) {
+      // Every matched turn keeps the soft outline; setActiveMsg() promotes the
+      // navigated-to one to the strong (active) outline.
+      cwMsgMarks.forEach(function(el) { el.classList.add('cw-msg-hl'); });
+      cwMsgIdx = 0; setActiveMsg(cwMsgIdx); return;
+    }
 
     srchCounter.textContent = 'No matches';
   }
@@ -2375,14 +2456,49 @@ ${cwInteractiveJs()}
   });
 
   // ── Entity dropdowns ───────────────────────────────────────────────────────
-  // Always-visible one-line row: Entities [type] [entity].
+  // Always-visible one-line row: Entities [type] [entity] (link).
   // 1st dropdown: entity type (already sorted alphabetically by the host).
-  // 2nd dropdown: the values of the selected type (also pre-sorted by the host).
+  // 2nd dropdown: the values of the selected type (pre-sorted by the host).
   // Choosing a value reuses the search bar: the term is typed in and searched,
-  // which scrolls the reader to the first occurrence.
+  // which scrolls the reader to the first occurrence — the chat reference.
+  // Values that carry a URL (pull requests) additionally show a clickable
+  // reference next to the dropdowns, so the PR opens on its platform.
   var entTypeSel   = document.getElementById('entity-type-select');
   var entValueSel  = document.getElementById('entity-value-select');
+  var entRefLink   = document.getElementById('entity-ref-link');
   var _entityGroups = [];
+  function hideEntityRefLink() {
+    if (!entRefLink) { return; }
+    entRefLink.style.display = 'none';
+    entRefLink.removeAttribute('href');
+    entRefLink.removeAttribute('title');
+    entRefLink.textContent = '';
+  }
+  function showEntityRefLink(label, url) {
+    if (!entRefLink || !url) { hideEntityRefLink(); return; }
+    entRefLink.setAttribute('href', url);
+    entRefLink.setAttribute('title', 'Open ' + url);
+    entRefLink.textContent = label + ' \\u2197';
+    entRefLink.style.display = '';
+  }
+  function entityUrlOf(group, label) {
+    if (!group || !group.urls || !label) { return null; }
+    var url = group.urls[label];
+    return typeof url === 'string' && url ? url : null;
+  }
+  // The value itself is always searched first; the host may add alternate
+  // spellings (a PR listed as #12 that the chat only shows as .../pull/12).
+  function entitySearchTerms(group, label) {
+    var terms = [label];
+    var extra = group && group.searchTerms && label ? group.searchTerms[label] : null;
+    if (!extra || !extra.length) { return terms; }
+    for (var i = 0; i < extra.length; i++) {
+      if (typeof extra[i] === 'string' && extra[i] && terms.indexOf(extra[i]) === -1) {
+        terms.push(extra[i]);
+      }
+    }
+    return terms;
+  }
   function addPlaceholderOption(sel, text) {
     var opt = document.createElement('option');
     opt.value = '';
@@ -2391,6 +2507,7 @@ ${cwInteractiveJs()}
   }
   function populateEntityValues() {
     if (!entTypeSel || !entValueSel) { return; }
+    hideEntityRefLink();
     var group = _entityGroups[parseInt(entTypeSel.value, 10)];
     var items = group ? group.items : [];
     entValueSel.innerHTML = '';
@@ -2430,11 +2547,20 @@ ${cwInteractiveJs()}
     entTypeSel.value = '0';
     populateEntityValues();
   }
+  // Searches a picked entity and scrolls to its first chat reference. A term
+  // with alternates (a PR listed as #12 that the chat only links as a URL) is
+  // retried with the next spelling when nothing is found. A search that
+  // scheduled a full-transcript load owns the query and is left alone.
   function searchForEntity(value) {
-    if (!value) { return; }
-    srchInput.value = value;
-    srchCounter.textContent = '';
-    runSearch(value);
+    var terms = Array.isArray(value) ? value : [value];
+    for (var i = 0; i < terms.length; i++) {
+      var term = terms[i];
+      if (!term) { continue; }
+      srchInput.value = term;
+      srchCounter.textContent = '';
+      runSearch(term);
+      if (cwMarks.length > 0 || cwMsgMarks.length > 0 || _pendingSearchQuery) { return; }
+    }
   }
   if (entTypeSel) { entTypeSel.addEventListener('change', populateEntityValues); }
   if (entValueSel) {
@@ -2443,12 +2569,89 @@ ${cwInteractiveJs()}
       var group = _entityGroups[parseInt(entTypeSel.value, 10)];
       var idx   = parseInt(entValueSel.value, 10);
       if (!group || isNaN(idx) || group.items[idx] === undefined) { return; }
-      searchForEntity(group.items[idx]);
+      var label = group.items[idx];
+      var url   = entityUrlOf(group, label);
+      if (url) { showEntityRefLink(label, url); } else { hideEntityRefLink(); }
+      searchForEntity(entitySearchTerms(group, label));
+    });
+  }
+  // The reference is a real anchor (middle-click / copy link work), but the
+  // navigation itself is handed to the host: only http(s) URLs are opened here.
+  if (entRefLink) {
+    entRefLink.addEventListener('click', function(e) {
+      e.preventDefault();
+      e.stopPropagation();
+      var url = entRefLink.getAttribute('href') || '';
+      if (!url || url === '#') { return; }
+      vscode.postMessage({ type: 'openExternalUrl', url: url });
     });
   }
 
   // ── Scroll helpers ─────────────────────────────────────────────────────────
   var _toolbar = document.querySelector('.toolbar');
+  var VIEW_GAP = 8;
+
+  // True when the element is laid out at all — a turn hidden by the role
+  // filter has no client rects, so search must not collect matches it can
+  // never reveal (scrolling a display:none turn is a no-op).
+  function cwIsRendered(el) {
+    return !!(el && el.getClientRects && el.getClientRects().length > 0);
+  }
+
+  // True when the element sits inside the part of the page the reader can see:
+  // below the sticky toolbar and above the viewport bottom. The 'whole' flag
+  // requires the whole element to fit — used for inline matches so a mark
+  // half-hidden behind the toolbar still gets scrolled into view. Tall blocks
+  // (a whole turn) only need to overlap the viewport.
+  function cwIsVisible(el, whole) {
+    if (!el || !el.getBoundingClientRect) { return false; }
+    var rect = el.getBoundingClientRect();
+    if (rect.width === 0 && rect.height === 0) { return false; }
+    var innerW = window.innerWidth || document.documentElement.clientWidth || 0;
+    var viewH = window.innerHeight || document.documentElement.clientHeight || 0;
+    var top = (_toolbar ? _toolbar.offsetHeight : 0) + VIEW_GAP;
+    var bottom = viewH - VIEW_GAP;
+    if (bottom <= top) { return true; }
+    if (rect.bottom <= top || rect.top >= bottom) { return false; }
+    if (whole && rect.height <= (bottom - top) &&
+        (rect.top < top || rect.bottom > bottom)) {
+      return false;
+    }
+    if (whole && document.elementFromPoint) {
+      // The match can sit in the scrolled-out part of an overflow box
+      // (pre.cw-block-pre): its rect is inside the viewport but it is clipped
+      // and therefore not actually readable.
+      var cx = Math.min(Math.max(rect.left + rect.width / 2, 0), innerW - 1);
+      var cy = Math.min(Math.max(rect.top + rect.height / 2, 0), viewH - 1);
+      var painted = document.elementFromPoint(cx, cy);
+      if (painted && painted !== el && !el.contains(painted)) { return false; }
+    }
+    return true;
+  }
+
+  // Opens collapsed block chips above the match and un-clips scrollable payload
+  // boxes, so the highlighted text is really on screen once we scroll to it.
+  // Without this a hit inside a closed <details> (tool call / command payload)
+  // or below the max-height of a pre.cw-block-pre is counted and "navigated
+  // to" while staying invisible.
+  function cwRevealMatch(el) {
+    if (!el) { return; }
+    var node;
+    for (node = el.parentNode; node && node.nodeType === 1; node = node.parentNode) {
+      if (node.tagName === 'DETAILS') { node.open = true; }
+    }
+    for (node = el.parentNode; node && node.nodeType === 1; node = node.parentNode) {
+      if (node.clientHeight > 0 && node.scrollHeight > node.clientHeight + 1) {
+        var style = window.getComputedStyle ? window.getComputedStyle(node) : null;
+        if (style && /(auto|scroll)/.test(style.overflowY)) {
+          var er = el.getBoundingClientRect();
+          var nr = node.getBoundingClientRect();
+          node.scrollTop += Math.round((er.top - nr.top) - (node.clientHeight - er.height) / 2);
+        }
+      }
+    }
+  }
+
   function cwScrollTo(el) {
     var toolbarH = _toolbar ? _toolbar.offsetHeight : 0;
     var rect = el.getBoundingClientRect();
@@ -2517,8 +2720,9 @@ ${cwInteractiveJs()}
       clearMsgMarks();
       matchEl.classList.add('cw-msg-hl-active');
       cwMsgMarks.push(matchEl);
+      _activeMsg = matchEl;
       cwMsgIdx = 0;
-      cwScrollTo(matchEl);
+      if (!cwIsVisible(matchEl)) { cwScrollTo(matchEl); }
     } else if (_hasMore && _loadingAll) {
       // A full load-all is already streaming every message in — just wait for the
       // next appendChunk instead of requesting (and interleaving) another batch.
@@ -2587,7 +2791,11 @@ ${cwInteractiveJs()}
       var showTruncated = truncatedN > 0;
       // "Reveal in Explorer" — open the folder holding this session file
       var showReveal  = !!data.filePath;
-      if (metaEl && (showModel || showReq || showBranch || showDate || showRemoved || showTruncated || showReveal)) {
+      // "Open original chat" — only the sources with a reopen entry point
+      // (Copilot chat resources, Claude Code resume), and only while the source
+      // tool still has the conversation (an archived chat's origin is gone).
+      var showOriginalChat = (data.source === 'copilot' || data.source === 'claude') && !data.archived;
+      if (metaEl && (showModel || showReq || showBranch || showDate || showRemoved || showTruncated || showOriginalChat || showReveal)) {
         if (showDate && dateField && dateEl) {
           var d = new Date(data.createdAt);
           dateEl.textContent = isNaN(d.getTime()) ? data.createdAt : d.toLocaleDateString(undefined, { year: 'numeric', month: 'short', day: 'numeric' });
@@ -2627,10 +2835,19 @@ ${cwInteractiveJs()}
             + (showDate ? 1 : 0) + (showRemoved ? 1 : 0);
           truncatedSep.style.display = (showTruncated && beforeTruncated >= 1) ? 'inline' : 'none';
         }
+        // "Open original chat" — before the file link, so "Reveal" stays last
+        var originalChatField = document.getElementById('session-original-chat-field');
+        var originalChatSep   = document.getElementById('session-original-chat-sep');
+        var beforeOriginalChat = (showModel ? 1 : 0) + (showReq ? 1 : 0) + (showBranch ? 1 : 0)
+          + (showDate ? 1 : 0) + (showRemoved ? 1 : 0) + (showTruncated ? 1 : 0);
+        if (originalChatField) { originalChatField.style.display = showOriginalChat ? 'inline' : 'none'; }
+        if (originalChatSep) {
+          originalChatSep.style.display = (showOriginalChat && beforeOriginalChat >= 1) ? 'inline' : 'none';
+        }
         // "Reveal in Explorer" link — always last, so it trails the other fields
         var revealField = document.getElementById('session-reveal-field');
         var revealSepEl = document.getElementById('session-reveal-sep');
-        var beforeReveal = (showModel ? 1 : 0) + (showReq ? 1 : 0) + (showBranch ? 1 : 0) + (showDate ? 1 : 0) + (showRemoved ? 1 : 0) + (showTruncated ? 1 : 0);
+        var beforeReveal = (showModel ? 1 : 0) + (showReq ? 1 : 0) + (showBranch ? 1 : 0) + (showDate ? 1 : 0) + (showRemoved ? 1 : 0) + (showTruncated ? 1 : 0) + (showOriginalChat ? 1 : 0);
         if (revealField) { revealField.style.display = showReveal ? 'inline' : 'none'; }
         if (revealSepEl) { revealSepEl.style.display = (showReveal && beforeReveal >= 1) ? 'inline' : 'none'; }
         if (dateSep) { dateSep.style.display = (showDate && ((showModel ? 1 : 0) + (showReq ? 1 : 0) + (showBranch ? 1 : 0) >= 1)) ? 'inline' : 'none'; }
@@ -3297,6 +3514,63 @@ ${cwInteractiveJs()}
             return;
         }
         await vscode.commands.executeCommand('revealFileInOS', vscode.Uri.file(session.filePath));
+    }
+
+    /**
+     * Opens the conversation in the tool that produced it — the metadata
+     * header's "▶ Open original chat" link.
+     *
+     * The wired handler owns source dispatch and the user-facing fallbacks.
+     * Without that wiring (unit tests, bare hosts) the same session reference
+     * is handed to the `chatwizard.openOriginalChat` command, exactly like the
+     * tree's context-menu action.
+     */
+    static async _openOriginalChat(sessionId: string): Promise<void> {
+        const session = SessionWebviewPanel._panelState.get(sessionId)?.session;
+        if (!session) { return; }
+
+        const ref: OriginalChatRef = {
+            id: session.id,
+            source: session.source,
+            title: session.title,
+            filePath: session.filePath,
+            workspacePath: session.workspacePath,
+            archived: session.archived === true,
+            userArchived: session.userArchived === true,
+        };
+
+        const handler = SessionWebviewPanel._openOriginalChatSession;
+        if (handler) {
+            await handler(ref);
+            return;
+        }
+        await vscode.commands.executeCommand('chatwizard.openOriginalChat', ref);
+    }
+
+    /**
+     * Opens a link from the reader in the user's browser — the clickable PR
+     * reference next to the entity dropdowns.
+     *
+     * Only `http(s)` URLs are accepted: the reference is built from message
+     * text, so anything else (`file:`, `command:`, `vscode:`) must never reach
+     * `openExternal`. Failures are logged instead of raised — the reader keeps
+     * working even when the OS has no browser handler.
+     */
+    static async _openExternalUrl(url: string): Promise<void> {
+        if (typeof url !== 'string' || !/^https?:\/\//i.test(url)) {
+            SessionWebviewPanel._channel?.appendLine(
+                `[ChatWizard] Refused to open non-http(s) link from the reader: ${String(url).slice(0, 200)}`
+            );
+            return;
+        }
+
+        try {
+            await vscode.env.openExternal(vscode.Uri.parse(url));
+        } catch (err) {
+            SessionWebviewPanel._channel?.appendLine(
+                `[ChatWizard] Could not open ${url}: ${err instanceof Error ? err.message : String(err)}`
+            );
+        }
     }
 
     /** Minimal filename-safe slug for the generated original-conversation file. */

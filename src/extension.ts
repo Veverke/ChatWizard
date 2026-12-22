@@ -28,6 +28,7 @@ import {
     getDateBucket,
     branchGroupKey,
 } from './views/sessionTreeProvider';
+import { sessionActivityIso } from './utils/sessionRecency';
 import { CodeBlockTreeProvider, CodeBlockFilter, CbSortMode, CodeBlockSessionRef, CbGroupMode } from './views/codeBlockTreeProvider';
 import { SessionWebviewPanel } from './views/sessionWebviewPanel';
 import { FullTextSearchEngine } from './search/fullTextEngine';
@@ -58,6 +59,8 @@ import { TelemetryRecorder } from './telemetry/telemetryRecorder';
 import { registerManageWorkspacesCommand } from './commands/manageWorkspaces';
 import { registerPaletteCommands } from './commands/paletteCommands';
 import { registerSessionLifecycleCommands } from './commands/sessionLifecycleCommands';
+import { openOriginalChat } from './commands/openOriginalChat';
+import type { OriginalChatRef } from './commands/openOriginalChat';
 import { buildSortMenuItems, DEFAULT_SORT, formatSortCriterion } from './commands/sortMenuData';
 import { SemanticIndexer, defaultVsCodeApi, SEMANTIC_CONSENT_KEY } from './search/semanticIndexer';
 import { EmbeddingEngine } from './search/embeddingEngine';
@@ -79,7 +82,7 @@ import { GetContextTool } from './mcp/tools/getContextTool';
 import { ListSourcesTool } from './mcp/tools/listSourcesTool';
 import { ServerInfoTool } from './mcp/tools/serverInfoTool';
 import { QueryHistoryPrompt, ContinueFromHistoryPrompt, GetPromptsPrompt } from './mcp/prompts/contextPrompts';
-import { isNewerVersion } from './utils/semver';
+import { createExtensionUpdateNotifier } from './update/marketplaceUpdateHost';
 import { createLogger, getSharedChannel, type BoundLogger } from './utils/logger';
 import { loadUiState, saveUiState } from './utils/persistedUiState';
 import { registerChatParticipant } from './mcp/chatParticipant';
@@ -176,8 +179,21 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     const telemetryCfg = vscode.workspace.getConfiguration('chatwizard');
     telemetry.setEnabled(telemetryCfg.get<boolean>('enableTelemetry') ?? false);
 
-    // Non-blocking update check — rate-limited to once per day via globalState
-    void checkForExtensionUpdate(context, channel);
+    // Non-blocking update check — rate-limited to once per day via globalState.
+    // VS Code's own per-extension Auto Update stays off for a VSIX install (the
+    // version is pinned), so this check is what keeps such installs current: the
+    // notification can install the published build in place (`Update Now`).
+    const extensionUpdateNotifier = createExtensionUpdateNotifier(
+        context,
+        line => channel.appendLine(`[Chat Wizard] ${line}`),
+    );
+    context.subscriptions.push(
+        vscode.commands.registerCommand('chatwizard.checkForUpdates', async () => {
+            const outcome = await extensionUpdateNotifier.check({ force: true });
+            channel.appendLine(`[Chat Wizard] Manual update check finished: ${outcome}`);
+        }),
+    );
+    void extensionUpdateNotifier.check();
 
     const index = new SessionIndex();
 
@@ -2397,6 +2413,62 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
             await revealSessionFile(item.summary.id, item.summary.filePath, !!item.summary.archived);
         })
     );
+    // ── "Open original chat" — hand the user back to the tool that produced
+    // the conversation. Copilot sessions open through VS Code's own chat
+    // session resources, Claude Code through `claude --resume <id>`; every
+    // other source (and any archived session) falls back to the file, which is
+    // all their storage allows.
+    const openOriginalChatFor = async (ref: OriginalChatRef): Promise<void> => {
+        const outcome = await openOriginalChat(ref);
+        switch (outcome.status) {
+            case 'opened':
+                channel.appendLine(`[open-original] ${ref.source} session ${ref.id} → ${outcome.target}`);
+                return;
+            case 'archived': {
+                const action = await vscode.window.showWarningMessage(
+                    `The original ${friendlySourceName(ref.source)} chat no longer exists — ` +
+                    'this session is served from the ChatWizard archive.',
+                    'Reveal Archived Copy'
+                );
+                if (action) { await revealSessionFile(ref.id, ref.filePath ?? '', true); }
+                return;
+            }
+            case 'vscode-too-old': {
+                const action = await vscode.window.showInformationMessage(
+                    `Reopening a Copilot chat needs VS Code ${outcome.required} or newer ` +
+                    `(this build is ${outcome.current}).`,
+                    'Reveal Session File'
+                );
+                if (action) { await revealSessionFile(ref.id, ref.filePath ?? '', !!ref.archived); }
+                return;
+            }
+            case 'unsupported-source':
+                void vscode.window.showInformationMessage(
+                    'Opening the original chat is supported for GitHub Copilot and Claude Code sessions. ' +
+                    `Use "Reveal in Explorer" to open this ${friendlySourceName(outcome.source)} session's file.`
+                );
+                return;
+            case 'failed':
+                channel.appendLine(
+                    `[open-original] failed for ${ref.source} session ${ref.id}: ${outcome.reason}`
+                );
+                void vscode.window.showErrorMessage(
+                    `Chat Wizard: could not open the original chat — ${outcome.reason}`
+                );
+                return;
+        }
+    };
+    SessionWebviewPanel._openOriginalChatSession = openOriginalChatFor;
+    context.subscriptions.push(
+        vscode.commands.registerCommand(
+            'chatwizard.openOriginalChat',
+            async (item: SessionTreeItem | OriginalChatRef) => {
+                const ref = (item as SessionTreeItem)?.summary ?? item;
+                if (!ref || typeof ref.id !== 'string' || !ref.source) { return; }
+                await openOriginalChatFor(ref);
+            }
+        )
+    );
     context.subscriptions.push(
         vscode.commands.registerCommand('chatwizard.archiveSession', async (item: SessionTreeItem) => {
             const summary = item.summary;
@@ -3099,7 +3171,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
             if (!groupItem?.bucketLabel) { return; }
             const { resolveSessionTitle } = await import('./utils/titleNormalizer.js');
             const summaries = provider.getSortedSummaries()
-                .filter(s => getDateBucket(s.updatedAt) === groupItem.bucketLabel);
+                .filter(s => getDateBucket(sessionActivityIso(s)) === groupItem.bucketLabel);
             if (summaries.length === 0) {
                 void vscode.window.showInformationMessage('No sessions found in this group.');
                 return;
@@ -4179,7 +4251,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
                 const all = provider.getSortedSummaries();
                 let ids: string[] = [];
                 if (item instanceof DateGroupTreeItem) {
-                    ids = all.filter(s => getDateBucket(s.updatedAt) === item.bucketLabel).map(s => s.id);
+                    ids = all.filter(s => getDateBucket(sessionActivityIso(s)) === item.bucketLabel).map(s => s.id);
                 } else if (item instanceof ContextGroupTreeItem) {
                     const pattern = vscode.workspace.getConfiguration('chatwizard').get<string>('workItemPattern', '');
                     ids = all.filter(s => {
@@ -4541,99 +4613,3 @@ async function setupGlobalCopilotInstructions(
         void vscode.window.showErrorMessage(`Chat Wizard: Could not write global instructions file - ${String(err)}`);
     }
 }
-
-// ── Extension update notifier ─────────────────────────────────────────────────
-
-const UPDATE_CHECK_INTERVAL_MS = 24 * 60 * 60 * 1000; // 1 day
-const EXTENSION_MARKETPLACE_ID = 'Veverke.chatwizard';
-
-/**
- * Checks the VS Code Marketplace for a newer version of this extension.
- * Rate-limited to once per day using globalState. Errors are suppressed silently.
- */
-async function checkForExtensionUpdate(
-    context: vscode.ExtensionContext,
-    channel: vscode.OutputChannel,
-): Promise<void> {
-    const now = Date.now();
-    const lastCheck = context.globalState.get<number>('lastUpdateCheckMs', 0);
-    if (now - lastCheck < UPDATE_CHECK_INTERVAL_MS) { return; }
-
-    // Record the check time upfront so a network failure doesn't cause a retry
-    // on every subsequent activation within the same day.
-    await context.globalState.update('lastUpdateCheckMs', now);
-
-    try {
-        const latestVersion = await fetchLatestMarketplaceVersion(EXTENSION_MARKETPLACE_ID);
-        if (!latestVersion) { return; }
-
-        const installed = (context.extension.packageJSON.version as string) || '0.0.0';
-        if (!isNewerVersion(latestVersion, installed)) { return; }
-
-        channel.appendLine(`[Chat Wizard] Update available: v${latestVersion} (installed: v${installed})`);
-
-        const action = await vscode.window.showInformationMessage(
-            `Chat Wizard v${latestVersion} is available (you have v${installed}).`,
-            'Open Marketplace',
-            'Dismiss',
-        );
-        if (action === 'Open Marketplace') {
-            void vscode.env.openExternal(
-                vscode.Uri.parse(`https://marketplace.visualstudio.com/items?itemName=${EXTENSION_MARKETPLACE_ID}`)
-            );
-        }
-    } catch (err) {
-        // Never surface network or parse errors to the user
-        channel.appendLine(`[Chat Wizard] Update check failed: ${String(err)}`);
-    }
-}
-
-/** Queries the VS Code Marketplace REST API and returns the latest published version string. */
-async function fetchLatestMarketplaceVersion(extensionId: string): Promise<string | undefined> {
-    const https = await import('https');
-    const body = JSON.stringify({
-        filters: [{ criteria: [{ filterType: 7, value: extensionId }] }],
-        flags: 512,
-    });
-
-    return new Promise<string | undefined>((resolve) => {
-        const req = https.request(
-            {
-                hostname: 'marketplace.visualstudio.com',
-                path: '/_apis/public/gallery/extensionquery',
-                method: 'POST',
-                headers: {
-                    'Content-Type': 'application/json',
-                    'Accept': 'application/json;api-version=3.0-preview.1',
-                    'User-Agent': 'vscode-chatwizard-update-check',
-                    'Content-Length': Buffer.byteLength(body),
-                },
-            },
-            (res) => {
-                let data = '';
-                res.on('data', (chunk: string) => { data += chunk; });
-                res.on('end', () => {
-                    try {
-                        const json = JSON.parse(data) as {
-                            results?: Array<{
-                                extensions?: Array<{
-                                    versions?: Array<{ version: string }>;
-                                }>;
-                            }>;
-                        };
-                        const version = json.results?.[0]?.extensions?.[0]?.versions?.[0]?.version;
-                        resolve(typeof version === 'string' ? version : undefined);
-                    } catch {
-                        resolve(undefined);
-                    }
-                });
-            }
-        );
-        req.on('error', () => resolve(undefined));
-        req.setTimeout(8000, () => { req.destroy(); resolve(undefined); });
-        req.write(body);
-        req.end();
-    });
-}
-
-

@@ -735,6 +735,29 @@ export interface GitContext {
 // Add gitContext to Session is done below (see Session interface)
 // This type lives here so it can be imported independently.
 
+/**
+ * A pull request referenced by a session — one entry of the reader's
+ * `Pull Requests` entity dropdown.
+ *
+ * Only facts live here; the label the dropdown shows (`#123`, `owner/repo#123`)
+ * is derived by the view layer (`src/views/sessionEntities.ts`), because it
+ * depends on whether two repositories share a PR number in the same session.
+ */
+export interface PullRequestEntity {
+    /** Number the platform assigned to the PR, e.g. `123` for `…/pull/123`. */
+    number: number;
+    /** Repository the PR belongs to — `owner/repo` (GitLab: `group/sub/repo`). */
+    repo?: string;
+    /** Platform host, e.g. `github.com`. */
+    host?: string;
+    /**
+     * Clickable URL on the PR platform. Absent when only a bare `PR #123`
+     * mention exists and the repository (or its platform) could not be
+     * determined — the dropdown then still lists it, just without a link.
+     */
+    url?: string;
+}
+
 /** Structured entities extracted from session content (Feature 19) */
 export interface ExtractedEntities {
     /** Source file paths mentioned in the session */
@@ -753,6 +776,15 @@ export interface ExtractedEntities {
      * `ENTITIES_VERSION` 4 (which had no URI pass) stays readable.
      */
     uris?: string[];
+    /**
+     * Pull requests referenced by the session — full PR URLs (GitHub, GitLab,
+     * Bitbucket, Azure DevOps) and bare `PR #123` mentions resolved against the
+     * session's repository.
+     *
+     * Optional so metadata persisted by extractors older than
+     * `ENTITIES_VERSION` 5 (which had no PR pass) stays readable.
+     */
+    pullRequests?: PullRequestEntity[];
     /** Semantic entities from the LLM pass (frameworks, APIs, concepts, tools, languages) */
     semantic?: string[];
 }
