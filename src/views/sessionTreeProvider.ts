@@ -7,6 +7,7 @@ import { extractWorkItemsFromSession } from '../utils/workItemExtractor';
 import { compareSessionRecency, sessionActivityIso } from '../utils/sessionRecency';
 import { friendlySourceName, sourceCodiconId } from '../ui/sourceUi';
 import { sourceBrandIconUris } from '../ui/sourceBrandIcons';
+import { entityFacetLabel, type EntityFacetType } from './entityFacets';
 
 /**
  * Returns a brand icon `{ light, dark }` URI pair for sources that have bundled SVGs.
@@ -548,6 +549,22 @@ const SHORT_LABEL: Record<SortKey, string> = {
 // Filter types
 // ---------------------------------------------------------------------------
 
+/**
+ * The entity a `SessionFilter` keeps — what the picker picked, kept in the
+ * shape the filter summary needs to restate it.
+ */
+export interface SessionEntityFilter {
+    /** Facet the value belongs to (`files`, `pullRequests`, `errors`). */
+    type: EntityFacetType;
+    /** Value as the user saw it (`src/auth.ts`, `#123`, `TypeError`). */
+    label: string;
+    /**
+     * Normalised facet key. For the free-text path this is the normalised
+     * query, so re-running the filter resolves the same values again.
+     */
+    key: string;
+}
+
 export interface SessionFilter {
     title?: string;        // case-insensitive substring
     /** Content-search query ("Session contains…"), shown in the filter summary. */
@@ -558,6 +575,19 @@ export interface SessionFilter {
      * in the set are hidden from the view.
      */
     contentSessionIds?: ReadonlySet<string>;
+    /**
+     * Entity filter ("Session mentions entity…") — the artifact the retained
+     * sessions must mention, and the type it belongs to.
+     *
+     * Independent of `content`: the two criteria are ANDed, so a chat that
+     * mentions `src/auth.ts` *and* says "debounce" is what a user who set both
+     * asked for. Only the facets in `./entityFacets` can be set here (Files,
+     * Pull Requests, Errors) — the types that identify a chat rather than
+     * describe a theme.
+     */
+    entity?: SessionEntityFilter;
+    /** Session IDs that mention `entity`. Computed by `buildEntityFacets`. */
+    entitySessionIds?: ReadonlySet<string>;
     dateFrom?: string;     // YYYY-MM-DD lower bound (inclusive)
     dateTo?: string;       // YYYY-MM-DD upper bound (inclusive)
     model?: string;        // case-insensitive substring
@@ -1092,7 +1122,8 @@ export class SessionTreeProvider implements vscode.TreeDataProvider<SessionTreeN
                   f.minMessages !== undefined || f.maxMessages !== undefined ||
                   f.hideInterrupted || f.onlyWithWarnings || (f.tags && f.tags.length > 0) ||
                   (f.folderIds && f.folderIds.length > 0) || f.folderName ||
-                  f.archivedOnly || f.liveOnly);
+                  f.archivedOnly || f.liveOnly ||
+                  f.entity !== undefined || f.entitySessionIds !== undefined);
     }
 
     /**
@@ -1111,6 +1142,7 @@ export class SessionTreeProvider implements vscode.TreeDataProvider<SessionTreeN
         const f = this._filter;
         if (f.title && !s.title.toLowerCase().includes(f.title.toLowerCase())) { return false; }
         if (f.contentSessionIds !== undefined && !f.contentSessionIds.has(s.id)) { return false; }
+        if (f.entitySessionIds !== undefined && !f.entitySessionIds.has(s.id)) { return false; }
         const day = s.updatedAt.slice(0, 10);
         if (f.dateFrom && day < f.dateFrom) { return false; }
         if (f.dateTo && day > f.dateTo) { return false; }
@@ -1216,6 +1248,7 @@ export class SessionTreeProvider implements vscode.TreeDataProvider<SessionTreeN
         const parts: string[] = [];
         if (f.title) { parts.push(`title:"${f.title}"`); }
         if (f.content) { parts.push(`contains:"${f.content}"`); }
+        if (f.entity) { parts.push(`mentions:${entityFacetLabel(f.entity.type)} "${f.entity.label}"`); }
         if (f.dateFrom || f.dateTo) { parts.push(`date:${f.dateFrom ?? '*'}→${f.dateTo ?? '*'}`); }
         if (f.model) { parts.push(`model:"${f.model}"`); }
         if (f.source) { parts.push(`source:${friendlySourceName(f.source)}`); }

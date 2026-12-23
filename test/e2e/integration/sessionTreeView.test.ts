@@ -450,6 +450,71 @@ suite('Sessions Tree View', function () {
         assert.strictEqual(provider.hasActiveFilter(), false);
     });
 
+    test('19i — an entity filter keeps only the sessions that mention the entity', async () => {
+        const index = new SessionIndex();
+        index.upsert(makeSession({ id: 'mentions-file' }));
+        index.upsert(makeSession({ id: 'other-chat' }));
+
+        const provider = new SessionTreeProvider(index);
+        provider.setGroupMode('none');
+        // `buildEntityFacets` computes the ID set; the tree only honours it.
+        provider.setFilter({
+            entity: { type: 'files', label: 'src/auth.ts', key: 'src/auth.ts' },
+            entitySessionIds: new Set(['mentions-file']),
+        });
+
+        const items = await collectSessionItems(provider);
+        assert.strictEqual(items.length, 1, 'only the mentioning chat should remain');
+        assert.strictEqual(items[0].summary.id, 'mentions-file');
+        assert.strictEqual(provider.hasActiveFilter(), true);
+        assert.ok(
+            provider.getDescription().includes('mentions:Files "src/auth.ts"'),
+            `description should announce the entity filter: ${provider.getDescription()}`,
+        );
+    });
+
+    test('19j — a content filter and an entity filter compose (AND)', async () => {
+        const index = new SessionIndex();
+        index.upsert(makeSession({ id: 'both' }));
+        index.upsert(makeSession({ id: 'entity-only' }));
+        index.upsert(makeSession({ id: 'content-only' }));
+
+        const provider = new SessionTreeProvider(index);
+        provider.setGroupMode('none');
+        provider.setFilter({
+            content: 'debounce',
+            contentSessionIds: new Set(['both', 'content-only']),
+            entity: { type: 'errors', label: 'TypeError', key: 'typeerror' },
+            entitySessionIds: new Set(['both', 'entity-only']),
+        });
+
+        const items = await collectSessionItems(provider);
+        assert.deepStrictEqual(items.map(item => item.summary.id), ['both']);
+        assert.ok(
+            provider.getDescription().includes('contains:"debounce"')
+            && provider.getDescription().includes('mentions:Errors "TypeError"'),
+            `both criteria belong in the summary: ${provider.getDescription()}`,
+        );
+    });
+
+    test('19k — clearing the entity filter restores every session', async () => {
+        const index = new SessionIndex();
+        index.upsert(makeSession({ id: 's1' }));
+        index.upsert(makeSession({ id: 's2' }));
+
+        const provider = new SessionTreeProvider(index);
+        provider.setGroupMode('none');
+        provider.setFilter({
+            entity: { type: 'pullRequests', label: '#12', key: '12@o/r' },
+            entitySessionIds: new Set(['s1']),
+        });
+        assert.strictEqual((await collectSessionItems(provider)).length, 1);
+
+        provider.clearFilter();
+        assert.strictEqual((await collectSessionItems(provider)).length, 2);
+        assert.strictEqual(provider.hasActiveFilter(), false);
+    });
+
     // ── Archived session display ─────────────────────────────────────────
 
     test('20a — archived session says so in its description', async () => {

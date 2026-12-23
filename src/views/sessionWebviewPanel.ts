@@ -20,6 +20,7 @@ import {
     turnLabelAt,
 } from './sessionRenderer';
 import { buildEntityTypeGroups } from './sessionEntities';
+import type { EntityFacetType } from './entityFacets';
 import { countTruncatedBlocks, isVisibleMessage, sessionRenderSignature } from '../utils/messageBlocks';
 import { describeTruncation } from '../logs/parseProblems';
 
@@ -414,6 +415,14 @@ export class SessionWebviewPanel {
                 } else if ((msg as any).type === 'openExternalUrl' && typeof (msg as any).url === 'string') {
                     // Clickable entity reference (a PR) — open it on its platform.
                     void SessionWebviewPanel._openExternalUrl(String((msg as any).url));
+                } else if ((msg as any).type === 'filterByEntity' && typeof (msg as any).entityType === 'string') {
+                    // "All chats" in the Entities row — the whole-history
+                    // counterpart of the per-chat pick: narrow the Sessions
+                    // view to every chat that mentions the picked entity.
+                    void vscode.commands.executeCommand('chatwizard.filterByEntity', {
+                        type: (msg as any).entityType as EntityFacetType,
+                        value: String((msg as any).value ?? ''),
+                    });
                 } else if ((msg as any).type === 'openSetting' && (msg as any).key) {
                     // Jump to a specific ChatWizard setting (payload caps, …).
                     void vscode.commands.executeCommand(
@@ -983,6 +992,15 @@ export class SessionWebviewPanel {
       cursor: pointer;
     }
     #entity-ref-link:hover { color: var(--vscode-textLink-activeForeground, #3794ff); }
+    /* "All chats" — the whole-history counterpart of the per-chat entity pick */
+    #entity-global-link {
+      flex: 0 0 auto;
+      color: var(--vscode-textLink-foreground, #3794ff);
+      text-decoration: underline;
+      cursor: pointer;
+      white-space: nowrap;
+    }
+    #entity-global-link:hover { color: var(--vscode-textLink-activeForeground, #3794ff); }
     .toolbar {
       background: var(--vscode-editor-background);
       padding: 6px 0 8px;
@@ -1589,6 +1607,7 @@ export class SessionWebviewPanel {
       <select id="entity-type-select" class="cw-entity-select" aria-label="Entity type" title="Filter entities by type" disabled></select>
       <select id="entity-value-select" class="cw-entity-select" aria-label="Entity value" title="Select an entity to search for it in this session" disabled></select>
       <a id="entity-ref-link" href="#" rel="noreferrer" style="display:none" title="Open this entity on its platform"></a>
+      <a id="entity-global-link" href="#" rel="noreferrer" style="display:none" title="Show every chat that mentions this entity"></a>
     </div>
     <div class="toolbar">
       <div class="search-group">
@@ -2529,6 +2548,7 @@ ${cwInteractiveJs()}
   var entTypeSel   = document.getElementById('entity-type-select');
   var entValueSel  = document.getElementById('entity-value-select');
   var entRefLink   = document.getElementById('entity-ref-link');
+  var entGlobalLink = document.getElementById('entity-global-link');
   var _entityGroups = [];
   function hideEntityRefLink() {
     if (!entRefLink) { return; }
@@ -2543,6 +2563,26 @@ ${cwInteractiveJs()}
     entRefLink.setAttribute('title', 'Open ' + url);
     entRefLink.textContent = label + ' \\u2197';
     entRefLink.style.display = '';
+  }
+  // "All chats" — the whole-history counterpart of the pick above: which other
+  // chats mention this entity? Only the types that can be looked up across the
+  // history offer it (Files, Pull Requests, Errors); the group keys are the
+  // reader's own (filePaths), so they are mapped to the facet types here.
+  var _GLOBAL_ENTITY_TYPES = { filePaths: 'files', errors: 'errors', pullRequests: 'pullRequests' };
+  function hideEntityGlobalLink() {
+    if (!entGlobalLink) { return; }
+    entGlobalLink.style.display = 'none';
+    entGlobalLink.removeAttribute('href');
+    entGlobalLink.removeAttribute('title');
+    entGlobalLink.textContent = '';
+  }
+  function showEntityGlobalLink(group, label) {
+    var type = group ? _GLOBAL_ENTITY_TYPES[group.key] : null;
+    if (!entGlobalLink || !type || !label) { hideEntityGlobalLink(); return; }
+    entGlobalLink.setAttribute('href', '#');
+    entGlobalLink.setAttribute('title', 'Show every chat that mentions ' + label);
+    entGlobalLink.textContent = 'All chats \u2197';
+    entGlobalLink.style.display = '';
   }
   function entityUrlOf(group, label) {
     if (!group || !group.urls || !label) { return null; }
@@ -2571,6 +2611,7 @@ ${cwInteractiveJs()}
   function populateEntityValues() {
     if (!entTypeSel || !entValueSel) { return; }
     hideEntityRefLink();
+    hideEntityGlobalLink();
     var group = _entityGroups[parseInt(entTypeSel.value, 10)];
     var items = group ? group.items : [];
     entValueSel.innerHTML = '';
@@ -2636,6 +2677,7 @@ ${cwInteractiveJs()}
       var label = group.items[idx];
       var url   = entityUrlOf(group, label);
       if (url) { showEntityRefLink(label, url); } else { hideEntityRefLink(); }
+      showEntityGlobalLink(group, label);
       searchForEntity(entitySearchTerms(group, label));
     });
   }
@@ -2648,6 +2690,20 @@ ${cwInteractiveJs()}
       var url = entRefLink.getAttribute('href') || '';
       if (!url || url === '#') { return; }
       vscode.postMessage({ type: 'openExternalUrl', url: url });
+    });
+  }
+  // The whole-history counterpart: hand the picked entity to the host, which
+  // narrows the Sessions view to every chat that mentions it.
+  if (entGlobalLink) {
+    entGlobalLink.addEventListener('click', function(e) {
+      e.preventDefault();
+      e.stopPropagation();
+      var group = _entityGroups[parseInt(entTypeSel ? entTypeSel.value : '-1', 10)];
+      var idx   = entValueSel ? parseInt(entValueSel.value, 10) : NaN;
+      if (!group || isNaN(idx) || group.items[idx] === undefined) { return; }
+      var type = _GLOBAL_ENTITY_TYPES[group.key];
+      if (!type) { return; }
+      vscode.postMessage({ type: 'filterByEntity', entityType: type, value: group.items[idx] });
     });
   }
 

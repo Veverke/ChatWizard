@@ -171,6 +171,12 @@
         "icon": "$(filter)"
       },
       {
+        "command": "chatwizard.filterByEntity",
+        "title": "Filter by Entity…",
+        "category": "Chat Wizard",
+        "icon": "$(symbol-file)"
+      },
+      {
         "command": "chatwizard.selectFolderFilter",
         "title": "Select Folders to Filter…",
         "category": "Chat Wizard",
@@ -1391,6 +1397,10 @@
         },
         {
           "command": "chatwizard.filterSessions",
+          "when": "false"
+        },
+        {
+          "command": "chatwizard.filterByEntity",
           "when": "false"
         },
         {

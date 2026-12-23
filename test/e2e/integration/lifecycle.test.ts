@@ -19,6 +19,7 @@ const EXPECTED_COMMANDS = [
     'chatwizard.openSessionFromCodeBlock',
     'chatwizard.search',
     'chatwizard.filterSessions',
+    'chatwizard.filterByEntity',
     'chatwizard.filterCodeBlocks',
     'chatwizard.configureSortOrder',
     'chatwizard.sortSessions',

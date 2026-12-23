@@ -16,6 +16,7 @@ This guide documents **every user-facing feature**, panel, setting and command i
    - [Sorting & Grouping](#sorting--grouping)
    - [Filtering Sessions](#filtering-sessions)
      - [Session contains…](#session-contains)
+     - [Session mentions entity…](#session-mentions-entity)
      - [Filter by Folder](#filter-by-folder)
    - [Combining chats](#combining-chats)
    - [Pinning](#pinning)
@@ -332,6 +333,7 @@ The filter dialog supports:
 |--------|-------|
 | Title | substring, case-insensitive |
 | Session contains… | full-text search across every message: the search box previews the matches and **✓ OK** keeps only those sessions (see [Session contains…](#session-contains)) |
+| Session mentions entity… | keep only the chats that mention a specific **file**, **pull request** or **error** — extracted metadata, not text (see [Session mentions entity…](#session-mentions-entity)) |
 | Date range | from / until (`YYYY-MM-DD`) |
 | Model | substring match on the model name |
 | Source | one AI tool (Copilot, Claude, Cline, …) |
@@ -363,6 +365,35 @@ Type a query and the QuickPick lists the matching sessions with the matching sni
 Clearing the query and clicking **✓ OK** removes this filter; **Clear all filters** in the Filter Sessions menu removes it together with the others. Because it is a normal filter, it composes with every other criterion (date range, source, tags, …). Re-running the search picks up sessions indexed since the last run.
 
 > This is the one behavioural difference from **Chat Wizard: Search…** itself: there, the point of the list is to pick a session and jump to the matching message. In *Session contains…* the list is read-only and **✓ OK** is the only way to accept the search.
+
+### Session mentions entity…
+
+**Session mentions entity…** answers *which chats mention this file / PR / error?* — the whole-history counterpart of the reader's **Entities** row, which only searches the chat you have open. It filters on the **extracted entity metadata** rather than on raw text, so `src/auth.ts` finds the chats whose Files list holds that path even when the transcript spells it `auth.ts` or only links to it.
+
+```
+Ctrl+Shift+P → Chat Wizard: Filter & Sort… → Filter by Entity…
+```
+
+It is also reachable as **Filter Sessions… → Session mentions entity…**, and from the reader itself (see [Entities Row](#entities-row)).
+
+Two steps — **kind**, then **value**:
+
+| Kind | What it matches | Values look like |
+|------|-----------------|------------------|
+| Files | source files the chat mentions | `src/auth.ts`, `package.json` |
+| Pull Requests | PRs / MRs the chat references (GitHub, GitLab, Bitbucket, Azure DevOps) | `#123`, `owner/repo#123` when two repositories share the number |
+| Errors | error names, codes and HTTP statuses the chat hit | `TypeError`, `SQLITE_BUSY`, `404 Not Found` |
+
+- Every value reports **how many chats** it retains, so a one-off mention is distinguishable from a chat you keep coming back to. Values are ordered by that count, alphabetically inside a tie.
+- Errors are grouped by their **short identity**: every `TypeError: Cannot read …` variant in the history lands on one `TypeError` entry. The reader's dropdown keeps the full messages — it is scoped to a single chat, where long values are an asset.
+- **Type a value…** is the first row of the value picker: part of a value is enough, and every extracted value containing it is matched (the same substring rule `chatwizard_search`'s `entityValue` follows).
+- A pull request keeps its platform URL on the row, which is what tells two same-numbered PRs in different repositories apart.
+
+The view title then reports the criterion (`⊘ mentions:Files "src/auth.ts"`, `mentions:Pull Requests "#123"`, `mentions:Errors "TypeError"`). **Clear entity filter** at the top of the value picker removes just this criterion; **Clear all filters** removes it together with the rest, and it composes with every other filter — so *chats mentioning `src/auth.ts`, last week, from Claude* is one view.
+
+Only these three kinds are offered, deliberately. **Languages, Frameworks, APIs, Concepts and Tools** come from the optional LLM pass, so they exist only where that pass succeeded — a history-wide facet built on them would silently omit chats; Languages is also already a **Code Blocks** grouping. **Functions** carry an order of magnitude more values per chat with a low-signal tail, **Decisions** are phrases rather than identities and **Uris** are mostly noise, so all four remain reachable through full-text search.
+
+Files go through the same matcher as the File History panel, the status bar, the CodeLens and `chatwizard_sessions_for_file`, so a chat that *edited* a file it never named (Chronicle `importantFiles`) is included too.
 
 ### Filter by Folder
 
@@ -707,6 +738,7 @@ The always-visible **Entities** row summarises what the conversation mentions an
 - Only searchable values are offered. A semantic (LLM) value or pull request the transcript never mentions is dropped — e.g. a hallucinated `Languages → C#` for a chat without `C#` — so picking a value can never land on *No matches*.
 - Picking a value fills the search box and jumps to its first occurrence as a **whole entity**: `Go` matches `go build` but not `going` or `mongo`. Values whose ends are not letters still work (`C#`, `C++`, `.NET`, `#12`), and `#12` does not match `#123`.
 - Picking a **pull request** also shows a clickable reference next to the dropdowns that opens the PR on its platform. When the number is not written in the chat (only the PR URL is), the reader retries the search with the URL's path (`/pull/123`, `/-/merge_requests/123`, …).
+- Picking a **File**, **Pull Request** or **Error** reveals **All chats ↗** next to the dropdowns: it narrows the Sessions view to every chat that mentions that value — the whole-history counterpart of this per-chat pick (see [Session mentions entity…](#session-mentions-entity)). The action is hidden for the kinds that are not offered as history filters (Functions, Decisions, Uris, and the LLM sub-types).
 - Sessions without entities keep the row visible in a disabled *No entities* state.
 - Entities are extracted **when the chat is opened**, not when a background pass happens to reach it: a chat you just finished — or a huge agent-host session the sweep has not visited yet — shows its Files, Pull Requests, … immediately. The background pass still adds the semantic (LLM) sub-types and persists the entry.
 
@@ -1420,6 +1452,8 @@ When a session has no extracted entities the row stays visible with a disabled *
 
 **In MCP search:** `chatwizard_search` accepts optional `entityType` and `entityValue` parameters to pre-filter sessions by extracted entity before full-text scoring.
 
+**At whole-history level:** **Filter by Entity…** (and **Filter Sessions… → Session mentions entity…**) narrows the Sessions view to the chats that mention one file, pull request or error — see [Session mentions entity…](#session-mentions-entity). The reader's **All chats ↗** action runs the same filter from inside a chat.
+
 ---
 
 ## Navigation & Shortcuts
@@ -1606,7 +1640,7 @@ Each of the seven category commands opens a QuickPick with these actions:
 |-------|----------------|
 | **Chat Wizard: View…** | Code Blocks · Prompt Library · Analytics Dashboard · Timeline |
 | **Chat Wizard: Search…** | Full-Text Search · Search Annotations · Find Sessions by Topic (Semantic) |
-| **Chat Wizard: Filter & Sort…** | Filter Sessions… · Select Folders to Filter… · Clear Folder Filter · Configure Sort Order… · Filter Code Blocks… |
+| **Chat Wizard: Filter & Sort…** | Filter Sessions… · Filter by Entity… · Select Folders to Filter… · Clear Folder Filter · Configure Sort Order… · Filter Code Blocks… |
 | **Chat Wizard: Session…** | Set Session Status… · Filter by Status… · Add/Remove Bookmark… · Add/Remove/Clear Tags · Tag Active Session · Regenerate Title · Regenerate All Titles · Regenerate Summary · Pin/Unpin · Group Sessions… · Inject as Context… · Open Original Chat · Reveal in Explorer · Add Annotation… · Generate Digest · Combine Chats (current view)… |
 | **Chat Wizard: Export…** | Export All Sessions… · Export Selected Sessions… · Export Folder to Markdown… · Export Session Excerpt… · Export Session to Markdown · Export Selected from Tree… · Export to Obsidian · Export to Notion · Forget Notion API Key |
 | **Chat Wizard: Folder & Archive…** | Create Folder · Create Subfolder · Rename Folder · Delete Folder · Move Session to Folder… · Archive Session · Delete Archived Session · Show Archive Statistics |

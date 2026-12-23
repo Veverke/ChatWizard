@@ -31,6 +31,16 @@ import {
 import { sessionActivityIso } from './utils/sessionRecency';
 import { CodeBlockTreeProvider, CodeBlockFilter, CbSortMode, CodeBlockSessionRef, CbGroupMode } from './views/codeBlockTreeProvider';
 import { SessionWebviewPanel } from './views/sessionWebviewPanel';
+import {
+    buildEntityFacets,
+    ENTITY_FACET_TYPES,
+    entityFacetLabel,
+    normalizeFacetValue,
+    resolveFacetValues,
+    sessionsOfFacetValues,
+    type EntityFacetType,
+    type EntityFacetValue,
+} from './views/entityFacets';
 import { FullTextSearchEngine } from './search/fullTextEngine';
 import { SearchPanel } from './search/searchPanel';
 import type { SearchIndexStatus } from './search/types';
@@ -1893,6 +1903,13 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
                         : undefined,
                 },
                 {
+                    id: 'entity',
+                    label: '$(symbol-file)  Session mentions entity…',
+                    description: current.entity
+                        ? `current: ${entityFacetLabel(current.entity.type)} → ${current.entity.label}`
+                        : undefined,
+                },
+                {
                     id: 'dateFrom',
                     label: '$(calendar)  Updated from… (YYYY-MM-DD)',
                     description: current.dateFrom ? `current: ${current.dateFrom}` : undefined,
@@ -2013,6 +2030,17 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
                     getSearchIndexStatus,
                 );
                 // The filter is applied asynchronously by the OK button above.
+                return;
+
+            } else if (pick.id === 'entity') {
+                // "Session mentions entity…" is the structured sibling of
+                // "Session contains…": it narrows the history by an extracted
+                // artifact (a file, a PR, an error) instead of by text. The
+                // command owns the two-step picker and applies the filter
+                // itself, so the two criteria stay independent fields.
+                await vscode.commands.executeCommand('chatwizard.filterByEntity', {
+                    type: current.entity?.type,
+                });
                 return;
 
             } else if (pick.id === 'dateFrom') {
@@ -2165,6 +2193,159 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
             provider.refresh();
             void vscode.commands.executeCommand('setContext', 'chatwizard.hasFilter', provider.hasActiveFilter());
         })
+    );
+
+    // ------------------------------------------------------------------
+    // Filter by Entity — narrow the history to chats mentioning an artifact
+    // ------------------------------------------------------------------
+    // "Which chats mention this file / PR / error?" is the whole-history
+    // counterpart of the reader's Entities row (see views/entityFacets.ts):
+    // the reader answers "where in this chat?", this answers "which chats at
+    // all?". Reached from three places — the `Filter Sessions…` criterion, the
+    // `Filter & Sort…` palette category, and the reader's "all chats" action
+    // (which passes `type`/`value` and skips both pickers).
+    context.subscriptions.push(
+        vscode.commands.registerCommand(
+            'chatwizard.filterByEntity',
+            async (args?: { type?: EntityFacetType; value?: string }) => {
+                const facets = buildEntityFacets(index);
+                const current = provider.getFilter();
+
+                /** Applies (or replaces) the entity criterion and refreshes the chrome. */
+                const applyEntityFilter = (
+                    type: EntityFacetType,
+                    label: string,
+                    key: string,
+                    sessionIds: ReadonlySet<string>,
+                ): void => {
+                    const next: SessionFilter = { ...provider.getFilter() };
+                    next.entity = { type, label, key };
+                    next.entitySessionIds = sessionIds;
+                    provider.setFilter(next);
+                    syncContext();
+                    syncTreeChrome();
+                    provider.refresh();
+                    void vscode.commands.executeCommand('chatwizard.focusSessionTree');
+                    vscode.window.showInformationMessage(
+                        sessionIds.size === 0
+                            ? `Chat Wizard: no chat mentions ${entityFacetLabel(type)} "${label}".`
+                            : `Chat Wizard: ${sessionIds.size} chat${sessionIds.size === 1 ? '' : 's'} mention ${entityFacetLabel(type)} "${label}".`,
+                    );
+                };
+
+                /** Drops the entity criterion, keeping every other filter. */
+                const clearEntityFilter = (): void => {
+                    const next: SessionFilter = { ...provider.getFilter() };
+                    delete next.entity;
+                    delete next.entitySessionIds;
+                    provider.setFilter(next);
+                    syncContext();
+                    syncTreeChrome();
+                    provider.refresh();
+                    vscode.window.showInformationMessage('Chat Wizard: entity filter cleared.');
+                };
+
+                // 1. Which type? Skipped when the caller already knows.
+                let type = args?.type;
+                if (!type) {
+                    type TypeItem = vscode.QuickPickItem & { facet: EntityFacetType };
+                    const typeItems: TypeItem[] = ENTITY_FACET_TYPES.map(def => {
+                        const count = facets[def.key].length;
+                        return {
+                            label: `${def.icon}  ${def.label}`,
+                            description: `${count.toLocaleString()} value${count === 1 ? '' : 's'} extracted`,
+                            detail: def.description,
+                            facet: def.key,
+                            picked: current.entity?.type === def.key,
+                        };
+                    });
+                    const typePick = await vscode.window.showQuickPick(typeItems, {
+                        title: 'Chats mentioning…',
+                        placeHolder: 'Choose the kind of entity to narrow the history by',
+                        matchOnDetail: true,
+                    });
+                    if (!typePick) { return; }
+                    type = typePick.facet;
+                }
+
+                const values = facets[type];
+
+                // 2. Which value? A caller-supplied value resolves without a picker.
+                let chosen: EntityFacetValue[] = [];
+                let queryLabel = '';
+
+                if (args?.value) {
+                    chosen = resolveFacetValues(values, args.value);
+                    queryLabel = args.value.trim();
+                    if (chosen.length === 0) {
+                        vscode.window.showWarningMessage(
+                            `Chat Wizard: no extracted ${entityFacetLabel(type)} matches "${args.value}".`,
+                        );
+                        return;
+                    }
+                } else {
+                    type ValueItem = vscode.QuickPickItem & {
+                        facetValue?: EntityFacetValue;
+                        clear?: boolean;
+                        custom?: boolean;
+                    };
+                    const head: ValueItem[] = [];
+                    if (current.entity) {
+                        head.push({ label: '$(close)  Clear entity filter', clear: true, alwaysShow: true });
+                    }
+                    head.push({ label: '$(edit)  Type a value…', custom: true, alwaysShow: true });
+
+                    const valueItems: ValueItem[] = values.map(value => ({
+                        label: value.label,
+                        description: `${value.count.toLocaleString()} chat${value.count === 1 ? '' : 's'}`,
+                        detail: value.url,
+                        facetValue: value,
+                    }));
+
+                    const valuePick = await vscode.window.showQuickPick([...head, ...valueItems], {
+                        title: `Chats mentioning — ${entityFacetLabel(type)}`,
+                        placeHolder: values.length === 0
+                            ? 'Nothing extracted yet — type a value to match the metadata'
+                            : 'Pick a value, or type to filter this list',
+                        matchOnDescription: true,
+                        matchOnDetail: true,
+                    });
+                    if (!valuePick) { return; }
+
+                    if (valuePick.clear) { clearEntityFilter(); return; }
+
+                    if (valuePick.custom) {
+                        const typed = await vscode.window.showInputBox({
+                            title: `Chats mentioning — ${entityFacetLabel(type)}`,
+                            prompt: 'Part of a value is enough — every extracted value containing it is matched',
+                            placeHolder: type === 'pullRequests' ? 'e.g. 123' : 'e.g. auth.ts',
+                        });
+                        const query = typed?.trim();
+                        if (!query) { return; }
+                        chosen = resolveFacetValues(values, query);
+                        queryLabel = query;
+                        if (chosen.length === 0) {
+                            vscode.window.showInformationMessage(
+                                `Chat Wizard: no extracted ${entityFacetLabel(type)} contains "${query}".`,
+                            );
+                            return;
+                        }
+                    } else if (valuePick.facetValue) {
+                        chosen = [valuePick.facetValue];
+                        queryLabel = valuePick.facetValue.label;
+                    } else {
+                        return;
+                    }
+                }
+
+                // 3. Apply — one value keeps its canonical label, a partial query
+                //    is reported as typed because it usually covers several.
+                const sessionIds = sessionsOfFacetValues(chosen);
+                const label = chosen.length === 1 ? chosen[0].label : queryLabel;
+                const key = chosen.length === 1 ? chosen[0].key : normalizeFacetValue(queryLabel);
+                applyEntityFilter(type, label, key, sessionIds);
+            },
+        )
     );
 
     // ------------------------------------------------------------------

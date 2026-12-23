@@ -94,6 +94,7 @@ Plus: a rich **session reader**, **file-centric history** (which sessions touche
 
 - **Group** by date, **git branch**, **work item** (Jira / Azure DevOps / GitHub issue IDs via `chatwizard.workItemPattern`), **tag**, or **folder**; **sort** by date, title, workspace, length or model, with multi-key sort.
 - **Filter** by title, date range, model, source, message count, status, tags — or show only interrupted sessions / sessions with warnings.
+- **Filter by entity**: keep only the chats that mention a specific **file**, **pull request** or **error** — `src/auth.ts`, `owner/repo#123`, `SQLITE_BUSY` — with a chat count per value. Errors are grouped by their short identity, so every `TypeError: …` variant in the history is one entry.
 - **Pin**, **drag-and-drop into nested folders**, **tag** (`#bugfix`, `topic:auth`), mark **Open / Resolved / Revisit**, and **archive** sessions so they survive even when the source tool prunes them. Retention limits hide old history without deleting a single source file.
 - **Bookmark messages** inside a conversation, **annotate** any turn with your own notes, and **link related sessions** to each other (links are stored in the shared metadata).
 
@@ -103,7 +104,7 @@ Plus: a rich **session reader**, **file-centric history** (which sessions touche
 - **In-transcript search** that automatically loads the *entire* conversation (not just the first 50 messages) before reporting matches, plus a **Load all messages** button.
 - **Actions shown in the turn** — a `command` chip (command line, exit code, output summary) and a `fileEdit` chip (its diff) sit inside the reply that performed them, so the transcript answers "what did this reply actually run?" without a second summary row.
 - **Remove a turn** you do not want to keep: the conversation and every index update accordingly, while an **original full conversation** link can always rebuild the untouched chat from the local database.
-- **Entities** row: auto-extracted files, functions, errors, decisions, URIs, **pull requests** and LLM-detected tools/frameworks/languages — pick one and the reader jumps to it; a PR also gets a clickable link that opens it on its platform.
+- **Entities** row: auto-extracted files, functions, errors, decisions, URIs, **pull requests** and LLM-detected tools/frameworks/languages — pick one and the reader jumps to it; a PR also gets a clickable link that opens it on its platform. **All chats ↗** turns the pick around and shows every chat in the history that mentions it.
 
 ### ♻️ Reuse instead of re-asking
 
