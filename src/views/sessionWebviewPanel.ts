@@ -514,6 +514,17 @@ export class SessionWebviewPanel {
         state.windowStart = windowStart;
         state.windowEnd   = firstEnd;
 
+        // The Entities dropdown only offers values the reader can actually find:
+        // checking the LLM-named (and pull-request) values against the transcript
+        // here is what keeps a hallucinated `Languages → C#` — or a `Go` that only
+        // occurs inside "going" — out of it. Regex entities need no check (they
+        // were extracted from this very text), so the join only happens when such
+        // values exist.
+        const entityText = (state.entities?.semantic?.length ?? 0) > 0
+            || (state.entities?.pullRequests?.length ?? 0) > 0
+            ? [session.title, ...visibleMessages.map(vm => vm.msg.content)].join('\n')
+            : null;
+
         void panel.webview.postMessage({
             type: 'render',
             title:            session.title,
@@ -562,7 +573,7 @@ export class SessionWebviewPanel {
             ),
             branch:           session.gitContext?.branch ?? session.chronicleData?.branch ?? null,
             tags:             state.tags ?? [],
-            entityGroups:     buildEntityTypeGroups(state.entities),
+            entityGroups:     buildEntityTypeGroups(state.entities, entityText),
             summary:          state.summary ?? null,
             status:           state.status ?? null,
             bookmarks:        state.bookmarks?.map(b => ({
@@ -910,6 +921,17 @@ export class SessionWebviewPanel {
       font-size: 0.75em; font-weight: 500;
       margin: 0 4px 0 0; border: 1px solid currentColor; opacity: 0.88;
     }
+    /* Sticky header: the Entities row and the search toolbar stay pinned to the
+       top of the reader. Picking another entity type (or stepping through the
+       matches) must never send the user back to the beginning of the chat. */
+    .cw-sticky-head {
+      position: sticky;
+      top: 0;
+      z-index: 10;
+      background: var(--vscode-editor-background);
+      padding-top: 4px;
+      margin-bottom: 12px;
+    }
     /* Always-visible one-line row: Entities [type] [entity] */
     #session-entities {
       display: flex;
@@ -917,8 +939,8 @@ export class SessionWebviewPanel {
       gap: 8px;
       flex-wrap: nowrap;
       font-size: 0.82em;
-      margin-bottom: 8px;
-      padding-bottom: 8px;
+      margin-bottom: 6px;
+      padding-bottom: 6px;
       border-bottom: 1px solid var(--vscode-textBlockQuote-background, #444);
       min-width: 0;
     }
@@ -962,18 +984,14 @@ export class SessionWebviewPanel {
     }
     #entity-ref-link:hover { color: var(--vscode-textLink-activeForeground, #3794ff); }
     .toolbar {
-      position: sticky;
-      top: 0;
       background: var(--vscode-editor-background);
-      padding: 8px 0 10px;
+      padding: 6px 0 8px;
       display: flex;
       flex-wrap: wrap;
       gap: 8px;
       row-gap: 6px;
       align-items: center;
-      z-index: 10;
       border-bottom: 1px solid var(--cw-border);
-      margin-bottom: 16px;
     }
     .toolbar button {
       background: var(--cw-surface-subtle);
@@ -1565,32 +1583,34 @@ export class SessionWebviewPanel {
     <span class="meta-sep" style="display:none" id="session-reveal-sep"> &nbsp;·&nbsp; </span>
     <span id="session-reveal-field" class="cw-meta-location" style="display:none"><a href="#" id="session-reveal-link" title="Open the folder containing this chat session, with the session file selected">&#128194; Reveal in Explorer</a></span>
   </div>
-  <div id="session-entities" role="group" aria-label="Entities">
-    <span class="cw-entity-label">Entities</span>
-    <select id="entity-type-select" class="cw-entity-select" aria-label="Entity type" title="Filter entities by type" disabled></select>
-    <select id="entity-value-select" class="cw-entity-select" aria-label="Entity value" title="Select an entity to search for it in this session" disabled></select>
-    <a id="entity-ref-link" href="#" rel="noreferrer" style="display:none" title="Open this entity on its platform"></a>
+  <div class="cw-sticky-head">
+    <div id="session-entities" role="group" aria-label="Entities">
+      <span class="cw-entity-label">Entities</span>
+      <select id="entity-type-select" class="cw-entity-select" aria-label="Entity type" title="Filter entities by type" disabled></select>
+      <select id="entity-value-select" class="cw-entity-select" aria-label="Entity value" title="Select an entity to search for it in this session" disabled></select>
+      <a id="entity-ref-link" href="#" rel="noreferrer" style="display:none" title="Open this entity on its platform"></a>
+    </div>
+    <div class="toolbar">
+      <div class="search-group">
+        <input id="search-input" type="text" placeholder="Search in messages&#8230;" autocomplete="off" aria-label="Search within session messages" />
+        <span class="search-counter" id="search-counter" aria-live="polite"></span>
+        <button id="search-whole-word" title="Match whole word (Alt+W)" aria-label="Match whole word" aria-pressed="false">W</button>
+        <button id="search-regex" title="Use regular expression (Alt+R)" aria-label="Use regular expression" aria-pressed="false">.*</button>
+        <button id="search-prev" title="Previous (Shift+Enter)" aria-label="Previous match">&#9650;</button>
+        <button id="search-next" title="Next (Enter)" aria-label="Next match">&#9660;</button>
+      </div>
+      <button id="load-all-btn" style="display:none;" title="Load every message in this session, so search covers the whole chat"><span class="cw-spinner" aria-hidden="true"></span><span id="load-all-btn-label">Load all messages</span></button>
+      <button id="multi-select-btn" title="Select several turns, then copy or remove them together" aria-label="Toggle multi-turn selection" aria-pressed="false">&#9744; Select turns</button>
+      <button id="multi-copy-btn" title="Copy the selected turns to the clipboard (copy + paste)" aria-label="Copy selected turns" disabled><span id="multi-copy-label">Copy + Paste</span></button>
+      <button id="multi-remove-btn" class="cw-ctx-danger" title="Remove the selected turns from the conversation" aria-label="Remove selected turns" disabled><span id="multi-remove-label">Remove</span></button>
+      <button id="export-excerpt-btn" style="opacity:0.7;" title="Export an excerpt of this session as Markdown">Export Excerpt&#8230;</button>
+      <label class="cw-filter-label" title="Show only your messages"><input type="checkbox" id="filter-prompts" /> You</label>
+      <label class="cw-filter-label" title="Show only assistant responses"><input type="checkbox" id="filter-responses" /> <span id="filter-responses-label">Responses</span></label>
+    </div>
   </div>
   <div id="bookmarks-section">
     <summary style="cursor:pointer;opacity:0.65;user-select:none;font-size:0.82em;">&#9733; Bookmarks</summary>
     <div id="bookmarks-list"></div>
-  </div>
-  <div class="toolbar">
-    <div class="search-group">
-      <input id="search-input" type="text" placeholder="Search in messages&#8230;" autocomplete="off" aria-label="Search within session messages" />
-      <span class="search-counter" id="search-counter" aria-live="polite"></span>
-      <button id="search-whole-word" title="Match whole word (Alt+W)" aria-label="Match whole word" aria-pressed="false">W</button>
-      <button id="search-regex" title="Use regular expression (Alt+R)" aria-label="Use regular expression" aria-pressed="false">.*</button>
-      <button id="search-prev" title="Previous (Shift+Enter)" aria-label="Previous match">&#9650;</button>
-      <button id="search-next" title="Next (Enter)" aria-label="Next match">&#9660;</button>
-    </div>
-    <button id="load-all-btn" style="display:none;" title="Load every message in this session, so search covers the whole chat"><span class="cw-spinner" aria-hidden="true"></span><span id="load-all-btn-label">Load all messages</span></button>
-    <button id="multi-select-btn" title="Select several turns, then copy or remove them together" aria-label="Toggle multi-turn selection" aria-pressed="false">&#9744; Select turns</button>
-    <button id="multi-copy-btn" title="Copy the selected turns to the clipboard (copy + paste)" aria-label="Copy selected turns" disabled><span id="multi-copy-label">Copy + Paste</span></button>
-    <button id="multi-remove-btn" class="cw-ctx-danger" title="Remove the selected turns from the conversation" aria-label="Remove selected turns" disabled><span id="multi-remove-label">Remove</span></button>
-    <button id="export-excerpt-btn" style="opacity:0.7;" title="Export an excerpt of this session as Markdown">Export Excerpt&#8230;</button>
-    <label class="cw-filter-label" title="Show only your messages"><input type="checkbox" id="filter-prompts" /> You</label>
-    <label class="cw-filter-label" title="Show only assistant responses"><input type="checkbox" id="filter-responses" /> <span id="filter-responses-label">Responses</span></label>
   </div>
   <div id="messages-container">
     <div class="message user cw-fade-item" style="--cw-i:0">
@@ -1634,6 +1654,11 @@ ${cwInteractiveJs()}
   var _loadingAll  = false;
   // Search term waiting for the full transcript to arrive; re-run on completion.
   var _pendingSearchQuery = null;
+  // Whether that queued query came from an entity pick (whole-value matching).
+  var _pendingSearchEntity = false;
+  // True while the current query came from an entity pick. Re-runs of the same
+  // query (role filter change, completed full load) keep that matching rule.
+  var _entitySearchMode = false;
   // Description of a capped transcript (see Session.truncated), or null when
   // this chat was indexed in full. While it is set, "Load all messages" stays
   // available even with nothing left to stream: pressing it re-reads the whole
@@ -1898,9 +1923,14 @@ ${cwInteractiveJs()}
     applyRoleFilter();
     updateBookmarksUI();
     var query = _pendingSearchQuery;
+    var entitySearch = _pendingSearchEntity;
     _pendingSearchQuery = null;
-    if (query === null) { query = srchInput.value || null; }
-    if (query) { srchInput.value = query; runSearch(query); }
+    _pendingSearchEntity = false;
+    if (query === null) {
+      query = srchInput.value || null;
+      entitySearch = _entitySearchMode;
+    }
+    if (query) { srchInput.value = query; runSearch(query, entitySearch); }
     else       { srchCounter.textContent = ''; }
   }
 
@@ -1925,12 +1955,12 @@ ${cwInteractiveJs()}
   filterPromptsEl.addEventListener('change', function() {
     if (filterPromptsEl.checked && filterResponsesEl.checked) { filterResponsesEl.checked = false; }
     applyRoleFilter();
-    if (srchInput.value) { runSearch(srchInput.value); }
+    if (srchInput.value) { runSearch(srchInput.value, _entitySearchMode); }
   });
   filterResponsesEl.addEventListener('change', function() {
     if (filterResponsesEl.checked && filterPromptsEl.checked) { filterPromptsEl.checked = false; }
     applyRoleFilter();
-    if (srchInput.value) { runSearch(srchInput.value); }
+    if (srchInput.value) { runSearch(srchInput.value, _entitySearchMode); }
   });
 
   // ── Copy-all: when nothing is selected, Ctrl+C / context-menu Copy copies the whole chat
@@ -2272,6 +2302,17 @@ ${cwInteractiveJs()}
   var wholeWord     = false;
   var useRegex      = false;
   function escRx(s) { return s.replace(/[.*+?^{}()|$[\]\\]/g, '\\$&'); }
+  // Entity picks search the entity itself, never a longer word containing it
+  // (selecting "Go" used to jump through every "going", "mongo" and "django").
+  // A boundary is added only on an end that is a word character: a plain \\b
+  // cannot match values like "C#", "C++" or "#12", whose ends are not word
+  // characters. This mirrors buildEntityTermRegex() in src/views/sessionEntities.ts.
+  function entityRxSource(term) {
+    var source = escRx(term);
+    if (/^\\w/.test(term)) { source = '(?<!\\\\w)' + source; }
+    if (/\\w$/.test(term)) { source = source + '(?!\\\\w)'; }
+    return source;
+  }
   function clearMsgMarks() {
     cwMsgMarks.forEach(function(el) { el.classList.remove('cw-msg-hl', 'cw-msg-hl-active'); });
     cwMsgMarks = []; cwMsgIdx = -1; _activeMsg = null;
@@ -2339,7 +2380,9 @@ ${cwInteractiveJs()}
     _activeMark = mk;
     srchCounter.textContent = cwMarks.length > 0 ? (idx + 1) + ' / ' + cwMarks.length : 'No matches';
   }
-  function runSearch(query) {
+  function runSearch(query, entityMode) {
+    var isEntitySearch = !!entityMode;
+    _entitySearchMode = isEntitySearch;
     // Inline mark removal without re-highlighting (avoids unnecessary highlight/de-highlight cycle)
     cwMarks.forEach(function(mk) {
       var p = mk.parentNode;
@@ -2349,6 +2392,7 @@ ${cwInteractiveJs()}
     clearMsgMarks();
     if (!query) {
       _pendingSearchQuery = null;
+      _pendingSearchEntity = false;
       if (_deHighlighted) { _deHighlighted = false; highlightAll(); }
       srchCounter.textContent = '';
       return;
@@ -2358,19 +2402,25 @@ ${cwInteractiveJs()}
     // complete transcript (finishLoadAll does that when the last batch lands).
     if (_hasMore) {
       _pendingSearchQuery = query;
+      _pendingSearchEntity = isEntitySearch;
       srchCounter.textContent = 'Loading all messages\\u2026';
       startLoadAll();
       if (_loadingAll) { return; }
       _pendingSearchQuery = null;
+      _pendingSearchEntity = false;
     }
     dehighlightCode(); // flatten spans so multi-word searches work across tokens
 
     // Stage 1: exact regex match within text nodes (works for single-line content)
     var rx;
-    if (useRegex) {
+    if (useRegex && !isEntitySearch) {
       try { rx = new RegExp(query, 'gi'); } catch (err) { srchCounter.textContent = 'Invalid regex'; return; }
     } else {
-      var rxPat = wholeWord ? '\\\\b' + escRx(query) + '\\\\b' : escRx(query);
+      // An entity pick is always a literal, whole-value search — the regex
+      // toggle applies to queries the user typed, not to a picked value.
+      var rxPat = isEntitySearch
+        ? entityRxSource(query)
+        : (wholeWord ? '\\\\b' + escRx(query) + '\\\\b' : escRx(query));
       rx = new RegExp(rxPat, 'gi');
     }
     // Messages hidden by the role filter are skipped: a match there could never
@@ -2385,10 +2435,12 @@ ${cwInteractiveJs()}
     // Stage 2: whitespace-collapse match — uses the raw source content stored in data-raw
     // (avoids markdown rendering artefacts such as list markers lost from innerText).
     // Both query and content are normalised to single spaces before comparing.
-    var normQuery = useRegex ? query : query.trim().replace(/\\s+/g, ' ').toLowerCase();
+    var normQuery = (useRegex && !isEntitySearch) ? query : query.trim().replace(/\\s+/g, ' ').toLowerCase();
     var normQueryRx;
-    if (useRegex) {
+    if (useRegex && !isEntitySearch) {
       try { normQueryRx = new RegExp(normQuery, 'i'); } catch (e) { normQueryRx = null; }
+    } else if (isEntitySearch) {
+      normQueryRx = new RegExp(entityRxSource(normQuery), 'i');
     } else {
       normQueryRx = wholeWord ? new RegExp('\\\\b' + escRx(normQuery) + '\\\\b', 'i') : null;
     }
@@ -2558,10 +2610,11 @@ ${cwInteractiveJs()}
     entTypeSel.value = '0';
     populateEntityValues();
   }
-  // Searches a picked entity and scrolls to its first chat reference. A term
-  // with alternates (a PR listed as #12 that the chat only links as a URL) is
-  // retried with the next spelling when nothing is found. A search that
-  // scheduled a full-transcript load owns the query and is left alone.
+  // Searches a picked entity and scrolls to its first chat reference. The search
+  // is a whole-value search (runSearch(term, true)): "Go" does not match
+  // "going". A term with alternates (a PR listed as #12 that the chat only links
+  // as a URL) is retried with the next spelling when nothing is found. A search
+  // that scheduled a full-transcript load owns the query and is left alone.
   function searchForEntity(value) {
     var terms = Array.isArray(value) ? value : [value];
     for (var i = 0; i < terms.length; i++) {
@@ -2569,7 +2622,7 @@ ${cwInteractiveJs()}
       if (!term) { continue; }
       srchInput.value = term;
       srchCounter.textContent = '';
-      runSearch(term);
+      runSearch(term, true);
       if (cwMarks.length > 0 || cwMsgMarks.length > 0 || _pendingSearchQuery) { return; }
     }
   }
@@ -2599,7 +2652,9 @@ ${cwInteractiveJs()}
   }
 
   // ── Scroll helpers ─────────────────────────────────────────────────────────
-  var _toolbar = document.querySelector('.toolbar');
+  // The sticky header holds both the Entities row and the search toolbar, so its
+  // full height is what a match has to clear to count as visible.
+  var _stickyHead = document.querySelector('.cw-sticky-head');
   var VIEW_GAP = 8;
 
   // True when the element is laid out at all — a turn hidden by the role
@@ -2610,17 +2665,17 @@ ${cwInteractiveJs()}
   }
 
   // True when the element sits inside the part of the page the reader can see:
-  // below the sticky toolbar and above the viewport bottom. The 'whole' flag
-  // requires the whole element to fit — used for inline matches so a mark
-  // half-hidden behind the toolbar still gets scrolled into view. Tall blocks
-  // (a whole turn) only need to overlap the viewport.
+  // below the sticky header (Entities row + toolbar) and above the viewport
+  // bottom. The 'whole' flag requires the whole element to fit — used for inline
+  // matches so a mark half-hidden behind the header still gets scrolled into
+  // view. Tall blocks (a whole turn) only need to overlap the viewport.
   function cwIsVisible(el, whole) {
     if (!el || !el.getBoundingClientRect) { return false; }
     var rect = el.getBoundingClientRect();
     if (rect.width === 0 && rect.height === 0) { return false; }
     var innerW = window.innerWidth || document.documentElement.clientWidth || 0;
     var viewH = window.innerHeight || document.documentElement.clientHeight || 0;
-    var top = (_toolbar ? _toolbar.offsetHeight : 0) + VIEW_GAP;
+    var top = (_stickyHead ? _stickyHead.offsetHeight : 0) + VIEW_GAP;
     var bottom = viewH - VIEW_GAP;
     if (bottom <= top) { return true; }
     if (rect.bottom <= top || rect.top >= bottom) { return false; }
@@ -2664,9 +2719,9 @@ ${cwInteractiveJs()}
   }
 
   function cwScrollTo(el) {
-    var toolbarH = _toolbar ? _toolbar.offsetHeight : 0;
+    var headerH = _stickyHead ? _stickyHead.offsetHeight : 0;
     var rect = el.getBoundingClientRect();
-    var targetY = window.scrollY + rect.top - toolbarH - 8;
+    var targetY = window.scrollY + rect.top - headerH - 8;
     window.scrollTo(0, Math.max(0, targetY));
   }
 
@@ -2971,6 +3026,8 @@ ${cwInteractiveJs()}
       _loadingMore = false;
       _loadingAll  = false;
       _pendingSearchQuery = null;
+      _pendingSearchEntity = false;
+      _entitySearchMode = false;
       updateLoadMoreButton();
       updateLoadAllButton();
 

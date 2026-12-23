@@ -14,6 +14,7 @@ import {
     buildPullRequestGroup,
     buildPullRequestSearchTerms,
     compareAlphabetically,
+    entityValueOccursInText,
     normalizeEntityValues,
     parseSemanticValue,
     PULL_REQUEST_GROUP_KEY,
@@ -112,6 +113,28 @@ suite('sessionEntities – entity dropdown model', () => {
             assert.strictEqual(semanticTypeLabel(null), 'Concepts');
             assert.strictEqual(semanticTypeLabel(undefined), 'Concepts');
             assert.strictEqual(semanticTypeLabel(''), 'Concepts');
+        });
+    });
+
+    suite('entityValueOccursInText', () => {
+        test('matches a value only when it stands alone', () => {
+            assert.strictEqual(entityValueOccursInText('Go', 'run `go build` first'), true);
+            assert.strictEqual(entityValueOccursInText('Go', 'I am going to mongo'), false);
+            assert.strictEqual(entityValueOccursInText('TypeScript', 'TypeScript-based tooling'), true);
+        });
+
+        test('handles values whose ends are not word characters', () => {
+            assert.strictEqual(entityValueOccursInText('C#', 'the C# project'), true);
+            assert.strictEqual(entityValueOccursInText('C++', 'C++ is used'), true);
+            assert.strictEqual(entityValueOccursInText('.NET', 'on .NET 8'), true);
+            assert.strictEqual(entityValueOccursInText('#12', 'see PR #12.'), true);
+            assert.strictEqual(entityValueOccursInText('#12', 'see PR #123.'), false);
+        });
+
+        test('is case-insensitive and ignores empty inputs', () => {
+            assert.strictEqual(entityValueOccursInText('react', 'React powers it'), true);
+            assert.strictEqual(entityValueOccursInText('', 'anything'), false);
+            assert.strictEqual(entityValueOccursInText('React', ''), false);
         });
     });
 
@@ -247,6 +270,52 @@ suite('sessionEntities – entity dropdown model', () => {
 
         test('drops semantic values that are empty after stripping the marker', () => {
             assert.deepStrictEqual(buildEntityTypeGroups(entities({ semantic: ['[tool]   '] })), []);
+        });
+    });
+
+    suite('buildEntityTypeGroups – transcript validation', () => {
+        test('drops semantic values the chat never spells out', () => {
+            const groups = buildEntityTypeGroups(entities({
+                semantic: ['[language] C#', '[language] Go', '[framework] React'],
+            }), 'I am going to use React for this.');
+
+            assert.deepStrictEqual(groups.map(g => g.label), ['Frameworks']);
+            assert.deepStrictEqual(groups[0].items, ['React']);
+        });
+
+        test('keeps a short entity that the chat contains as a whole value', () => {
+            const groups = buildEntityTypeGroups(
+                entities({ semantic: ['[language] Go'] }),
+                'Run `go build` before `go test`.',
+            );
+            assert.deepStrictEqual(groups.map(g => g.label), ['Languages']);
+            assert.deepStrictEqual(groups[0].items, ['Go']);
+        });
+
+        test('never filters the regex-extracted types (they came from this text)', () => {
+            const groups = buildEntityTypeGroups(
+                entities({ filePaths: ['src/a.ts'] }),
+                'nothing about that file here',
+            );
+            assert.deepStrictEqual(groups.map(g => g.items), [['src/a.ts']]);
+        });
+
+        test('filters pull requests through their number or URL spelling', () => {
+            const entitiesWithPr = entities({
+                pullRequests: [{ number: 4, repo: 'o/r', url: 'https://github.com/o/r/pull/4' }],
+            });
+
+            const linked = buildEntityTypeGroups(entitiesWithPr, 'merged https://github.com/o/r/pull/4 yesterday');
+            assert.deepStrictEqual(linked.map(g => g.items), [['#4']]);
+            assert.deepStrictEqual(linked[0].searchTerms, { '#4': ['/pull/4'] });
+
+            const missing = buildEntityTypeGroups(entitiesWithPr, 'no pull request here');
+            assert.deepStrictEqual(missing, []);
+        });
+
+        test('keeps the unfiltered behaviour when no transcript text is provided', () => {
+            const groups = buildEntityTypeGroups(entities({ semantic: ['[language] C#'] }));
+            assert.deepStrictEqual(groups[0].items, ['C#']);
         });
     });
 
@@ -396,7 +465,7 @@ suite('SessionWebviewPanel – entities row markup', () => {
     test('selecting an entity value seeds the search box and runs the search', () => {
         assert.ok(html.includes('function searchForEntity(value)'));
         assert.ok(html.includes('srchInput.value = term;'));
-        assert.ok(html.includes('runSearch(term);'));
+        assert.ok(html.includes('runSearch(term, true);'));
         assert.ok(html.includes("entValueSel.addEventListener('change'"));
     });
 
@@ -443,5 +512,63 @@ suite('SessionWebviewPanel – entities row markup', () => {
     test('the reference link is opened by the host, not navigated in the webview', () => {
         assert.ok(html.includes("vscode.postMessage({ type: 'openExternalUrl', url: url })"));
         assert.ok(html.includes('e.preventDefault();'));
+    });
+
+    test('pins the entity dropdowns and the search toolbar in one sticky header', () => {
+        assert.ok(html.includes('<div class="cw-sticky-head">'));
+        assert.ok(html.includes('.cw-sticky-head {'));
+
+        const cssStart = html.indexOf('.cw-sticky-head {');
+        const cssEnd   = html.indexOf('}', cssStart);
+        const css      = html.slice(cssStart, cssEnd);
+        assert.ok(css.includes('position: sticky;'), 'the header itself is sticky');
+        assert.ok(css.includes('top: 0;'));
+
+        const headStart      = html.indexOf('<div class="cw-sticky-head">');
+        const containerStart = html.indexOf('id="messages-container"');
+        const head           = html.slice(headStart, containerStart);
+        assert.ok(head.includes('id="session-entities"'), 'entity dropdowns live in the sticky header');
+        assert.ok(head.includes('id="entity-type-select"'));
+        assert.ok(head.includes('id="entity-value-select"'));
+        assert.ok(head.includes('<div class="toolbar">'), 'search toolbar lives in the sticky header');
+    });
+
+    test('an entity pick searches the whole value, not substrings of longer words', () => {
+        assert.ok(html.includes('function entityRxSource(term)'));
+
+        const helperStart = html.indexOf('function entityRxSource(term)');
+        const helper      = html.slice(helperStart, html.indexOf('return source;', helperStart));
+        assert.ok(helper.includes('(?<!'), 'a left boundary is added when the value starts with a word character');
+        assert.ok(helper.includes('(?!'), 'a right boundary is added when the value ends with a word character');
+        assert.ok(helper.includes('escRx(term)'), 'the value itself is still matched literally');
+
+        assert.ok(html.includes('runSearch(term, true)'), 'picking an entity runs a whole-value search');
+        assert.ok(
+            html.includes('runSearch(query, entitySearch)'),
+            'a full-transcript reload keeps the entity matching rule',
+        );
+        assert.ok(
+            html.includes('? entityRxSource(query)'),
+            'the entity search builds its pattern from the boundary source',
+        );
+    });
+
+    test('the webview entity matcher behaves like the host helper', () => {
+        const start = html.indexOf('function entityRxSource(term)');
+        assert.ok(start > -1, 'the matcher helper is present');
+        const end = html.indexOf('}', html.indexOf('return source;', start));
+        const src = html.slice(start, end + 1);
+
+        const escRx = (value: string): string => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        // eslint-disable-next-line no-new-func
+        const entityRxSource = new Function('escRx', src + '\nreturn entityRxSource;')(escRx) as
+            (term: string) => string;
+
+        assert.strictEqual(new RegExp(entityRxSource('Go'), 'i').test('going'), false);
+        assert.strictEqual(new RegExp(entityRxSource('Go'), 'i').test('mongo'), false);
+        assert.strictEqual(new RegExp(entityRxSource('Go'), 'i').test('run go build'), true);
+        assert.strictEqual(new RegExp(entityRxSource('C#'), 'i').test('the C# project'), true);
+        assert.strictEqual(new RegExp(entityRxSource('#12'), 'i').test('PR #123'), false);
+        assert.strictEqual(new RegExp(entityRxSource('#12'), 'i').test('PR #12.'), true);
     });
 });

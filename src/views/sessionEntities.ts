@@ -15,6 +15,12 @@
 // Pull requests are the one structured type: each value carries the URL of the
 // PR on its platform, so the reader can show a clickable reference next to the
 // dropdowns (`EntityTypeGroup.urls`).
+//
+// Every value offered by the dropdowns must be findable in the transcript: the
+// LLM is not allowed to add a group to the row only to send the reader into
+// "No matches". `buildEntityTypeGroups` therefore takes the rendered transcript
+// text and drops semantic / pull-request values that do not occur in it, and the
+// reader searches a picked value as a whole entity (see `buildEntityTermRegex`).
 
 import type { ExtractedEntities, PullRequestEntity } from '../types/index';
 
@@ -209,6 +215,47 @@ export function normalizeEntityValues(values: readonly string[] | undefined | nu
     return result.sort(compareAlphabetically);
 }
 
+/** One "word" character — the boundary unit shared with the reader's search. */
+const WORD_CHAR_RE = /\w/;
+
+/** Escapes a value so it matches literally inside a `RegExp`. */
+function escapeRegExp(value: string): string {
+    return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+/**
+ * Builds the case-insensitive regex that matches an entity value as the entity
+ * itself rather than as part of a longer word.
+ *
+ * Picking `Go` used to jump through every "going", "mongo" or "django" in the
+ * chat, because the reader searched the raw value as a substring. A plain `\b`
+ * is not the fix: it cannot match values that start or end with a non-word
+ * character (`C#`, `#12`, `.NET`), since `#`, `.` and `+` are not word
+ * characters. So a boundary is required only on an end that is a word
+ * character, and the value is otherwise matched literally. The reader carries
+ * the same rule in its `entityRxSource()` helper, which is what actually runs
+ * inside the webview.
+ */
+export function buildEntityTermRegex(term: string): RegExp {
+    const value = term.trim();
+    if (value === '') { return /(?!)/; } // never matches an empty value
+
+    const source = escapeRegExp(value);
+    const left   = WORD_CHAR_RE.test(source.charAt(0)) ? String.raw`(?<!\w)` : '';
+    const right  = WORD_CHAR_RE.test(source.charAt(source.length - 1)) ? String.raw`(?!\w)` : '';
+    return new RegExp(left + source + right, 'i');
+}
+
+/**
+ * True when `value` occurs in `text` as that whole entity value
+ * (case-insensitive) — `Go` matches "run `go build`" but not "going", `C#`
+ * matches "the C# project", `#12` does not match "#123".
+ */
+export function entityValueOccursInText(value: string, text: string): boolean {
+    if (!value || !text) { return false; }
+    return buildEntityTermRegex(value).test(text);
+}
+
 /** Mutable accumulator used while grouping — normalized/sorted at the end. */
 interface MutableEntityGroup {
     key: string;
@@ -309,6 +356,53 @@ export function buildPullRequestGroup(
 }
 
 /**
+ * Drops the values of a group the reader could not find in `transcriptText`.
+ *
+ * Only semantic values and pull requests are checked: regex entities were
+ * extracted from that same text, so they are always searchable. A PR counts as
+ * found when either its `#123` label or one of its alternative search terms
+ * (the URL path suffix) occurs in the chat. Groups left without values are
+ * dropped, and `urls` / `searchTerms` entries of removed values are pruned so
+ * the payload sent to the webview stays exact.
+ */
+function dropUnsearchableValues(
+    groups: EntityTypeGroup[],
+    transcriptText: string,
+    pullRequestSearchTerms?: Record<string, string[]>,
+): EntityTypeGroup[] {
+    const occurs = (value: string): boolean => entityValueOccursInText(value, transcriptText);
+    const kept: EntityTypeGroup[] = [];
+
+    for (const group of groups) {
+        const isPullRequest = group.key === PULL_REQUEST_GROUP_KEY;
+        const isSemantic    = group.key.startsWith('semantic:');
+        if (!isPullRequest && !isSemantic) { kept.push(group); continue; }
+
+        group.items = group.items.filter(item =>
+            occurs(item) || (isPullRequest && (pullRequestSearchTerms?.[item] ?? []).some(term => occurs(term))),
+        );
+        if (group.items.length === 0) { continue; }
+
+        const remaining = new Set(group.items);
+        if (group.urls) {
+            for (const key of Object.keys(group.urls)) {
+                if (!remaining.has(key)) { delete group.urls[key]; }
+            }
+            if (Object.keys(group.urls).length === 0) { delete group.urls; }
+        }
+        if (group.searchTerms) {
+            for (const key of Object.keys(group.searchTerms)) {
+                if (!remaining.has(key)) { delete group.searchTerms[key]; }
+            }
+            if (Object.keys(group.searchTerms).length === 0) { delete group.searchTerms; }
+        }
+        kept.push(group);
+    }
+
+    return kept;
+}
+
+/**
  * Builds the dropdown model: only entity types that actually have values,
  * sorted alphabetically by label, each with sorted values.
  *
@@ -323,9 +417,21 @@ export function buildPullRequestGroup(
  * reference to the PR platform. Its values keep their numeric order, and it
  * carries `searchTerms` so a PR that appears only as a URL is still found.
  *
+ * When `transcriptText` is given (the title plus the turns the reader renders),
+ * semantic and pull-request values that do not occur in it are dropped: the
+ * dropdown's one job is to search the chat, and an LLM-named value the
+ * transcript never spells out used to be listed only to land on "No matches"
+ * (a hallucinated `Languages → C#` was the visible symptom). Matching uses the
+ * same whole-value boundaries as the reader's search, so `Go` survives when
+ * the chat says "`go build`" but not when it only says "going". Structured
+ * regex entities are always kept — they were extracted from that very text.
+ *
  * Returns `[]` when there is nothing to show.
  */
-export function buildEntityTypeGroups(entities?: ExtractedEntities | null): EntityTypeGroup[] {
+export function buildEntityTypeGroups(
+    entities?: ExtractedEntities | null,
+    transcriptText?: string | null,
+): EntityTypeGroup[] {
     if (!entities) { return []; }
 
     const groups = new Map<string, MutableEntityGroup>();
@@ -410,6 +516,12 @@ export function buildEntityTypeGroups(entities?: ExtractedEntities | null): Enti
                 if (Object.keys(searchTerms).length > 0) { target.searchTerms = searchTerms; }
             }
         }
+    }
+
+    // Only values the reader can actually find are offered (see the JSDoc):
+    // the subtitle/dropdown is a search shortcut, not an inventory.
+    if (typeof transcriptText === 'string') {
+        return dropUnsearchableValues(result, transcriptText, pullRequestGroup?.searchTerms);
     }
 
     return result;

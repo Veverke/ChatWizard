@@ -341,7 +341,7 @@ suite('SessionWebviewPanel – Load all messages UI wiring', () => {
         assert.ok(at > -1, 'finishLoadAll is present');
         const body = html.slice(at, at + 900);
         assert.ok(/_loadingAll = false/.test(body), 'spinner state cleared');
-        assert.ok(/runSearch\(query\)/.test(body), 'queued search re-runs');
+        assert.ok(/runSearch\(query, entitySearch\)/.test(body), 'queued search re-runs (keeping its matching rule)');
     });
 
     test('a capped chat keeps the button even when nothing is left to stream', () => {

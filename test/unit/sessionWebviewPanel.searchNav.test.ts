@@ -89,7 +89,7 @@ suite('Session reader – search navigation', () => {
         const at = html.indexOf("filterPromptsEl.addEventListener('change'");
         assert.ok(at > -1, 'the role filter is wired');
         const handler = html.slice(at, at + 500);
-        assert.ok(/if \(srchInput\.value\) \{ runSearch\(srchInput\.value\); \}/.test(handler),
+        assert.ok(/if \(srchInput\.value\) \{ runSearch\(srchInput\.value, _entitySearchMode\); \}/.test(handler),
             'changing the filter re-runs the active search so the counter matches what is on screen');
     });
 });

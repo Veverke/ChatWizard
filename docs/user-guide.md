@@ -548,7 +548,7 @@ Click any session to open it in the **session reader** — a syntax-highlighted,
 ### Reader Layout
 
 - **Header** — source badge, title, workspace, date, model, message count, token estimate, status chip, tag chips, AI summary, and — when something was removed — `Removed: N turns` plus an **original full conversation** link. For a GitHub Copilot or Claude Code chat whose source still exists — and, for Copilot, on a VS Code build with the chat-session opener (1.147+) — the header also carries a **▶ Open original chat** link: Copilot reopens the session in its chat editor/panel, Claude Code resumes it with `claude --resume <id>` in a terminal — so a transcript being read here can be continued where it was written. It is decided by the same rule as the context-menu entry, so the reader never shows a link that would only report "not supported". The header ends with a **📂 Reveal in Explorer** link that opens the folder holding the session file, with that file already selected (for an archived session the ChatWizard archive copy is revealed instead) — the reader's twin of the Sessions view's right-click action.
-- **Entities row** — always-visible `Entities [type] [entity]` dropdowns (see [Entities Row](#entities-row)).
+- **Entities row** — always-visible `Entities [type] [entity]` dropdowns, pinned together with the search toolbar in the reader's sticky header (see [Entities Row](#entities-row)).
 - **Transcript** — prompts and responses with role labels (`You` / `Copilot`, `Claude`, …), timestamps and syntax-highlighted code blocks.
 - **Action chips inside the turn** — what a response *did* is rendered in the reply itself: a `command` chip (command line, working directory, exit code, output summary), a `fileEdit` chip (its diff) and a chip per other tool call. Nothing is duplicated in a separate summary row (see [Actions in the Turn](#actions-in-the-turn)).
 - **Links are live** — Markdown links and bare `http://`, `https://` and `www.` addresses open in your default browser. Trailing sentence punctuation stays outside the link, balanced parentheses are preserved, and URLs inside inline/fenced code stay verbatim.
@@ -591,7 +591,7 @@ A response arrives with its reasoning / tool-call text too, so an aborted run (n
 1. Press `Ctrl+F` or type in the search box in the sticky toolbar.
 2. The reader **loads the rest of the conversation automatically** (the counter says *Loading all messages…*) and re-runs the query when the last batch lands, so the counter and the ▲/▼ navigation cover the whole transcript — not just the rendered excerpt.
 3. Use the **whole-word** and **regex** toggles next to the search box to narrow the match; `Enter` jumps to the next hit, `Shift+Enter` to the previous one, and `Esc` clears the query.
-4. Picking an entity from the Entities row runs the same search and scrolls to the first occurrence; picking a pull request also reveals a clickable link that opens the PR on its platform.
+4. Picking an entity from the Entities row runs the same search and scrolls to the first occurrence — as a whole-value search, so `Go` finds `go build` and `` `go test` `` but not `going` or `mongo`; picking a pull request also reveals a clickable link that opens the PR on its platform.
 
 ### Load All Messages
 
@@ -703,7 +703,9 @@ The always-visible **Entities** row summarises what the conversation mentions an
 
 - **Type** lists only types that actually have values, sorted alphabetically.
 - **Entity** lists that type's values, de-duplicated and sorted; the internal `[type]` marker is stripped. Pull requests keep their numeric order (`#2` before `#10`).
-- Picking a value fills the search box and jumps to its first occurrence in the transcript.
+- The row is part of the reader's **sticky header**: the type/value dropdowns and the search toolbar stay pinned to the top, so changing entity type while stepping through matches never means scrolling back to the beginning of the chat.
+- Only searchable values are offered. A semantic (LLM) value or pull request the transcript never mentions is dropped — e.g. a hallucinated `Languages → C#` for a chat without `C#` — so picking a value can never land on *No matches*.
+- Picking a value fills the search box and jumps to its first occurrence as a **whole entity**: `Go` matches `go build` but not `going` or `mongo`. Values whose ends are not letters still work (`C#`, `C++`, `.NET`, `#12`), and `#12` does not match `#123`.
 - Picking a **pull request** also shows a clickable reference next to the dropdowns that opens the PR on its platform. When the number is not written in the chat (only the PR URL is), the reader retries the search with the URL's path (`/pull/123`, `/-/merge_requests/123`, …).
 - Sessions without entities keep the row visible in a disabled *No entities* state.
 - Entities are extracted **when the chat is opened**, not when a background pass happens to reach it: a chat you just finished — or a huge agent-host session the sweep has not visited yet — shows its Files, Pull Requests, … immediately. The background pass still adds the semantic (LLM) sub-types and persists the entry.
