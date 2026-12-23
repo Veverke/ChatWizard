@@ -16,12 +16,17 @@ import * as path from 'path';
 import * as vscode from 'vscode';
 import {
     COPILOT_CHAT_DEEP_LINK_MIN_VERSION,
+    OPEN_ORIGINAL_CHAT_CONTEXT_KEY,
+    REOPENABLE_SOURCES,
+    canOpenOriginalChat,
     claudeResumeCommand,
     claudeTerminalName,
     copilotSessionResource,
     encodeLocalSessionId,
     isCopilotAgentHostSession,
+    isReopenableSource,
     openOriginalChat,
+    supportsCopilotOriginalChat,
     type OriginalChatHost,
     type OriginalChatRef,
 } from '../../src/commands/openOriginalChat';
@@ -279,6 +284,71 @@ suite('openOriginalChat — dispatch', () => {
         assert.deepStrictEqual(outcome, { status: 'unsupported-source', source: 'cursor' });
         assert.strictEqual(host.opened.length, 0);
         assert.strictEqual(host.terminals.length, 0);
+    });
+});
+
+// ---------------------------------------------------------------------------
+// Availability rule — what every entry point (menu entry, reader link) keys on
+// ---------------------------------------------------------------------------
+
+suite('openOriginalChat — availability', () => {
+
+    test('only Copilot and Claude Code have a reopen entry point', () => {
+        assert.deepStrictEqual([...REOPENABLE_SOURCES], ['copilot', 'claude']);
+        assert.strictEqual(isReopenableSource('copilot'), true);
+        assert.strictEqual(isReopenableSource('claude'), true);
+        for (const source of ['cline', 'roocode', 'cursor', 'windsurf', 'aider', 'antigravity', 'continue',
+            'amazonq', 'geminiCodeAssist', 'zed', 'tabnine'] as const) {
+            assert.strictEqual(isReopenableSource(source), false, `${source} must not be reopenable`);
+        }
+    });
+
+    test('the Copilot floor is the deep-link version, boundaries included', () => {
+        assert.strictEqual(supportsCopilotOriginalChat(COPILOT_CHAT_DEEP_LINK_MIN_VERSION), true);
+        assert.strictEqual(supportsCopilotOriginalChat('1.150.0'), true);
+        assert.strictEqual(supportsCopilotOriginalChat('2.0.0'), true);
+        assert.strictEqual(supportsCopilotOriginalChat('1.146.9'), false);
+        assert.strictEqual(supportsCopilotOriginalChat('1.85.0'), false);
+    });
+
+    test('a Copilot chat is offered only where the deep link works', () => {
+        const session = { source: 'copilot' as const, archived: false, userArchived: false };
+
+        assert.strictEqual(canOpenOriginalChat(session, COPILOT_CHAT_DEEP_LINK_MIN_VERSION), true);
+        assert.strictEqual(canOpenOriginalChat(session, '1.146.9'), false);
+    });
+
+    test('a Claude Code chat is offered on every build', () => {
+        const session = { source: 'claude' as const, archived: false, userArchived: false };
+
+        assert.strictEqual(canOpenOriginalChat(session, '1.85.0'), true);
+        assert.strictEqual(canOpenOriginalChat(session, '1.999.0'), true);
+    });
+
+    test('archived chats are never offered, whatever the source', () => {
+        assert.strictEqual(
+            canOpenOriginalChat({ source: 'copilot', archived: true, userArchived: false },
+                COPILOT_CHAT_DEEP_LINK_MIN_VERSION),
+            false
+        );
+        assert.strictEqual(
+            canOpenOriginalChat({ source: 'claude', archived: false, userArchived: true }, '1.999.0'),
+            false
+        );
+    });
+
+    test('sources without an entry point are never offered', () => {
+        for (const source of ['cline', 'cursor', 'windsurf', 'continue'] as const) {
+            assert.strictEqual(
+                canOpenOriginalChat({ source, archived: false, userArchived: false }, '1.999.0'),
+                false,
+                source
+            );
+        }
+    });
+
+    test('the menu context key names the Copilot capability', () => {
+        assert.strictEqual(OPEN_ORIGINAL_CHAT_CONTEXT_KEY, 'chatwizard.canOpenCopilotOriginalChat');
     });
 });
 

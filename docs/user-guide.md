@@ -526,7 +526,7 @@ Right-click any session for the full action menu:
 | Export Session to Markdown | Save this session as a `.md` file |
 | Export Selected… | Export the current multi-selection |
 | Inject as Context… | Export the session and open a new Copilot Chat pre-filled with it |
-| Open Original Chat | Jump back into the conversation: GitHub Copilot chats reopen in their chat session (VS Code 1.147+), Claude Code chats resume with `claude --resume <id>` in that folder. Other sources and archived chats fall back to the file |
+| Open Original Chat | Jump back into the conversation: GitHub Copilot chats reopen in their chat session (VS Code 1.147+), Claude Code chats resume with `claude --resume <id>` in that folder. The entry is only listed where it can work — Copilot or Claude Code rows, on a VS Code build new enough for the Copilot deep link — so a Cursor, Cline, archived or older-host row does not offer it; use **Reveal in Explorer** there |
 | Reveal in Explorer | Open the file's folder in your OS file explorer, with the source file selected |
 | Archive Session | Force an immediate archive snapshot |
 | Delete Archived Session | Remove the archive copy (the live session is unaffected) |
@@ -547,7 +547,7 @@ Click any session to open it in the **session reader** — a syntax-highlighted,
 
 ### Reader Layout
 
-- **Header** — source badge, title, workspace, date, model, message count, token estimate, status chip, tag chips, AI summary, and — when something was removed — `Removed: N turns` plus an **original full conversation** link. For a GitHub Copilot or Claude Code chat whose source still exists, the header also carries a **▶ Open original chat** link — Copilot reopens the session in its chat editor/panel, Claude Code resumes it with `claude --resume <id>` in a terminal — so a transcript being read here can be continued where it was written. It ends with a **📂 Reveal in Explorer** link that opens the folder holding the session file, with that file already selected (for an archived session the ChatWizard archive copy is revealed instead) — the reader's twin of the Sessions view's right-click action.
+- **Header** — source badge, title, workspace, date, model, message count, token estimate, status chip, tag chips, AI summary, and — when something was removed — `Removed: N turns` plus an **original full conversation** link. For a GitHub Copilot or Claude Code chat whose source still exists — and, for Copilot, on a VS Code build with the chat-session opener (1.147+) — the header also carries a **▶ Open original chat** link: Copilot reopens the session in its chat editor/panel, Claude Code resumes it with `claude --resume <id>` in a terminal — so a transcript being read here can be continued where it was written. It is decided by the same rule as the context-menu entry, so the reader never shows a link that would only report "not supported". The header ends with a **📂 Reveal in Explorer** link that opens the folder holding the session file, with that file already selected (for an archived session the ChatWizard archive copy is revealed instead) — the reader's twin of the Sessions view's right-click action.
 - **Entities row** — always-visible `Entities [type] [entity]` dropdowns (see [Entities Row](#entities-row)).
 - **Transcript** — prompts and responses with role labels (`You` / `Copilot`, `Claude`, …), timestamps and syntax-highlighted code blocks.
 - **Action chips inside the turn** — what a response *did* is rendered in the reply itself: a `command` chip (command line, working directory, exit code, output summary), a `fileEdit` chip (its diff) and a chip per other tool call. Nothing is duplicated in a separate summary row (see [Actions in the Turn](#actions-in-the-turn)).
@@ -706,6 +706,7 @@ The always-visible **Entities** row summarises what the conversation mentions an
 - Picking a value fills the search box and jumps to its first occurrence in the transcript.
 - Picking a **pull request** also shows a clickable reference next to the dropdowns that opens the PR on its platform. When the number is not written in the chat (only the PR URL is), the reader retries the search with the URL's path (`/pull/123`, `/-/merge_requests/123`, …).
 - Sessions without entities keep the row visible in a disabled *No entities* state.
+- Entities are extracted **when the chat is opened**, not when a background pass happens to reach it: a chat you just finished — or a huge agent-host session the sweep has not visited yet — shows its Files, Pull Requests, … immediately. The background pass still adds the semantic (LLM) sub-types and persists the entry.
 
 Entities are also filterable from the MCP server: `chatwizard_search` accepts `entityType` and `entityValue`.
 

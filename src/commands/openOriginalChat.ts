@@ -26,6 +26,11 @@
  * Archived sessions are refused up front: ChatWizard archives a session
  * *because* the source tool no longer has it, so there is nothing to open —
  * the caller offers the archive copy instead.
+ *
+ * Because of that, no entry point is *offered* where the action cannot work:
+ * `canOpenOriginalChat()` is the single rule the Sessions-view menu entry and
+ * the reader's header link both key on (supported source, not archived, and a
+ * VS Code build with the chat-session opener Copilot needs).
  */
 
 import * as vscode from 'vscode';
@@ -34,6 +39,34 @@ import { isNewerVersion } from '../utils/semver';
 
 /** First VS Code release that reliably reveals a chat session via `vscode.open`. */
 export const COPILOT_CHAT_DEEP_LINK_MIN_VERSION = '1.147.0';
+
+/**
+ * Sources whose conversation ChatWizard can genuinely reopen in the producing
+ * tool. Everything else (Cursor's shared `state.vscdb`, Cline/Roo task folders,
+ * …) has no supported entry point, so no entry point is offered for it.
+ */
+export const REOPENABLE_SOURCES = ['copilot', 'claude'] as const;
+
+/** A source "Open original chat" can act on. */
+export type ReopenableSource = typeof REOPENABLE_SOURCES[number];
+
+/**
+ * Context key the Sessions-view menu keys on for the **Copilot** case: the chat
+ * session opener it targets does not exist on older builds, so the entry is
+ * withdrawn there instead of offering a command that would only report the
+ * version floor. Claude Code resumes in a terminal and needs no minimum.
+ */
+export const OPEN_ORIGINAL_CHAT_CONTEXT_KEY = 'chatwizard.canOpenCopilotOriginalChat';
+
+/** True when this host can reveal a Copilot chat session through `vscode.open`. */
+export function supportsCopilotOriginalChat(version: string): boolean {
+    return !isNewerVersion(COPILOT_CHAT_DEEP_LINK_MIN_VERSION, version);
+}
+
+/** True for the sources ChatWizard knows how to reopen. */
+export function isReopenableSource(source: SessionSource): source is ReopenableSource {
+    return (REOPENABLE_SOURCES as readonly string[]).includes(source);
+}
 
 /** Local chat-session scheme (`LocalChatSessionUri.scheme`). */
 export const LOCAL_CHAT_SESSION_SCHEME = 'vscode-chat-session';
@@ -144,6 +177,26 @@ async function isDirectory(dirPath: string): Promise<boolean> {
     }
 }
 
+/**
+ * Whether "Open original chat" can actually do something for this session on
+ * this host — the **one** rule behind every entry point (Sessions-view context
+ * menu, reader header link, direct command call).
+ *
+ * A chat is reopenable only when the source tool still has it (an archived
+ * session's origin is gone, that is why it was archived), the source publishes
+ * an entry point ChatWizard can drive, and — for Copilot — the running VS Code
+ * has the chat-session opener the deep link relies on. Offering the action
+ * anywhere else would only end in "not really supported", so it is not offered.
+ */
+export function canOpenOriginalChat(
+    session: Pick<OriginalChatRef, 'source' | 'archived' | 'userArchived'>,
+    version: string,
+): boolean {
+    if (session.archived || session.userArchived) { return false; }
+    if (session.source === 'copilot') { return supportsCopilotOriginalChat(version); }
+    return session.source === 'claude';
+}
+
 function describeError(err: unknown): string {
     if (err instanceof Error) { return err.message; }
     const text = String(err ?? '').trim();
@@ -165,7 +218,7 @@ export async function openOriginalChat(
     }
 
     if (session.source === 'copilot') {
-        if (isNewerVersion(COPILOT_CHAT_DEEP_LINK_MIN_VERSION, host.version)) {
+        if (!supportsCopilotOriginalChat(host.version)) {
             return {
                 status: 'vscode-too-old',
                 required: COPILOT_CHAT_DEEP_LINK_MIN_VERSION,

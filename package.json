@@ -1157,47 +1157,47 @@
         },
         {
           "command": "chatwizard.pinSession",
-          "when": "viewItem == session",
+          "when": "viewItem =~ /^session(\\.(open|resolved|revisit))?(\\.src-\\w+)?$/",
           "group": "1_pin@1"
         },
         {
           "command": "chatwizard.unpinSession",
-          "when": "viewItem == session.pinned",
+          "when": "viewItem =~ /^session\\.pinned(\\.(open|resolved|revisit))?(\\.src-\\w+)?$/",
           "group": "1_pin@1"
         },
         {
           "command": "chatwizard.exportSession",
-          "when": "viewItem == session || viewItem == session.pinned",
+          "when": "viewItem =~ /^session(\\.pinned)?(\\.(open|resolved|revisit))?(\\.src-\\w+)?$/",
           "group": "2_export@1"
         },
         {
           "command": "chatwizard.exportFromTreeSelection",
-          "when": "viewItem == session || viewItem == session.pinned",
+          "when": "viewItem =~ /^session(\\.pinned)?(\\.(open|resolved|revisit))?(\\.src-\\w+)?$/",
           "group": "2_export@3"
         },
         {
           "command": "chatwizard.injectAsContext",
-          "when": "viewItem == session || viewItem == session.pinned",
+          "when": "viewItem =~ /^session(\\.pinned)?(\\.(open|resolved|revisit))?(\\.src-\\w+)?$/",
           "group": "2_export@4"
         },
         {
           "command": "chatwizard.pinSession",
-          "when": "viewItem == session",
+          "when": "viewItem =~ /^session(\\.(open|resolved|revisit))?(\\.src-\\w+)?$/",
           "group": "inline@1"
         },
         {
           "command": "chatwizard.unpinSession",
-          "when": "viewItem == session.pinned",
+          "when": "viewItem =~ /^session\\.pinned(\\.(open|resolved|revisit))?(\\.src-\\w+)?$/",
           "group": "inline@1"
         },
         {
           "command": "chatwizard.exportSession",
-          "when": "viewItem == session || viewItem == session.pinned",
+          "when": "viewItem =~ /^session(\\.pinned)?(\\.(open|resolved|revisit))?(\\.src-\\w+)?$/",
           "group": "inline@2"
         },
         {
           "command": "chatwizard.openOriginalChat",
-          "when": "viewItem =~ /^session($|\\.)/",
+          "when": "viewItem =~ /^session(\\.pinned)?(\\.(open|resolved|revisit))?\\.src-(claude|copilot)$/ && (viewItem =~ /\\.src-claude$/ || chatwizard.canOpenCopilotOriginalChat)",
           "group": "3_reveal@0"
         },
         {
@@ -1207,22 +1207,22 @@
         },
         {
           "command": "chatwizard.archiveSession",
-          "when": "viewItem == session || viewItem == session.pinned",
+          "when": "viewItem =~ /^session(\\.pinned)?(\\.(open|resolved|revisit))?(\\.src-\\w+)?$/",
           "group": "4_archive@1"
         },
         {
           "command": "chatwizard.deleteArchivedSession",
-          "when": "viewItem == session.archived || viewItem == session.userArchived",
+          "when": "viewItem =~ /^session\\.(archived|userArchived)(\\.(open|resolved|revisit))?$/",
           "group": "4_archive@1"
         },
         {
           "command": "chatwizard.addTagFromTree",
-          "when": "viewItem == session || viewItem == session.pinned || viewItem == session.archived || viewItem == session.userArchived",
+          "when": "viewItem =~ /^session(\\.(pinned|archived|userArchived))?(\\.(open|resolved|revisit))?(\\.src-\\w+)?$/",
           "group": "5_tags@1"
         },
         {
           "command": "chatwizard.removeTagFromTree",
-          "when": "viewItem == session || viewItem == session.pinned || viewItem == session.archived || viewItem == session.userArchived",
+          "when": "viewItem =~ /^session(\\.(pinned|archived|userArchived))?(\\.(open|resolved|revisit))?(\\.src-\\w+)?$/",
           "group": "5_tags@2"
         },
         {
@@ -1232,12 +1232,12 @@
         },
         {
           "command": "chatwizard.regenerateSummary",
-          "when": "viewItem == session || viewItem == session.pinned",
+          "when": "viewItem =~ /^session(\\.pinned)?(\\.(open|resolved|revisit))?(\\.src-\\w+)?$/",
           "group": "5_tags@3"
         },
         {
           "command": "chatwizard.regenerateTitle",
-          "when": "viewItem == session || viewItem == session.pinned",
+          "when": "viewItem =~ /^session(\\.pinned)?(\\.(open|resolved|revisit))?(\\.src-\\w+)?$/",
           "group": "session@3"
         },
         {
@@ -1247,7 +1247,7 @@
         },
         {
           "command": "chatwizard.setSessionStatus",
-          "when": "viewItem == session || viewItem == session.pinned || viewItem == session.archived || viewItem == session.userArchived",
+          "when": "viewItem =~ /^session(\\.(pinned|archived|userArchived))?(\\.(open|resolved|revisit))?(\\.src-\\w+)?$/",
           "group": "6_status@1"
         },
         {
@@ -1262,12 +1262,12 @@
         },
         {
           "command": "chatwizard.addBookmark",
-          "when": "viewItem == session || viewItem == session.pinned || viewItem == session.archived || viewItem == session.userArchived",
+          "when": "viewItem =~ /^session(\\.(pinned|archived|userArchived))?(\\.(open|resolved|revisit))?(\\.src-\\w+)?$/",
           "group": "6_status@2"
         },
         {
           "command": "chatwizard.removeBookmark",
-          "when": "viewItem == session || viewItem == session.pinned || viewItem == session.archived || viewItem == session.userArchived",
+          "when": "viewItem =~ /^session(\\.(pinned|archived|userArchived))?(\\.(open|resolved|revisit))?(\\.src-\\w+)?$/",
           "group": "6_status@3"
         },
         {
@@ -1302,7 +1302,7 @@
         },
         {
           "command": "chatwizard.moveSessionToFolder",
-          "when": "viewItem == session || viewItem == session.pinned",
+          "when": "viewItem =~ /^session(\\.pinned)?(\\.(open|resolved|revisit))?(\\.src-\\w+)?$/",
           "group": "7_folder@1"
         },
         {

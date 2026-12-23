@@ -12,7 +12,7 @@
 // extractEntitiesSmart() tries the LLM first, then falls back to the regex path.
 // runEntityExtractionJob() (further down) performs background I/O via SidecarMetadataStore.
 
-import { Session, ExtractedEntities } from '../types/index';
+import { Session, ExtractedEntities, SessionMetadata } from '../types/index';
 import { SidecarMetadataStore } from '../index/sidecarMetadataStore';
 import { extractEntitiesWithLlm } from './entityLlmExtractor';
 import { extractPullRequests, parseRepoHint } from './pullRequestExtractor';
@@ -270,6 +270,44 @@ export async function extractEntitiesSmart(session: Session): Promise<ExtractedE
 }
 
 // ─── Background job ───────────────────────────────────────────────────────────
+
+/**
+ * Entities the reader shows for an **already-parsed** session.
+ *
+ * The background sweep below walks the whole history some time after
+ * activation, and a chat that just ended (or one that appeared while VS Code was
+ * running, i.e. the chat the user is looking at) used to show "No entities" for
+ * minutes — until the sweep reached it — even though the regex pass is pure and
+ * instantaneous. So the reader never trusts an empty or stale sidecar entry: it
+ * runs the extractor on the in-memory transcript (pull requests included) and
+ * keeps any semantic entities an earlier LLM pass already produced.
+ *
+ * `entitiesVersion` is deliberately left alone here — the background job still
+ * upgrades the persisted entry (LLM pass included) the next time it runs.
+ */
+export function entitiesForReader(
+    session: Session,
+    cached?: Pick<SessionMetadata, 'entities' | 'entitiesVersion'> | null,
+): ExtractedEntities {
+    if (cached?.entities && cached.entitiesVersion === ENTITIES_VERSION) {
+        return cached.entities;
+    }
+
+    const fresh = extractEntities(session);
+    const semantic = cached?.entities?.semantic;
+    return semantic && semantic.length > 0 ? { ...fresh, semantic } : fresh;
+}
+
+/** The `string[]` fields of `ExtractedEntities`. */
+const ENTITY_ARRAY_KEYS = ['filePaths', 'functionNames', 'errors', 'decisions', 'uris'] as const;
+
+/** True when at least one entity of any type was found. */
+export function hasAnyEntity(entities?: ExtractedEntities | null): boolean {
+    if (!entities) { return false; }
+    if ((entities.semantic?.length ?? 0) > 0) { return true; }
+    if ((entities.pullRequests?.length ?? 0) > 0) { return true; }
+    return ENTITY_ARRAY_KEYS.some(key => (entities[key]?.length ?? 0) > 0);
+}
 
 /**
  * Runs entity extraction for all sessions that lack up-to-date entities.

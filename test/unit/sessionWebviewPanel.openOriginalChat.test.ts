@@ -9,8 +9,9 @@ import * as assert from 'assert';
 import * as sinon from 'sinon';
 import * as vscode from 'vscode';
 import { SessionWebviewPanel } from '../../src/views/sessionWebviewPanel';
+import { SessionTreeItem, sessionContextValue } from '../../src/views/sessionTreeProvider';
 import type { OriginalChatRef } from '../../src/commands/openOriginalChat';
-import type { Session } from '../../src/types/index';
+import type { Session, SessionSummary } from '../../src/types/index';
 
 const PANEL_ID = 'open-original-session';
 
@@ -66,12 +67,12 @@ suite('SessionWebviewPanel — Open original chat link', () => {
         );
     });
 
-    test('the link is limited to Copilot and Claude Code, and hidden for archived chats', () => {
+    test('the link is decided by the host (supported source, not archived, VS Code floor)', () => {
         const html = shellHtml();
 
         assert.ok(
-            html.includes("(data.source === 'copilot' || data.source === 'claude') && !data.archived"),
-            'render only exposes the link for sources with a reopen entry point'
+            html.includes('var showOriginalChat = !!data.canOpenOriginalChat;'),
+            'render shows the link only when the host says the action can work'
         );
         assert.ok(html.includes("id=\"session-original-chat-field\""), 'field toggled by the render pass');
     });
@@ -160,64 +161,205 @@ suite('SessionWebviewPanel — Open original chat link', () => {
 // Sessions view context menu — the same "Open original chat" action
 // ---------------------------------------------------------------------------
 
+/** Splits a `when` clause on a top-level operator (`||` / `&&`). */
+function splitTopLevel(expr: string, op: string): string[] {
+    const parts: string[] = [];
+    let depth = 0;
+    let inRegex = false;
+    let start = 0;
+    for (let i = 0; i < expr.length; i++) {
+        const ch = expr[i];
+        if (inRegex) {
+            if (ch === '\\') { i++; continue; }
+            if (ch === '/') { inRegex = false; }
+            continue;
+        }
+        if (ch === '/') {
+            let prev = i - 1;
+            while (prev >= 0 && expr[prev] === ' ') { prev--; }
+            if (expr[prev] === '~') { inRegex = true; continue; }
+        }
+        if (ch === '(') { depth++; continue; }
+        if (ch === ')') { depth--; continue; }
+        if (depth === 0 && expr.startsWith(op, i)) {
+            parts.push(expr.slice(start, i));
+            i += op.length - 1;
+            start = i + 1;
+        }
+    }
+    parts.push(expr.slice(start));
+    return parts.map(part => part.trim()).filter(part => part.length > 0);
+}
+
+/**
+ * Evaluates the subset of VS Code's `when` grammar the contributed menus use:
+ * `||`, `&&`, `!`, parentheses, `viewItem =~ /…/`, `viewItem == '…'`, and bare
+ * context keys whose value the test supplies.
+ */
+function evaluateWhen(when: string, contextValue: string, keys: Record<string, boolean> = {}): boolean {
+    const expr = when.trim();
+    const orParts = splitTopLevel(expr, '||');
+    if (orParts.length > 1) { return orParts.some(part => evaluateWhen(part, contextValue, keys)); }
+    const andParts = splitTopLevel(expr, '&&');
+    if (andParts.length > 1) { return andParts.every(part => evaluateWhen(part, contextValue, keys)); }
+    if (expr.startsWith('(') && expr.endsWith(')')) {
+        return evaluateWhen(expr.slice(1, -1), contextValue, keys);
+    }
+    if (expr.startsWith('!')) { return !evaluateWhen(expr.slice(1), contextValue, keys); }
+    if (/^true$/i.test(expr)) { return true; }
+    if (/^false$/i.test(expr)) { return false; }
+
+    const regex = /^viewItem\s*=~\s*\/([\s\S]*)\/$/.exec(expr);
+    if (regex) { return new RegExp(regex[1]).test(contextValue); }
+
+    const equals = /^viewItem\s*==\s*'?([^']*)'?$/.exec(expr);
+    if (equals) { return contextValue === equals[1]; }
+
+    return keys[expr] === true;
+}
+
 suite('Sessions view context menu — Open original chat', () => {
+    const COPILOT_KEY = 'chatwizard.canOpenCopilotOriginalChat';
+    type Row = Parameters<typeof sessionContextValue>[1];
 
-    /** Adds a status suffix to the session tree item's contextValue. */
-    function makeContextValue(pinned: boolean, archived: boolean, userArchived: boolean, status?: string): string {
-        const suffix = status ? `.${status}` : '';
-        if (pinned) { return `session.pinned${suffix}`; }
-        if (userArchived) { return `session.userArchived${suffix}`; }
-        if (archived) { return `session.archived${suffix}`; }
-        return `session${suffix}`;
-    }
-
-    /** Evaluates the `viewItem` regex of a menu `when` clause against a contextValue. */
-    function whenMatches(when: string, contextValue: string): boolean {
-        const m = /=~\s*\/(.*)\//.exec(when);
-        return m ? new RegExp(m[1]).test(contextValue) : false;
-    }
-
-    function openOriginalMenuItem(): { command: string; when: string; group: string } {
+    function contributions(command: string): Array<{ command: string; when: string; group: string }> {
         const extension = vscode.extensions.getExtension('Veverke.chatwizard');
         assert.ok(extension, 'ChatWizard extension must be installed in the test host');
         const menus = extension!.packageJSON?.contributes?.menus?.['view/item/context'] ?? [];
-        const item = menus.find((m: any) => m.command === 'chatwizard.openOriginalChat');
-        assert.ok(item, 'openOriginalChat must be contributed to the session item context menu');
-        return item;
+        return menus.filter((m: any) => m.command === command);
     }
 
-    test('right-clicking a chat offers "Open Original Chat"', () => {
-        const item = openOriginalMenuItem();
+    /** Whether any contribution of `command` is offered for this row. */
+    function offered(command: string, contextValue: string, keys: Record<string, boolean> = {}): boolean {
+        const items = contributions(command);
+        assert.ok(items.length > 0, `${command} must be contributed to the session item menu`);
+        return items.some(item => evaluateWhen(item.when, contextValue, keys));
+    }
 
-        assert.strictEqual(item.group, '3_reveal@0');
-        assert.ok(whenMatches(item.when, makeContextValue(false, false, false)));
+    function row(source: Parameters<typeof sessionContextValue>[0], state: Row = {}): string {
+        return sessionContextValue(source, state);
+    }
+
+    const openCopilot = row('copilot');
+    const pinnedCopilot = row('copilot', { pinned: true });
+    const archivedCopilot = row('copilot', { archived: true });
+    const userArchivedCopilot = row('copilot', { userArchived: true });
+
+    test('a Copilot chat offers the action, and only where the deep link works', () => {
+        assert.ok(offered('chatwizard.openOriginalChat', openCopilot, { [COPILOT_KEY]: true }));
+        assert.ok(offered('chatwizard.openOriginalChat', pinnedCopilot, { [COPILOT_KEY]: true }));
+
+        assert.strictEqual(offered('chatwizard.openOriginalChat', openCopilot, { [COPILOT_KEY]: false }), false);
+        assert.strictEqual(offered('chatwizard.openOriginalChat', pinnedCopilot, { [COPILOT_KEY]: false }), false);
     });
 
-    test('pinned, archived and user-archived chats keep the action', () => {
-        const item = openOriginalMenuItem();
-
-        assert.ok(whenMatches(item.when, makeContextValue(true, false, false)), 'pinned');
-        assert.ok(whenMatches(item.when, makeContextValue(false, true, false)), 'archived');
-        assert.ok(whenMatches(item.when, makeContextValue(false, false, true)), 'user-archived');
+    test('a Claude Code chat offers the action on every VS Code build', () => {
+        assert.ok(offered('chatwizard.openOriginalChat', row('claude'), { [COPILOT_KEY]: false }));
+        assert.ok(offered('chatwizard.openOriginalChat', row('claude'), { [COPILOT_KEY]: true }));
+        assert.ok(offered('chatwizard.openOriginalChat', row('claude', { pinned: true }), { [COPILOT_KEY]: false }));
     });
 
-    test('chats that carry a status (contextValue suffix) keep the action', () => {
-        const item = openOriginalMenuItem();
-
-        for (const status of ['open', 'revisit', 'resolved']) {
-            assert.ok(whenMatches(item.when, makeContextValue(false, false, false, status)),
-                `status "${status}" must not hide the action`);
-            assert.ok(whenMatches(item.when, makeContextValue(true, false, false, status)),
-                `pinned + status "${status}" must not hide the action`);
+    test('sources with no reopen entry point never offer the action', () => {
+        const unsupported = ['cline', 'roocode', 'cursor', 'windsurf', 'aider', 'antigravity', 'continue',
+            'amazonq', 'geminiCodeAssist', 'zed', 'tabnine'] as const;
+        for (const source of unsupported) {
+            assert.strictEqual(
+                offered('chatwizard.openOriginalChat', row(source), { [COPILOT_KEY]: true }),
+                false,
+                `${source} must not offer the action`
+            );
         }
     });
 
-    test('folder rows do not offer the session action', () => {
-        const item = openOriginalMenuItem();
+    test('archived chats never offer the action (their origin is gone)', () => {
+        for (const contextValue of [archivedCopilot, userArchivedCopilot, row('claude', { userArchived: true })]) {
+            assert.strictEqual(
+                offered('chatwizard.openOriginalChat', contextValue, { [COPILOT_KEY]: true }),
+                false,
+                contextValue
+            );
+        }
+    });
 
-        assert.strictEqual(whenMatches(item.when, 'sessionFolder'), false);
-        assert.strictEqual(whenMatches(item.when, 'dateGroup'), false);
-        assert.strictEqual(whenMatches(item.when, 'loadMore'), false);
+    test('a status suffix does not hide the action', () => {
+        for (const status of ['open', 'revisit', 'resolved']) {
+            assert.ok(offered('chatwizard.openOriginalChat', row('copilot', { status }), { [COPILOT_KEY]: true }), status);
+            assert.ok(
+                offered('chatwizard.openOriginalChat', row('claude', { pinned: true, status }), { [COPILOT_KEY]: false }),
+                status
+            );
+        }
+    });
+
+    test('folder and group rows do not offer the session action', () => {
+        for (const contextValue of ['sessionFolder', 'dateGroup', 'contextGroup', 'loadMore', 'autoFolder', 'loading']) {
+            assert.strictEqual(
+                offered('chatwizard.openOriginalChat', contextValue, { [COPILOT_KEY]: true }),
+                false,
+                contextValue
+            );
+        }
+    });
+
+    test('every source in the SessionSource union survives the contextValue grammar', () => {
+        const sources = ['copilot', 'claude', 'cline', 'roocode', 'cursor', 'windsurf', 'aider', 'antigravity',
+            'continue', 'amazonq', 'geminiCodeAssist', 'zed', 'tabnine'] as const;
+        for (const source of sources) {
+            assert.strictEqual(row(source), `session.src-${source}`);
+        }
+    });
+
+    test('the other session menu entries still match every row state', () => {
+        const anyState = [openCopilot, pinnedCopilot, archivedCopilot, userArchivedCopilot, row('claude'), row('cline')];
+        for (const contextValue of anyState) {
+            for (const command of ['chatwizard.revealSessionInExplorer', 'chatwizard.addTagFromTree',
+                'chatwizard.removeTagFromTree', 'chatwizard.setSessionStatus', 'chatwizard.addBookmark',
+                'chatwizard.removeBookmark']) {
+                assert.ok(offered(command, contextValue), `${command} must stay available for ${contextValue}`);
+            }
+        }
+
+        for (const contextValue of [openCopilot, row('claude'), row('cline')]) {
+            for (const command of ['chatwizard.exportSession', 'chatwizard.archiveSession',
+                'chatwizard.moveSessionToFolder', 'chatwizard.regenerateSummary', 'chatwizard.regenerateTitle']) {
+                assert.ok(offered(command, contextValue), `${command} must stay available for ${contextValue}`);
+            }
+            assert.ok(offered('chatwizard.pinSession', contextValue), `pin must be offered for ${contextValue}`);
+            assert.strictEqual(offered('chatwizard.unpinSession', contextValue), false,
+                `unpin must not be offered for ${contextValue}`);
+        }
+
+        for (const command of ['chatwizard.exportSession', 'chatwizard.archiveSession',
+            'chatwizard.moveSessionToFolder', 'chatwizard.regenerateSummary', 'chatwizard.regenerateTitle']) {
+            assert.ok(offered(command, pinnedCopilot), `${command} must stay available for ${pinnedCopilot}`);
+        }
+        assert.ok(offered('chatwizard.unpinSession', pinnedCopilot));
+        assert.strictEqual(offered('chatwizard.pinSession', pinnedCopilot), false);
+
+        for (const contextValue of [archivedCopilot, userArchivedCopilot]) {
+            assert.ok(offered('chatwizard.deleteArchivedSession', contextValue), `delete must be offered for ${contextValue}`);
+            assert.strictEqual(offered('chatwizard.pinSession', contextValue), false);
+            assert.strictEqual(offered('chatwizard.archiveSession', contextValue), false);
+        }
+
+        for (const contextValue of ['sessionFolder', 'dateGroup', 'loadMore']) {
+            assert.strictEqual(offered('chatwizard.exportSession', contextValue), false);
+            assert.strictEqual(offered('chatwizard.archiveSession', contextValue), false);
+        }
+    });
+
+    test('SessionTreeItem publishes the source in its contextValue', () => {
+        assert.strictEqual(new SessionTreeItem(makeSummary({ source: 'claude' })).contextValue, 'session.src-claude');
+        assert.strictEqual(
+            new SessionTreeItem(makeSummary({ source: 'cursor', archived: true })).contextValue,
+            'session.archived',
+            'an archived row carries no source segment — nothing may be offered for it'
+        );
+        assert.strictEqual(
+            new SessionTreeItem(makeSummary({ source: 'copilot' }), true, undefined, undefined, undefined, 'resolved')
+                .contextValue,
+            'session.pinned.resolved.src-copilot'
+        );
     });
 
     test('the command is registered and hidden from the Command Palette', () => {
@@ -235,3 +377,21 @@ suite('Sessions view context menu — Open original chat', () => {
         assert.strictEqual(hidden.when, 'false');
     });
 });
+
+function makeSummary(overrides: Partial<SessionSummary> = {}): SessionSummary {
+    return {
+        id: 'context-value-session',
+        title: 'Context value',
+        source: 'copilot',
+        workspaceId: 'ws',
+        workspacePath: '/repo',
+        filePath: '/storage/context-value-session.jsonl',
+        messageCount: 2,
+        userMessageCount: 1,
+        assistantMessageCount: 1,
+        createdAt: '2024-01-01T00:00:00Z',
+        updatedAt: '2024-01-01T00:00:00Z',
+        ...overrides,
+    };
+}
+

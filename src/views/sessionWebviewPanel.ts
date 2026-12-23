@@ -5,6 +5,7 @@ import { Session, Message, ExtractedEntities, SessionBookmark } from '../types/i
 import type { SidecarMetadataStore } from '../index/sidecarMetadataStore';
 import type { ICacheManager } from '../cache/cacheManager';
 import type { OriginalChatRef } from '../commands/openOriginalChat';
+import { canOpenOriginalChat } from '../commands/openOriginalChat';
 import { cwThemeCss, syntaxHighlighterCss, cwInteractiveJs } from '../webview/cwTheme';
 import { friendlyModelName } from '../analytics/modelNames';
 import { friendlySourceName } from '../ui/sourceUi';
@@ -548,7 +549,17 @@ export class SessionWebviewPanel {
             filePath:         session.filePath,
             // An archived chat's origin is gone from the source tool, so the
             // header hides "Open original chat" (the file is the archive copy).
-            archived:         session.archived === true || session.userArchived === true,
+            // `canOpenOriginalChat` is the same rule the Sessions-view menu
+            // entry keys on: supported source, not archived, and — for Copilot
+            // — a VS Code build with the chat-session opener the link needs.
+            canOpenOriginalChat: canOpenOriginalChat(
+                {
+                    source: session.source,
+                    archived: session.archived === true,
+                    userArchived: session.userArchived === true,
+                },
+                vscode.version,
+            ),
             branch:           session.gitContext?.branch ?? session.chronicleData?.branch ?? null,
             tags:             state.tags ?? [],
             entityGroups:     buildEntityTypeGroups(state.entities),
@@ -2791,10 +2802,10 @@ ${cwInteractiveJs()}
       var showTruncated = truncatedN > 0;
       // "Reveal in Explorer" — open the folder holding this session file
       var showReveal  = !!data.filePath;
-      // "Open original chat" — only the sources with a reopen entry point
-      // (Copilot chat resources, Claude Code resume), and only while the source
-      // tool still has the conversation (an archived chat's origin is gone).
-      var showOriginalChat = (data.source === 'copilot' || data.source === 'claude') && !data.archived;
+      // "Open original chat" — the host decides (supported source, not
+      // archived, and a VS Code build with the opener Copilot needs), so the
+      // reader never offers a link that would only report "not supported".
+      var showOriginalChat = !!data.canOpenOriginalChat;
       if (metaEl && (showModel || showReq || showBranch || showDate || showRemoved || showTruncated || showOriginalChat || showReveal)) {
         if (showDate && dateField && dateEl) {
           var d = new Date(data.createdAt);

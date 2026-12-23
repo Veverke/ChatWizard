@@ -94,6 +94,34 @@ function dateRangeLabel(summaries: SessionSummary[]): string | undefined {
     return same ? shortDate(min) : `${shortDate(min)} - ${shortDate(max)}`;
 }
 
+/**
+ * `contextValue` of a session row — what every Sessions-view menu entry keys
+ * its `when` clause on.
+ *
+ * Grammar: `session[.<state>][.<status>][.src-<source>]` where `state` is
+ * `pinned` / `archived` / `userArchived` (absent = an open, unpinned chat),
+ * `status` is the chat's open/resolved/revisit marker, and the trailing
+ * `src-<source>` names the tool that produced the chat.
+ *
+ * The source segment is what lets a menu entry be offered only where the action
+ * can work (e.g. "Open original chat" for Copilot / Claude Code). It is
+ * deliberately absent on archived rows: their origin file is gone, so no
+ * source-specific action may be offered for them.
+ */
+export function sessionContextValue(
+    source: SessionSource,
+    row: { pinned?: boolean; archived?: boolean; userArchived?: boolean; status?: string } = {},
+): string {
+    const archived = row.userArchived === true || row.archived === true;
+    const state = row.pinned ? '.pinned'
+        : row.userArchived ? '.userArchived'
+            : row.archived ? '.archived'
+                : '';
+    const status = row.status ? `.${row.status}` : '';
+    const src = archived ? '' : `.src-${source}`;
+    return `session${state}${status}${src}`;
+}
+
 export class SessionTreeItem extends vscode.TreeItem {
     readonly summary: SessionSummary;
     readonly pinned: boolean;
@@ -226,14 +254,12 @@ export class SessionTreeItem extends vscode.TreeItem {
             this.resourceUri = vscode.Uri.from({ scheme: PARSE_WARNING_SESSION_SCHEME, path: '/' + summary.id });
         }
 
-        const statusSuffix = status ? `.${status}` : '';
-        this.contextValue = pinned
-            ? `session.pinned${statusSuffix}`
-            : summary.userArchived
-                ? `session.userArchived${statusSuffix}`
-                : summary.archived
-                    ? `session.archived${statusSuffix}`
-                    : `session${statusSuffix}`;
+        this.contextValue = sessionContextValue(summary.source, {
+            pinned,
+            archived: summary.archived === true,
+            userArchived: summary.userArchived === true,
+            status,
+        });
 
         this.command = {
             command: 'chatwizard.openSession',

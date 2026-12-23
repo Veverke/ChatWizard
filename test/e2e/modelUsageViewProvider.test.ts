@@ -3,8 +3,10 @@
 // Integration tests for ModelUsageViewProvider message handling.
 
 import * as assert from 'assert';
+import * as sinon from 'sinon';
 import { ModelUsageViewProvider } from '../../src/analytics/modelUsageViewProvider';
-import { SessionSummary } from '../../src/types/index';
+import { SessionWebviewPanel } from '../../src/views/sessionWebviewPanel';
+import { ExtractedEntities, Message, Session, SessionMetadata, SessionSummary } from '../../src/types/index';
 
 // -- Minimal vscode mocks -------------------------------------------------------
 
@@ -393,6 +395,71 @@ suite('ModelUsageViewProvider — message handling', () => {
         // Since tests run at 2026-03-22, these sessions in March should be included
         assert.ok(typeof data.totalUserRequests === 'number', 'totalUserRequests should be a number');
         assert.ok(Array.isArray(data.models), 'models should be an array');
+    });
+
+    test('openSession hands the reader the metadata every other entry point passes', async () => {
+        // The reader must not depend on which view opened it: before this, the
+        // Model Usage path called `SessionWebviewPanel.show(context, session)`
+        // alone, so the Entities row always read "No entities" and tags/status/
+        // bookmarks were missing.
+        const session: Session = {
+            id: 'mu-open-1',
+            title: 'Opened from Model Usage',
+            source: 'copilot',
+            workspaceId: 'ws',
+            workspacePath: '/repo',
+            filePath: '/tmp/mu-open-1.jsonl',
+            createdAt: '2026-03-10T00:00:00Z',
+            updatedAt: '2026-03-10T00:00:00Z',
+            messages: [{
+                id: 'mu-open-1-u',
+                role: 'user',
+                content: 'See https://github.com/o/r/pull/7 and fix src/app.ts',
+                codeBlocks: [],
+            } as Message],
+        };
+        const meta: SessionMetadata = {
+            sessionId: session.id,
+            tags: ['devops'],
+            status: 'resolved',
+        };
+
+        const index = makeMinimalIndex();
+        const indexAny = index as unknown as { get: (id: string) => Session | undefined; getSidecarMeta: (id: string) => SessionMetadata | undefined };
+        indexAny.get = (id: string) => (id === session.id ? session : undefined);
+        indexAny.getSidecarMeta = (id: string) => (id === session.id ? meta : undefined);
+
+        const provider = new ModelUsageViewProvider(makeMinimalContext(), index);
+        const view = makeWebviewView(true);
+        provider.resolveWebviewView(
+            view as unknown as import('vscode').WebviewView,
+            {} as import('vscode').WebviewViewResolveContext,
+            CANCEL_TOKEN
+        );
+
+        const show = sinon.stub(SessionWebviewPanel, 'show');
+        try {
+            view.webview.messageHandlers.forEach(h => h({ type: 'openSession', sessionId: session.id }));
+            await new Promise(resolve => setImmediate(resolve));
+
+            assert.strictEqual(show.callCount, 1, 'the reader is opened once');
+            const args = show.firstCall.args;
+            assert.strictEqual(args[1], session, 'the session itself is passed');
+
+            const tags = args[8] as string[] | undefined;
+            const entities = args[9] as ExtractedEntities | undefined;
+            const summary = args[10] as string | undefined;
+            const status = args[11] as string | undefined;
+            assert.deepStrictEqual(tags, ['devops']);
+            assert.strictEqual(status, 'resolved');
+            assert.strictEqual(summary, undefined);
+            // No sidecar entities entry: the regex pass runs on the spot, so the
+            // PR the chat is about is in the dropdown immediately.
+            assert.deepStrictEqual(entities?.pullRequests?.map(pr => pr.number), [7]);
+            assert.ok(entities?.filePaths.some(path => path.endsWith('app.ts')), 'file paths extracted');
+        } finally {
+            show.restore();
+        }
     });
 });
 

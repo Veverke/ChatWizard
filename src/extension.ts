@@ -59,7 +59,7 @@ import { TelemetryRecorder } from './telemetry/telemetryRecorder';
 import { registerManageWorkspacesCommand } from './commands/manageWorkspaces';
 import { registerPaletteCommands } from './commands/paletteCommands';
 import { registerSessionLifecycleCommands } from './commands/sessionLifecycleCommands';
-import { openOriginalChat } from './commands/openOriginalChat';
+import { openOriginalChat, OPEN_ORIGINAL_CHAT_CONTEXT_KEY, supportsCopilotOriginalChat } from './commands/openOriginalChat';
 import type { OriginalChatRef } from './commands/openOriginalChat';
 import { buildSortMenuItems, DEFAULT_SORT, formatSortCriterion } from './commands/sortMenuData';
 import { SemanticIndexer, defaultVsCodeApi, SEMANTIC_CONSENT_KEY } from './search/semanticIndexer';
@@ -91,7 +91,7 @@ import { SidecarMetadataStore } from './index/sidecarMetadataStore';
 import { FolderStore } from './index/folderStore';
 import { SessionArchive } from './archive/sessionArchive';
 import { SummaryGenerator, runSummaryBackgroundJob } from './analytics/summaryGenerator';
-import { runEntityExtractionJob } from './analytics/entityExtractor';
+import { runEntityExtractionJob, entitiesForReader, hasAnyEntity } from './analytics/entityExtractor';
 import { ObsidianExporter } from './export/obsidianExporter';
 import { NotionExporter } from './export/notionExporter';
 import { SessionsForFileTool } from './mcp/tools/sessionsForFileTool';
@@ -2459,6 +2459,15 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
         }
     };
     SessionWebviewPanel._openOriginalChatSession = openOriginalChatFor;
+    // The Sessions-view menu entry is withdrawn where the action could not work:
+    // a Copilot deep link needs an opener that older VS Code builds do not have.
+    // Claude Code resumes in a terminal, so it stays available everywhere — the
+    // menu's `when` clause combines this key with the row's source.
+    void vscode.commands.executeCommand(
+        'setContext',
+        OPEN_ORIGINAL_CHAT_CONTEXT_KEY,
+        supportsCopilotOriginalChat(vscode.version),
+    );
     context.subscriptions.push(
         vscode.commands.registerCommand(
             'chatwizard.openOriginalChat',
@@ -2887,6 +2896,16 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
             }
             telemetry.record('session.opened', { source: session.source });
             const meta = index.getSidecarMeta(session.id);
+            // The Entities row must never depend on the background sweep having
+            // reached this chat: the regex pass (pull requests included) is pure
+            // and instantaneous, so it runs here when the sidecar entry is
+            // missing or stale. Persisting it keeps the entry (and the file
+            // history index built from it) in sync; `entitiesVersion` is left
+            // alone, so the sweep still adds the LLM pass later.
+            const entities = entitiesForReader(session, meta);
+            if (!meta?.entities && hasAnyEntity(entities)) {
+                void sidecarStore.patch(session.id, { entities });
+            }
             // If the caller provided a message index (action item), scroll to it.
             // Fallback: search session messages for the action item text.
             let scrollToMsgIdx = summary.actionItemMsgIdx;
@@ -2899,7 +2918,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
                     }
                 }
             }
-            SessionWebviewPanel.show(context, session, searchTerm, false, scrollToMsgIdx, undefined, undefined, highlightContainer, meta?.tags, meta?.entities, meta?.summary, meta?.status, meta?.bookmarks, meta?.annotations);
+            SessionWebviewPanel.show(context, session, searchTerm, false, scrollToMsgIdx, undefined, undefined, highlightContainer, meta?.tags, entities, meta?.summary, meta?.status, meta?.bookmarks, meta?.annotations);
         })
     );
 
@@ -2917,7 +2936,11 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
             const targetMsgIdx = isLeaf ? ref.blocks[0].messageIndex : undefined;
             const targetBlockIdx = isLeaf ? (ref.blocks[0].blockIndexInMessage ?? 0) : undefined;
             const meta2 = index.getSidecarMeta(session.id);
-            SessionWebviewPanel.show(context, session, undefined, isLeaf, targetMsgIdx, undefined, targetBlockIdx, undefined, meta2?.tags, meta2?.entities, meta2?.summary, meta2?.status, meta2?.bookmarks, meta2?.annotations);
+            const entities2 = entitiesForReader(session, meta2);
+            if (!meta2?.entities && hasAnyEntity(entities2)) {
+                void sidecarStore.patch(session.id, { entities: entities2 });
+            }
+            SessionWebviewPanel.show(context, session, undefined, isLeaf, targetMsgIdx, undefined, targetBlockIdx, undefined, meta2?.tags, entities2, meta2?.summary, meta2?.status, meta2?.bookmarks, meta2?.annotations);
         })
     );
 
@@ -3000,13 +3023,15 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
                 { title: 'Digest Time Window', placeHolder: 'Select a time window for the digest' }
             );
             if (!windowPick) { return; }
-            // Load sidecar summaries for richer digest output
-            const metaCache = sidecarStore ? await sidecarStore.load() : undefined;
+            // Load sidecar summaries for richer digest output — through the
+            // index, which holds the live sidecar map. Calling `store.load()`
+            // here would replace that map behind the index's back, leaving
+            // `getSidecarMeta()` (tags, entities, summaries) serving a stale
+            // snapshot for the rest of the session.
             const summariesMap = new Map<string, string>();
-            if (metaCache) {
-                for (const [id, meta] of Object.entries(metaCache)) {
-                    if (meta.summary) summariesMap.set(id, meta.summary);
-                }
+            for (const summary of summaries) {
+                const text = index.getSidecarMeta(summary.id)?.summary;
+                if (text) { summariesMap.set(summary.id, text); }
             }
             const result = buildDigest(sessions, windowPick.value, new Date(), summariesMap);
             const doc = await vscode.workspace.openTextDocument({ content: result.markdown, language: 'markdown' });

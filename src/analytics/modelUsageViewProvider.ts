@@ -4,6 +4,7 @@ import * as vscode from 'vscode';
 import { SessionIndex } from '../index/sessionIndex';
 import { AnalyticsService, analyticsServiceFor } from './analyticsService';
 import { cwThemeCss } from '../webview/cwTheme';
+import { entitiesForReader } from './entityExtractor';
 import { SessionWebviewPanel } from '../views/sessionWebviewPanel';
 
 function toIsoDate(d: Date): string {
@@ -58,7 +59,25 @@ export class ModelUsageViewProvider implements vscode.WebviewViewProvider {
             } else if (msg.type === 'openSession' && msg.sessionId) {
                 const session = this._index.get(msg.sessionId);
                 if (session) {
-                    void SessionWebviewPanel.show(this._context, session);
+                    // Open with what every other entry point passes: tags,
+                    // entities, summary, status, bookmarks and annotations.
+                    // Entities are computed on the spot when the sidecar entry is
+                    // missing or older (`entitiesForReader`) — the background
+                    // sweep reaches a chat minutes after it was written, and this
+                    // reader used to open from here with no metadata at all, so
+                    // its Entities row always read "No entities".
+                    const meta = this._index.getSidecarMeta(session.id);
+                    void SessionWebviewPanel.show(
+                        this._context,
+                        session,
+                        undefined, undefined, undefined, undefined, undefined, undefined,
+                        meta?.tags,
+                        entitiesForReader(session, meta),
+                        meta?.summary,
+                        meta?.status,
+                        meta?.bookmarks,
+                        meta?.annotations,
+                    );
                 }
             }
         });

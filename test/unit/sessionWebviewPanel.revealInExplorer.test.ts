@@ -9,6 +9,7 @@ import * as assert from 'assert';
 import * as sinon from 'sinon';
 import * as vscode from 'vscode';
 import { SessionWebviewPanel } from '../../src/views/sessionWebviewPanel';
+import { sessionContextValue } from '../../src/views/sessionTreeProvider';
 import type { Session } from '../../src/types/index';
 
 const PANEL_ID = 'reveal-session';
@@ -136,13 +137,13 @@ suite('SessionWebviewPanel – Reveal in Explorer link', () => {
 
 suite('Sessions view context menu – Reveal in Explorer', () => {
 
-    /** Adds a status suffix to the session tree item's contextValue. */
+    /**
+     * The contextValue a session row really carries — built with the production
+     * rule (`sessionContextValue`), source segment included, so this suite tests
+     * the menu against the strings the tree actually publishes.
+     */
     function makeContextValue(pinned: boolean, archived: boolean, userArchived: boolean, status?: string): string {
-        const suffix = status ? `.${status}` : '';
-        if (pinned) { return `session.pinned${suffix}`; }
-        if (userArchived) { return `session.userArchived${suffix}`; }
-        if (archived) { return `session.archived${suffix}`; }
-        return `session${suffix}`;
+        return sessionContextValue('copilot', { pinned, archived, userArchived, status });
     }
 
     /** Evaluates the `viewItem` regex of a menu `when` clause against a contextValue. */

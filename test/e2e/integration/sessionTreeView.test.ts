@@ -497,7 +497,7 @@ suite('Sessions Tree View', function () {
         assert.strictEqual(item!.contextValue, 'session.archived');
     });
 
-    test('20d — non-archived session has contextValue "session"', async () => {
+    test('20d — non-archived session has contextValue "session.src-<source>"', async () => {
         const index = new SessionIndex();
         index.upsert(makeSession({ id: 'live-ctx-1' }));
 
@@ -506,7 +506,10 @@ suite('Sessions Tree View', function () {
         const items = await collectSessionItems(provider);
         const item = items.find(i => i.summary.id === 'live-ctx-1');
         assert.ok(item !== undefined);
-        assert.strictEqual(item!.contextValue, 'session');
+        // The trailing `src-<source>` segment is what lets a menu entry be
+        // offered only where the action can work — "Open original chat" exists
+        // for Copilot and Claude Code only, so the row has to name its source.
+        assert.strictEqual(item!.contextValue, 'session.src-copilot');
     });
 
     test('20e — pinned session retains contextValue "session.pinned" even when archived=true', async () => {
@@ -538,8 +541,9 @@ suite('Sessions Tree View', function () {
         const liveItem = items.find(i => i.summary.id === 'mixed-live');
         const archItem = items.find(i => i.summary.id === 'mixed-arch');
 
-        assert.strictEqual(liveItem!.contextValue, 'session');
-        assert.strictEqual(archItem!.contextValue, 'session.archived');
+        assert.strictEqual(liveItem!.contextValue, 'session.src-copilot');
+        assert.strictEqual(archItem!.contextValue, 'session.archived',
+            'an archived row carries no source segment — its origin is gone, so no source-specific action may be offered');
     });
 
     // ── Test 21: Group by Tag ─────────────────────────────────────────────

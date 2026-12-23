@@ -5,7 +5,7 @@
  */
 
 import * as assert from 'assert';
-import { extractEntities } from '../../src/analytics/entityExtractor';
+import { ENTITIES_VERSION, entitiesForReader, extractEntities, hasAnyEntity } from '../../src/analytics/entityExtractor';
 import type { Session, Message } from '../../src/types/index';
 
 function msg(role: 'user' | 'assistant', content: string): Message {
@@ -277,6 +277,80 @@ suite('entityExtractor', () => {
         test('reports no pull requests when none are mentioned', () => {
             const session = makeSession({ id: 's1', messages: [msg('user', 'Just chatting.')] });
             assert.deepStrictEqual(extractEntities(session).pullRequests, []);
+        });
+    });
+
+    suite('entitiesForReader', () => {
+        const session = makeSession({
+            id: 'reader-session',
+            title: 'PRs I opened',
+            messages: [msg('user', 'Track see https://github.com/o/r/pull/12 and fix src/app.ts')],
+        });
+
+        test('extracts on the spot when the sidecar has no entities yet', () => {
+            // The exact regression: the background sweep had not reached this
+            // chat, so the reader used to render "No entities".
+            const entities = entitiesForReader(session);
+            assert.deepStrictEqual(entities.pullRequests?.map(pr => pr.number), [12]);
+            assert.ok(entities.filePaths.some(path => path.endsWith('app.ts')));
+        });
+
+        test('extracts on the spot when the cached entry is from an older extractor', () => {
+            const stale = {
+                entities: { filePaths: [], functionNames: [], errors: [], decisions: [], uris: [] },
+                entitiesVersion: ENTITIES_VERSION - 1,
+            };
+            const entities = entitiesForReader(session, stale);
+            assert.deepStrictEqual(entities.pullRequests?.map(pr => pr.number), [12]);
+        });
+
+        test('keeps a current cached entry as-is (its LLM pass included)', () => {
+            const cached = {
+                entities: {
+                    filePaths: ['cached.ts'],
+                    functionNames: [],
+                    errors: [],
+                    decisions: [],
+                    uris: [],
+                    semantic: ['[tool] Docker'],
+                },
+                entitiesVersion: ENTITIES_VERSION,
+            };
+            assert.strictEqual(entitiesForReader(session, cached), cached.entities);
+        });
+
+        test('keeps the semantic entities of a stale entry while refreshing the rest', () => {
+            const stale = {
+                entities: {
+                    filePaths: ['cached.ts'],
+                    functionNames: [],
+                    errors: [],
+                    decisions: [],
+                    uris: [],
+                    semantic: ['[tool] Docker'],
+                },
+                entitiesVersion: ENTITIES_VERSION - 1,
+            };
+            const entities = entitiesForReader(session, stale);
+            assert.deepStrictEqual(entities.semantic, ['[tool] Docker']);
+            assert.deepStrictEqual(entities.pullRequests?.map(pr => pr.number), [12]);
+        });
+    });
+
+    suite('hasAnyEntity', () => {
+        test('is false for a missing or empty result', () => {
+            assert.strictEqual(hasAnyEntity(undefined), false);
+            assert.strictEqual(hasAnyEntity(null), false);
+            assert.strictEqual(hasAnyEntity({
+                filePaths: [], functionNames: [], errors: [], decisions: [], uris: [], pullRequests: [],
+            }), false);
+        });
+
+        test('is true when any type carries a value', () => {
+            const empty = { filePaths: [], functionNames: [], errors: [], decisions: [], uris: [] };
+            assert.strictEqual(hasAnyEntity({ ...empty, filePaths: ['a.ts'] }), true);
+            assert.strictEqual(hasAnyEntity({ ...empty, pullRequests: [{ number: 1 }] }), true);
+            assert.strictEqual(hasAnyEntity({ ...empty, semantic: ['[tool] Docker'] }), true);
         });
     });
 });
