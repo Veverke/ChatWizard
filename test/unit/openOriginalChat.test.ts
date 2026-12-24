@@ -15,6 +15,7 @@ import * as os from 'os';
 import * as path from 'path';
 import * as vscode from 'vscode';
 import {
+    AGENTS_WINDOW_OPEN_SESSION_COMMAND,
     COPILOT_CHAT_DEEP_LINK_MIN_VERSION,
     OPEN_ORIGINAL_CHAT_CONTEXT_KEY,
     REOPENABLE_SOURCES,
@@ -47,6 +48,9 @@ interface FakeHost extends OriginalChatHost {
     opened: string[];
     terminals: FakeTerminal[];
     failWith?: string;
+    /** Sessions routed through the Agents Window command. */
+    agentsWindow: string[];
+    agentsWindowFailWith?: string;
 }
 
 function makeHost(version = COPILOT_CHAT_DEEP_LINK_MIN_VERSION): FakeHost {
@@ -54,9 +58,15 @@ function makeHost(version = COPILOT_CHAT_DEEP_LINK_MIN_VERSION): FakeHost {
         version,
         opened: [],
         terminals: [],
+        agentsWindow: [],
         openResource: (uri: vscode.Uri) => {
             if (host.failWith) { return Promise.reject(new Error(host.failWith)); }
             host.opened.push(uri.toString());
+            return Promise.resolve(undefined);
+        },
+        openAgentHostSession: (uri: vscode.Uri) => {
+            if (host.agentsWindowFailWith) { return Promise.reject(new Error(host.agentsWindowFailWith)); }
+            host.agentsWindow.push(uri.toString());
             return Promise.resolve(undefined);
         },
         createTerminal: (options: vscode.TerminalOptions) => {
@@ -284,6 +294,82 @@ suite('openOriginalChat — dispatch', () => {
         assert.deepStrictEqual(outcome, { status: 'unsupported-source', source: 'cursor' });
         assert.strictEqual(host.opened.length, 0);
         assert.strictEqual(host.terminals.length, 0);
+    });
+});
+
+// ---------------------------------------------------------------------------
+// Copilot CLI / agent-host sessions — the route when `copilotcli:` has no editor
+// ---------------------------------------------------------------------------
+
+suite('openOriginalChat — agent-host fallback', () => {
+    const AGENT_HOST_ID = '835430fa-8711-46b0-ac09-c62ec00d76cf';
+    const noEditor = 'Unable to resolve resource copilotcli:/' + AGENT_HOST_ID;
+
+    /** A Copilot CLI / agent-host transcript (`<home>/session-state/<id>/…`). */
+    function agentHostRef(overrides: Partial<OriginalChatRef> = {}): OriginalChatRef {
+        return makeRef({
+            id: AGENT_HOST_ID,
+            filePath: `C:\\Users\\dev\\.copilot\\session-state\\${AGENT_HOST_ID}\\events.jsonl`,
+            ...overrides,
+        });
+    }
+
+    test('an unopenable agent-host session opens in the Agents Window instead', async () => {
+        const host = makeHost();
+        host.failWith = noEditor;
+
+        const outcome = await openOriginalChat(agentHostRef(), host);
+
+        assert.deepStrictEqual(outcome, {
+            status: 'opened',
+            target: `${AGENTS_WINDOW_OPEN_SESSION_COMMAND} copilotcli:/${AGENT_HOST_ID}`,
+        });
+        assert.deepStrictEqual(host.agentsWindow, [`copilotcli:/${AGENT_HOST_ID}`]);
+    });
+
+    test('the deep link is still the first route', async () => {
+        const host = makeHost();
+
+        await openOriginalChat(agentHostRef(), host);
+
+        assert.strictEqual(host.opened.length, 1);
+        assert.strictEqual(host.opened[0], `copilotcli:/${AGENT_HOST_ID}`);
+        assert.strictEqual(host.agentsWindow.length, 0);
+    });
+
+    test('a chat-view session never falls back to the Agents Window', async () => {
+        const host = makeHost();
+        host.failWith = 'no opener found for vscode-chat-session';
+
+        const outcome = await openOriginalChat(makeRef(), host);
+
+        assert.strictEqual(outcome.status, 'failed');
+        assert.match((outcome as { reason: string }).reason, /no opener found/);
+        assert.strictEqual(host.agentsWindow.length, 0);
+    });
+
+    test('both routes failing reports both reasons', async () => {
+        const host = makeHost();
+        host.failWith = noEditor;
+        host.agentsWindowFailWith = 'command not found';
+
+        const outcome = await openOriginalChat(agentHostRef(), host);
+
+        assert.strictEqual(outcome.status, 'failed');
+        const reason = (outcome as { reason: string }).reason;
+        assert.match(reason, /Unable to resolve resource/);
+        assert.match(reason, /command not found/);
+    });
+
+    test('a host without the fallback reports the deep-link failure', async () => {
+        const host = makeHost();
+        host.failWith = noEditor;
+        delete host.openAgentHostSession;
+
+        const outcome = await openOriginalChat(agentHostRef(), host);
+
+        assert.deepStrictEqual(outcome, { status: 'failed', reason: noEditor });
+        assert.strictEqual(host.agentsWindow.length, 0);
     });
 });
 

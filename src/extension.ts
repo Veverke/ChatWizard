@@ -81,6 +81,13 @@ import { registerSemanticModelCommands } from './search/semanticModelCommands';
 import { extractWorkItemsFromSession } from './utils/workItemExtractor';
 import { SemanticSearchPanel } from './search/semanticSearchPanel';
 import { McpServer } from './mcp/mcpServer';
+import {
+    GLOBAL_INSTRUCTIONS_CONTENT,
+    GLOBAL_INSTRUCTIONS_FILENAME,
+    GLOBAL_INSTRUCTIONS_SETTING,
+    decideGlobalInstructionsAction,
+    resolveGlobalInstructionsEnabled,
+} from './mcp/globalInstructions';
 import { McpAuthManager } from './mcp/mcpAuthManager';
 import { McpConfigHelper, McpConfigTarget } from './mcp/mcpConfigHelper';
 import { SearchTool } from './mcp/tools/searchTool';
@@ -2629,14 +2636,20 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
                     `Use "Reveal in Explorer" to open this ${friendlySourceName(outcome.source)} session's file.`
                 );
                 return;
-            case 'failed':
+            case 'failed': {
                 channel.appendLine(
                     `[open-original] failed for ${ref.source} session ${ref.id}: ${outcome.reason}`
                 );
-                void vscode.window.showErrorMessage(
-                    `Chat Wizard: could not open the original chat — ${outcome.reason}`
+                // The reason can be a workbench-internal one ("Unable to resolve
+                // resource copilotcli:/…"), so never leave the user at a dead end:
+                // offer the transcript the reader already has.
+                const action = await vscode.window.showErrorMessage(
+                    `Chat Wizard: could not open the original chat — ${outcome.reason}`,
+                    'Reveal Session File'
                 );
+                if (action) { await revealSessionFile(ref.id, ref.filePath ?? '', !!ref.archived); }
                 return;
+            }
         }
     };
     SessionWebviewPanel._openOriginalChatSession = openOriginalChatFor;
@@ -4703,10 +4716,19 @@ async function pickSessionId(index: SessionIndex): Promise<string | undefined> {
 }
 
 /**
- * Writes a user-level ChatWizard instructions file to `~/.copilot/instructions`
- * so it is automatically applied across all workspaces.
+ * Installs the user-level Chat Wizard instructions file at
+ * `~/.copilot/instructions/chatwizard-global.instructions.md`, which primes
+ * GitHub Copilot to call the Chat Wizard MCP tools before answering questions
+ * about earlier work.
  *
- * @param silent  When true, suppresses success/info UI popups.
+ * The automatic path (activation, MCP server start) is **opt-out**: it runs
+ * unless `chatwizard.mcpServer.instructions.enabled` is `false`. It never
+ * replaces a file whose content differs from the one this extension writes - a
+ * file the user edited is left untouched and reported in the output channel.
+ *
+ * @param silent  When true, suppresses success/info UI popups. `silent` also
+ *                marks the automatic path: only an explicit command run is
+ *                allowed to replace a modified file.
  */
 async function setupGlobalCopilotInstructions(
     context: vscode.ExtensionContext,
@@ -4715,6 +4737,16 @@ async function setupGlobalCopilotInstructions(
 ): Promise<void> {
     void context; // Reserved for future migration/version tracking in globalState.
 
+    const autoEnabled = resolveGlobalInstructionsEnabled(
+        vscode.workspace.getConfiguration('chatwizard').get<boolean>(GLOBAL_INSTRUCTIONS_SETTING),
+    );
+    if (silent && !autoEnabled) {
+        channel.appendLine(
+            `[Chat Wizard] Global instructions: automatic setup is off (chatwizard.${GLOBAL_INSTRUCTIONS_SETTING} = false).`,
+        );
+        return;
+    }
+
     const homeDir = process.env.USERPROFILE ?? process.env.HOME;
     if (!homeDir) {
         void vscode.window.showErrorMessage('Chat Wizard: Could not locate your home directory to set up global instructions.');
@@ -4722,62 +4754,22 @@ async function setupGlobalCopilotInstructions(
     }
 
     const instructionsDirUri = vscode.Uri.joinPath(vscode.Uri.file(homeDir), '.copilot', 'instructions');
-    const instructionsUri = vscode.Uri.joinPath(instructionsDirUri, 'chatwizard-global.instructions.md');
+    const instructionsUri = vscode.Uri.joinPath(instructionsDirUri, GLOBAL_INSTRUCTIONS_FILENAME);
     const instructionsPath = instructionsUri.fsPath;
 
-    const instructionsContent = [
-        '---',
-        'name: ChatWizard Global Context Retrieval',
-        'description: Always use ChatWizard MCP tools to retrieve prior decisions and debugging history.',
-        'applyTo: "**"',
-        '---',
-        '',
-        '# Copilot instructions for ChatWizard context retrieval',
-        '',
-        '## Context retrieval via ChatWizard MCP',
-        '',
-        'A ChatWizard MCP server is running with access to your full AI chat history across all projects.',
-        'Use it before answering. These rules apply to every response:',
-        '',
-        '**On every architecture, design, or implementation question:**',
-        'Call `chatwizard_get_context` with the core topic before answering.',
-        'Each result includes a Passage — the most relevant excerpt from that session.',
-        'Use the session Title and Passage to judge whether the session is relevant to the topic.',
-        'Vouch for EVERY session whose Title or Passage contains the topic — reference it by its exact Title as shown in the [Session: ...] header.',
-        'Reference each confirmed match: "Based on a session on [date and time], you decided..."',
-        'Do NOT vouch for sessions whose Title and Passage do not mention the topic.',
-        'Do NOT invent session names from text within a passage.',
-        '',
-        '**On every error message or debugging question:**',
-        'Call `chatwizard_search` with the exact error string or a short keyword form of it.',
-        'Each result includes a Passage — the most relevant excerpt from that session.',
-        'Vouch for EVERY session whose Title or Passage mentions the error or topic.',
-        'Reference each confirmed match: "You solved a similar issue on [date and time] - here is what worked:"',
-        'Do NOT vouch for sessions whose Title and Passage do not mention the topic.',
-        'Do NOT invent session names from text within a passage.',
-        '',
-        '**At the start of a new working session (when asked what to work on or how to continue):**',
-        'Call `chatwizard_list_recent` with limit 5, then `chatwizard_get_session` on the most relevant result.',
-        'Open with: "Your last session on this project was [date and time] - you were..." then summarise where the work stands and what the open question was.',
-        '',
-        '**CRITICAL — vouching rules:**',
-        '- Always vouch using the exact session Title from the [Session: ...] header in the tool output.',
-        '- Never derive a session name from text inside a Passage — that is message content, not a session title.',
-        '- Sessions whose Title and Passage do not mention the topic must be omitted entirely.',
-        '',
-        '**Never say** "I do not have access to your previous conversations." You do - use the tools above.',
-    ].join('\n');
-
-    let alreadyConfigured = false;
+    let existingContent: string | null = null;
     try {
         const existingBytes = await vscode.workspace.fs.readFile(instructionsUri);
-        const existingContent = Buffer.from(existingBytes).toString('utf8');
-        alreadyConfigured = existingContent === instructionsContent;
+        existingContent = Buffer.from(existingBytes).toString('utf8');
     } catch {
-        alreadyConfigured = false;
+        existingContent = null; // no file yet
     }
 
-    if (alreadyConfigured) {
+    const action = decideGlobalInstructionsAction(existingContent, GLOBAL_INSTRUCTIONS_CONTENT, {
+        allowReplace: !silent,
+    });
+
+    if (action === 'unchanged') {
         channel.appendLine(`[Chat Wizard] Global instructions already present: ${instructionsPath}`);
         if (!silent) {
             void vscode.window.showInformationMessage('Chat Wizard: Global Copilot instructions are already set up.');
@@ -4785,10 +4777,23 @@ async function setupGlobalCopilotInstructions(
         return;
     }
 
+    if (action === 'skip-modified') {
+        // The file was edited after Chat Wizard wrote it. Replacing it here would
+        // silently discard that work - which is exactly what every activation used
+        // to do - so leave it alone and say so.
+        channel.appendLine(
+            `[Chat Wizard] Global instructions left unchanged (modified outside Chat Wizard): ${instructionsPath}. ` +
+            'Run "Chat Wizard: Set Up Global Copilot Instructions" to review or replace it.',
+        );
+        return;
+    }
+
     try {
         await vscode.workspace.fs.createDirectory(instructionsDirUri);
-        await vscode.workspace.fs.writeFile(instructionsUri, Buffer.from(instructionsContent, 'utf8'));
-        channel.appendLine(`[Chat Wizard] Global instructions created: ${instructionsPath}`);
+        await vscode.workspace.fs.writeFile(instructionsUri, Buffer.from(GLOBAL_INSTRUCTIONS_CONTENT, 'utf8'));
+        channel.appendLine(
+            `[Chat Wizard] Global instructions ${action === 'create' ? 'created' : 'updated'}: ${instructionsPath}`,
+        );
 
         const instructionLocations = vscode.workspace.getConfiguration().get<Record<string, boolean>>('chat.instructionsFilesLocations');
         if (instructionLocations && instructionLocations['~/.copilot/instructions'] === false) {

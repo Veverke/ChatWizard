@@ -2176,6 +2176,11 @@
             "maximum": 65535,
             "description": "Port for the local MCP server. Restart VS Code after changing."
           },
+          "chatwizard.mcpServer.instructions.enabled": {
+            "type": "boolean",
+            "default": true,
+            "markdownDescription": "Prime GitHub Copilot to call the Chat Wizard MCP tools before answering questions about your earlier work, by writing `~/.copilot/instructions/chatwizard-global.instructions.md`. On by default; set to `false` to stop Chat Wizard from creating or updating that file on its own. A file you have edited yourself is never overwritten automatically - run **Chat Wizard: Set Up Global Copilot Instructions** to replace it deliberately."
+          },
           "chatwizard.mcpServer.allowTokenRotation": {
             "type": "boolean",
             "default": false,

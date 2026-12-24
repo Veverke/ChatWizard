@@ -2,6 +2,35 @@
 
 ## [Unreleased]
 
+### Sessions — "Open original chat" where Copilot CLI chats are served by the agent host
+
+- **What the user saw.** **▶ Open Original Chat** on a Copilot CLI chat (a session under `~/.copilot/session-state/<id>/`) failed with `Unable to resolve resource copilotcli:/<id>`, and nothing opened.
+- **Why.** The `copilotcli:` scheme gets a chat editor only while Copilot Chat registers its **extension-host** CLI chat session provider — VS Code gives every chat-session-provider scheme its own editor resolver. Newer builds hand Copilot CLI chats to the **agent host** and leave that provider unregistered, so the scheme has no editor at all: `vscode.open` fell through to a text editor, the file service could not resolve the path, and the open failed.
+- **What it does now.** The deep link is still tried first (it is what opens the in-editor chat where that provider *is* registered). When it fails for an agent-host session, the very same `copilotcli:/<id>` resource is opened through VS Code's own **`workbench.action.chat.openSessionInAgentsWindow`**, which resolves CLI sessions out of its session list. Both routes failing now reports both reasons, and the error message offers **Reveal Session File** instead of ending at a workbench-internal string.
+- **Covered by** `test/unit/openOriginalChat.test.ts` — the fallback opening in the Agents Window, the deep link still going first, a chat-view session never using the fallback, both routes failing (both reasons reported), and a host without the fallback reporting the deep-link failure.
+
+### Metadata — the sidecar file stopped "failing" on every background batch
+
+- **What the user saw.** `SidecarMetadataStore.save() failed: ENOENT … rename 'chatwizard-metadata.json.tmp' -> 'chatwizard-metadata.json'`, a dozen times per activation.
+- **Why.** The summary job saves a whole batch through `Promise.all` (and the entity job writes alongside it), so up to twenty saves were in flight at once. Every one wrote the *same* `<file>.tmp` and then renamed it: the first rename consumed the temp file and every other rename found nothing to move (`ENOENT`), while concurrent `writeFile`s could truncate each other mid-JSON.
+- **What it does now.** Saves are queued, and each write uses its own temp name — one writer at a time, one complete snapshot, and a failed write cleans up only its own temp file.
+- **Covered by** `test/e2e/sidecarMetadataStore.test.ts` — a 20-way parallel batch logs no failure, is fully persisted, leaves no temp files, and concurrent saves of different maps still end with one readable snapshot.
+
+### LLM — oversized prompts are cut before they are rejected
+
+- **What the user saw.** `[CHAT] extension request ERRORED in STREAM Message exceeds token limit` from Chat Wizard's own model calls.
+- **Why.** Entity and action-item extraction sliced each message (1500/2000 chars) but not the conversation as a whole: a long agent session joined into megabytes of prompt, far past any model's input window, so the request was rejected outright instead of returning anything.
+- **What it does now.** Both prompts carry at most ~48k characters of conversation and say how many messages were left out; and `llmClient` skips any model whose reported `maxInputTokens` cannot hold the prompt (`~chars / 4` estimate) rather than sending a request that is guaranteed to be refused — the chain then moves on to a bigger model, or the feature falls back to its heuristic.
+- **Covered by** `test/unit/entityLlmExtractor.test.ts` / `test/unit/actionItemLlmExtractor.test.ts` (the whole-conversation cap and the omission note) and the new `test/unit/llmClient.budget.test.ts`.
+
+### MCP — the Copilot priming file is switchable now, and never overwrites your edits
+
+
+- **The file.** Chat Wizard can write `~/.copilot/instructions/chatwizard-global.instructions.md`, which primes GitHub Copilot to call the Chat Wizard MCP tools (`chatwizard_get_context`, `chatwizard_search`, `chatwizard_list_recent`, `chatwizard_get_session`) before answering questions about earlier work.
+- **Now opt-out.** A new setting — `chatwizard.mcpServer.instructions.enabled` — controls the automatic setup and defaults to `true`, so nothing changes for existing users. Set it to `false` and Chat Wizard stops creating or updating that file on its own; **Chat Wizard: Set Up Global Copilot Instructions** still writes it on demand.
+- **Your edits are respected.** Until now the file was rewritten on every activation whenever its content differed from Chat Wizard's own — which silently reverted any change made to it. A file whose content is not the one Chat Wizard wrote is now left untouched (the reason is reported in the Chat Wizard output channel), a file that already matches is not written at all, and only the explicit command replaces your version.
+- **Covered by** the new `test/unit/globalInstructions.test.ts` — frontmatter and tool coverage, the opt-out default including the `package.json` guard that keeps it `true`, and every write decision (create, unchanged, skip-modified, replace, one-byte difference, empty file).
+
 ### Sessions — entities answer "which chats mention this file / PR / error?"
 
 - **What the user could not do.** Entities were extracted for every chat and offered in the reader's **Entities** row, but only one saved chat at a time: the dropdown answered *where in this conversation?* and nothing answered *which conversations at all?*. "Where did we deal with `src/auth.ts`?", "which chats were about PR #123?", "which chat hit `SQLITE_BUSY`?" meant scrolling, or guessing a search term that the transcript might never spell out (`auth.ts` is often just `auth.ts` inside prose — the file *is* in the metadata).

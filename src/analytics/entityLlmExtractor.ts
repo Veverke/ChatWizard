@@ -39,16 +39,44 @@ export function buildEntitySystemPrompt(): string {
     ].join('\n');
 }
 
-export function buildEntityUserPrompt(session: Session): string {
-    const conversation = session.messages
-        .map(m => `[${m.role.toUpperCase()}]\n${m.content.slice(0, 1500)}`)
-        .join('\n\n');
+/**
+ * Total characters of conversation sent with an entity request (~12k tokens).
+ *
+ * Each message is already cut to 1500 characters, but a long agent session has
+ * hundreds of them — the joined prompt then runs to megabytes, far past any
+ * model's input budget, and the whole request is rejected with
+ * `Message exceeds token limit` instead of returning anything. The head of a
+ * session names the stack it used; the rest mostly repeats it.
+ */
+export const ENTITY_PROMPT_MAX_CHARS = 48_000;
 
-    return [
+/** Per-message slice used when building the entity prompt. */
+const ENTITY_PROMPT_MESSAGE_CHARS = 1_500;
+
+export function buildEntityUserPrompt(session: Session): string {
+    const parts: string[] = [];
+    let used = 0;
+    let omitted = 0;
+
+    for (const m of session.messages) {
+        const chunk = `[${m.role.toUpperCase()}]\n${m.content.slice(0, ENTITY_PROMPT_MESSAGE_CHARS)}`;
+        if (used + chunk.length > ENTITY_PROMPT_MAX_CHARS) {
+            omitted++;
+            continue;
+        }
+        parts.push(chunk);
+        used += chunk.length;
+    }
+
+    const lines = [
         `Session title: ${session.title}`,
         '',
-        conversation,
-    ].join('\n');
+        parts.join('\n\n'),
+    ];
+    if (omitted > 0) {
+        lines.push('', `[${omitted} more message(s) omitted — prompt size cap]`);
+    }
+    return lines.join('\n');
 }
 
 // ── Response parsing ────────────────────────────────────────────────────────

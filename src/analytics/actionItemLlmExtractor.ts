@@ -11,16 +11,42 @@ const ACTION_ITEMS_LLM_FLOW = 'ActionItems';
 
 // ── Prompt building ─────────────────────────────────────────────────────────
 
-export function buildActionItemPrompt(session: Session): string {
-    const conversation = session.messages
-        .map(m => `[${m.role.toUpperCase()}]\n${m.content.slice(0, 2000)}`)
-        .join('\n\n');
+/**
+ * Total characters of conversation sent with an action-item request (~12k
+ * tokens). Per-message slicing alone is not enough: a long session joins into a
+ * prompt that exceeds the model's input budget, and the request then fails
+ * (`Message exceeds token limit`) instead of returning the action items it
+ * already contains.
+ */
+export const ACTION_ITEMS_PROMPT_MAX_CHARS = 48_000;
 
-    return [
+/** Per-message slice used when building the action-item prompt. */
+const ACTION_ITEMS_PROMPT_MESSAGE_CHARS = 2_000;
+
+export function buildActionItemPrompt(session: Session): string {
+    const parts: string[] = [];
+    let used = 0;
+    let omitted = 0;
+
+    for (const m of session.messages) {
+        const chunk = `[${m.role.toUpperCase()}]\n${m.content.slice(0, ACTION_ITEMS_PROMPT_MESSAGE_CHARS)}`;
+        if (used + chunk.length > ACTION_ITEMS_PROMPT_MAX_CHARS) {
+            omitted++;
+            continue;
+        }
+        parts.push(chunk);
+        used += chunk.length;
+    }
+
+    const lines = [
         `Session title: ${session.title}`,
         '',
-        conversation,
-    ].join('\n');
+        parts.join('\n\n'),
+    ];
+    if (omitted > 0) {
+        lines.push('', `[${omitted} more message(s) omitted — prompt size cap]`);
+    }
+    return lines.join('\n');
 }
 
 export function buildActionItemSystemPrompt(): string {

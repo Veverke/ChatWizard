@@ -16,6 +16,18 @@
  *         with the id base64url-encoded, unpadded.
  *       - Copilot CLI / agent-host sessions (`…/session-state/<id>/…`) use the
  *         CLI scheme: `copilotcli:/<id>`.
+ *
+ *     The CLI scheme is only routable while the **extension-host** Copilot CLI
+ *     chat session provider is registered: VS Code exposes a chat editor for
+ *     every scheme a chat session content provider claims (`chatResolver`
+ *     registers `vscode-chat-session` and each provider scheme). Newer builds
+ *     hand Copilot CLI chats to the **agent host** instead and leave the
+ *     extension-host CLI provider *unregistered* — `copilotcli:` then has no
+ *     editor, `vscode.open` falls through to a text editor, and the open fails
+ *     with `Unable to resolve resource copilotcli:/<id>`. For an agent-host
+ *     session the same resource is opened through VS Code's own
+ *     `workbench.action.chat.openSessionInAgentsWindow` command instead, and
+ *     only when *that* fails too does the caller fall back to the transcript.
  *   • **Claude Code** — the transcript is `<sessionId>.jsonl`, and the CLI
  *     reopens it with `claude --resume <sessionId>` in that project folder.
  *
@@ -77,6 +89,18 @@ export const LOCAL_CHAT_SESSION_AUTHORITY = 'local';
 /** Scheme Copilot Chat registers for Copilot CLI sessions (`copilotcli:/<id>`). */
 export const COPILOT_CLI_SCHEME = 'copilotcli';
 
+/**
+ * VS Code command that opens a chat session resource in the Agents Window.
+ *
+ * The route for agent-host sessions: with the extension-host Copilot CLI chat
+ * session provider unregistered (the default on newer builds), `copilotcli:`
+ * has no chat editor at all and `vscode.open` fails, while the Agents Window
+ * resolves the very same `copilotcli:/<id>` resource out of its session list.
+ * Older builds simply reject the (unknown) command, so it is only ever used as
+ * a fallback.
+ */
+export const AGENTS_WINDOW_OPEN_SESSION_COMMAND = 'workbench.action.chat.openSessionInAgentsWindow';
+
 /** The parts of a `Session` / `SessionSummary` this feature needs. */
 export interface OriginalChatRef {
     id: string;
@@ -105,12 +129,24 @@ export interface OriginalChatHost {
     /** `vscode.open` — routed through the opener service, not the editor service. */
     openResource(uri: vscode.Uri): Thenable<unknown>;
     createTerminal(options: vscode.TerminalOptions): Pick<vscode.Terminal, 'show' | 'sendText'>;
+    /**
+     * Opens a Copilot CLI / agent-host session resource in the Agents Window.
+     *
+     * Only needed when `vscode.open` cannot open `copilotcli:/<id>` because the
+     * extension-host chat session provider (the one that registers that
+     * scheme's editor) is not running — newer builds serve those chats from the
+     * agent host. Optional so hosts without the command keep working: a missing
+     * implementation just means "no fallback".
+     */
+    openAgentHostSession?(resource: vscode.Uri): Thenable<unknown>;
 }
 
 export const defaultOriginalChatHost: OriginalChatHost = {
     get version(): string { return vscode.version; },
     openResource: (uri) => vscode.commands.executeCommand('vscode.open', uri),
     createTerminal: (options) => vscode.window.createTerminal(options),
+    openAgentHostSession: (resource) =>
+        vscode.commands.executeCommand(AGENTS_WINDOW_OPEN_SESSION_COMMAND, resource),
 };
 
 /** Longest session title used in the terminal tab title. */
@@ -230,7 +266,29 @@ export async function openOriginalChat(
             await host.openResource(resource);
             return { status: 'opened', target: resource.toString() };
         } catch (err) {
-            return { status: 'failed', reason: describeError(err) };
+            // `copilotcli:` has an editor only while the extension-host CLI chat
+            // session provider is registered. Agent-host builds do not register
+            // it, so `vscode.open` falls through to the text editor and the file
+            // service answers `Unable to resolve resource copilotcli:/<id>`. The
+            // same resource is a first-class session for the Agents Window, so
+            // try that before reporting a failure.
+            const deepLinkFailure = describeError(err);
+            const agentHost = isCopilotAgentHostSession(session.filePath);
+            if (!agentHost || !host.openAgentHostSession) {
+                return { status: 'failed', reason: deepLinkFailure };
+            }
+            try {
+                await host.openAgentHostSession(resource);
+                return {
+                    status: 'opened',
+                    target: `${AGENTS_WINDOW_OPEN_SESSION_COMMAND} ${resource.toString()}`,
+                };
+            } catch (fallbackErr) {
+                return {
+                    status: 'failed',
+                    reason: `${deepLinkFailure}; ${AGENTS_WINDOW_OPEN_SESSION_COMMAND} also failed (${describeError(fallbackErr)})`,
+                };
+            }
         }
     }
 

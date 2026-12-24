@@ -14,9 +14,44 @@ const METADATA_FILENAME = 'chatwizard-metadata.json';
 export class SidecarMetadataStore {
     private readonly filePath: string;
     private cache: Map<string, SessionMetadata> | null = null;
+    /**
+     * Serialises `save()` calls.
+     *
+     * The background jobs write in parallel — `runSummaryBackgroundJob` hands a
+     * whole batch to `Promise.all` — so without a queue up to twenty saves are
+     * in flight at once, all writing the *same* `<file>.tmp` and then renaming
+     * it. The first rename consumes the temp file and every other rename fails
+     * with `ENOENT … rename 'chatwizard-metadata.json.tmp' ->
+     * 'chatwizard-metadata.json'` (the failure flood in the log), while
+     * concurrent `writeFile`s can truncate each other mid-JSON. Chaining makes
+     * each write see the previous one finished: one writer, one complete file.
+     */
+    private writeQueue: Promise<void> = Promise.resolve();
+    /** Distinguishes one save's temp file from the next one's. */
+    private tempSeq = 0;
 
     constructor(private readonly storageDir: string) {
         this.filePath = path.join(storageDir, METADATA_FILENAME);
+    }
+
+    /**
+     * In-flight first read. Every mutator goes through {@link cacheOrLoad}, so
+     * concurrent callers must share one map — two reads would hand each caller a
+     * private map, and each `save()` would then write only its own entries,
+     * silently dropping the others (the summary job's batch starts while the
+     * activation-time load is still in flight).
+     */
+    private pendingLoad: Promise<Map<string, SessionMetadata>> | null = null;
+
+    /** The shared metadata map, read from disk on first use. */
+    private async cacheOrLoad(): Promise<Map<string, SessionMetadata>> {
+        if (this.cache) { return this.cache; }
+        if (!this.pendingLoad) { this.pendingLoad = this.load(); }
+        try {
+            return await this.pendingLoad;
+        } finally {
+            this.pendingLoad = null;
+        }
     }
 
     /** Ensures the storage directory exists before any I/O. */
@@ -55,30 +90,46 @@ export class SidecarMetadataStore {
     /**
      * Writes the full metadata map to disk atomically (temp file + rename).
      * Never throws; logs errors to stderr.
+     *
+     * Calls are queued: two saves never share a temp file or interleave their
+     * bytes, so a batch of concurrent `patch()`es ends with one valid snapshot
+     * that contains all of them (see {@link writeQueue}).
      */
     async save(map: Map<string, SessionMetadata>): Promise<void> {
+        const queued = this.writeQueue.then(() => this.writeSnapshot(map));
+        this.writeQueue = queued;
+        return queued;
+    }
+
+    /** One atomic snapshot write. Never throws — failures are logged. */
+    private async writeSnapshot(map: Map<string, SessionMetadata>): Promise<void> {
+        // A per-call temp name: a leftover file from a failed write (or a second
+        // store instance pointed at this folder) can never be captured by this
+        // rename, and a failed write can never delete another write's temp file.
+        const tmpPath = `${this.filePath}.${process.pid}-${++this.tempSeq}.tmp`;
         try {
             await this.ensureDir();
             const entries = Array.from(map.values());
             const json = JSON.stringify(entries, null, 2);
-            const tmpPath = this.filePath + '.tmp';
             await fs.promises.writeFile(tmpPath, json, 'utf-8');
             await fs.promises.rename(tmpPath, this.filePath);
             this.cache = map;
         } catch (err) {
+            // A temp file that never made it to `filePath` is dead weight.
+            await fs.promises.rm(tmpPath, { force: true }).catch(() => undefined);
             console.error('[chatwizard] SidecarMetadataStore.save() failed:', err);
         }
     }
 
     /** Returns the metadata entry for a session, or `undefined` if none exists. */
     async get(sessionId: string): Promise<SessionMetadata | undefined> {
-        const map = this.cache ?? await this.load();
+        const map = await this.cacheOrLoad();
         return map.get(sessionId);
     }
 
     /** Inserts or replaces the metadata entry for a session. */
     async set(sessionId: string, meta: SessionMetadata): Promise<void> {
-        const map = this.cache ?? await this.load();
+        const map = await this.cacheOrLoad();
         map.set(sessionId, { ...meta, sessionId });
         await this.save(map);
     }
@@ -88,7 +139,7 @@ export class SidecarMetadataStore {
      * Returns the updated entry.
      */
     async patch(sessionId: string, partial: Partial<SessionMetadata>): Promise<SessionMetadata> {
-        const map = this.cache ?? await this.load();
+        const map = await this.cacheOrLoad();
         const existing = map.get(sessionId) ?? { sessionId };
         const updated: SessionMetadata = {
             ...existing,
@@ -106,7 +157,7 @@ export class SidecarMetadataStore {
 
     /** Removes the metadata entry for a session. */
     async delete(sessionId: string): Promise<void> {
-        const map = this.cache ?? await this.load();
+        const map = await this.cacheOrLoad();
         if (map.delete(sessionId)) {
             await this.save(map);
         }
@@ -129,7 +180,7 @@ export class SidecarMetadataStore {
     async addTag(sessionId: string, tag: string): Promise<void> {
         const normalised = tag.trim().toLowerCase().replace(/^#+/, '');
         if (!normalised) { return; }
-        const map = this.cache ?? await this.load();
+        const map = await this.cacheOrLoad();
         const existing = map.get(sessionId) ?? { sessionId };
         const tags = existing.tags ?? [];
         if (!tags.includes(normalised)) {
@@ -140,7 +191,7 @@ export class SidecarMetadataStore {
     /** Removes a tag from a session.  No-op if the tag does not exist. */
     async removeTag(sessionId: string, tag: string): Promise<void> {
         const normalised = tag.trim().toLowerCase().replace(/^#+/, '');
-        const map = this.cache ?? await this.load();
+        const map = await this.cacheOrLoad();
         const existing = map.get(sessionId);
         if (!existing?.tags) { return; }
         const updated = existing.tags.filter(t => t !== normalised);
@@ -151,7 +202,7 @@ export class SidecarMetadataStore {
 
     /** Removes all tags from a session.  No-op if the session has no tags. */
     async clearTags(sessionId: string): Promise<void> {
-        const map = this.cache ?? await this.load();
+        const map = await this.cacheOrLoad();
         const existing = map.get(sessionId);
         if (!existing?.tags || existing.tags.length === 0) { return; }
         await this.patch(sessionId, { tags: [] });
@@ -162,7 +213,7 @@ export class SidecarMetadataStore {
      * sorted by count descending.
      */
     async getAllTags(): Promise<Array<{ tag: string; count: number }>> {
-        const map = this.cache ?? await this.load();
+        const map = await this.cacheOrLoad();
         const counts = new Map<string, number>();
         for (const meta of map.values()) {
             for (const tag of meta.tags ?? []) {
@@ -186,7 +237,7 @@ export class SidecarMetadataStore {
 
     /** Returns all bookmarks for a session, or an empty array if none exist. */
     async getBookmarks(sessionId: string): Promise<import('../types/index').SessionBookmark[]> {
-        const map = this.cache ?? await this.load();
+        const map = await this.cacheOrLoad();
         const existing = map.get(sessionId);
         return existing?.bookmarks ?? [];
     }
@@ -197,7 +248,7 @@ export class SidecarMetadataStore {
      * If a bookmark for the same messageIndex already exists, it is replaced (toggled off → on).
      */
     async addBookmark(sessionId: string, bookmark: import('../types/index').SessionBookmark): Promise<void> {
-        const map = this.cache ?? await this.load();
+        const map = await this.cacheOrLoad();
         const existing = map.get(sessionId) ?? { sessionId };
         const bookmarks: import('../types/index').SessionBookmark[] = existing.bookmarks ?? [];
         // Replace existing bookmark for the same messageIndex if any
@@ -236,7 +287,7 @@ export class SidecarMetadataStore {
 
     /** Removes all bookmarks for a given message index. */
     async removeBookmark(sessionId: string, messageIndex: number): Promise<void> {
-        const map = this.cache ?? await this.load();
+        const map = await this.cacheOrLoad();
         const existing = map.get(sessionId);
         if (!existing) { return; }
         const bookmarks: import('../types/index').SessionBookmark[] = (existing.bookmarks ?? []).filter(
@@ -247,7 +298,7 @@ export class SidecarMetadataStore {
 
     /** Returns all annotations for a session, or an empty array if none exist. */
     async getAnnotations(sessionId: string): Promise<import('../types/index').MessageAnnotation[]> {
-        const map = this.cache ?? await this.load();
+        const map = await this.cacheOrLoad();
         const existing = map.get(sessionId);
         return existing?.annotations ?? [];
     }
@@ -258,7 +309,7 @@ export class SidecarMetadataStore {
      * Otherwise a new annotation is added.
      */
     async upsertAnnotation(sessionId: string, annotation: import('../types/index').MessageAnnotation): Promise<void> {
-        const map = this.cache ?? await this.load();
+        const map = await this.cacheOrLoad();
         const existing = map.get(sessionId) ?? { sessionId };
         const annotations: import('../types/index').MessageAnnotation[] = existing.annotations ? [...existing.annotations] : [];
         const idx = annotations.findIndex((a: import('../types/index').MessageAnnotation) => a.messageIndex === annotation.messageIndex);
@@ -278,7 +329,7 @@ export class SidecarMetadataStore {
 
     /** Removes all annotations for a given message index. */
     async removeAnnotation(sessionId: string, messageIndex: number): Promise<void> {
-        const map = this.cache ?? await this.load();
+        const map = await this.cacheOrLoad();
         const existing = map.get(sessionId);
         if (!existing?.annotations) { return; }
         const updated = existing.annotations.filter(a => a.messageIndex !== messageIndex);
@@ -287,7 +338,7 @@ export class SidecarMetadataStore {
 
     /** Adds a linked session ID reference. */
     async addLinkedSession(sessionId: string, linkedSessionId: string): Promise<void> {
-        const map = this.cache ?? await this.load();
+        const map = await this.cacheOrLoad();
         const existing = map.get(sessionId) ?? { sessionId };
         const links = existing.linkedSessionIds ?? [];
         if (!links.includes(linkedSessionId)) {
@@ -297,7 +348,7 @@ export class SidecarMetadataStore {
 
     /** Removes a linked session ID reference. */
     async removeLinkedSession(sessionId: string, linkedSessionId: string): Promise<void> {
-        const map = this.cache ?? await this.load();
+        const map = await this.cacheOrLoad();
         const existing = map.get(sessionId);
         if (!existing?.linkedSessionIds) { return; }
         const updated = existing.linkedSessionIds.filter(id => id !== linkedSessionId);

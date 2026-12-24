@@ -7,6 +7,7 @@
 
 import * as assert from 'assert';
 import {
+    ENTITY_PROMPT_MAX_CHARS,
     buildEntitySystemPrompt,
     buildEntityUserPrompt,
     parseEntityResponse,
@@ -88,6 +89,25 @@ suite('entityLlmExtractor', () => {
             const session = makeSession({ id: 's1', messages: [] });
             const prompt = buildEntityUserPrompt(session);
             assert.ok(prompt.includes('Session title:'));
+        });
+
+        test('caps the whole conversation, not just each message', () => {
+            // A long agent session: 200 messages of 1500 characters is ~300k
+            // characters, far past any model's input budget — the request used
+            // to be rejected with "Message exceeds token limit".
+            const session = makeSession({
+                id: 's1',
+                messages: Array.from({ length: 200 }, () =>
+                    msg('assistant', 'A'.repeat(5000))),
+            });
+
+            const prompt = buildEntityUserPrompt(session);
+
+            assert.ok(
+                prompt.length <= ENTITY_PROMPT_MAX_CHARS + 500,
+                `prompt is ${prompt.length} characters`,
+            );
+            assert.ok(prompt.includes('more message(s) omitted'), 'says that it was cut');
         });
     });
 

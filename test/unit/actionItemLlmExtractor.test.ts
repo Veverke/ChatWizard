@@ -6,6 +6,7 @@
 
 import * as assert from 'assert';
 import {
+    ACTION_ITEMS_PROMPT_MAX_CHARS,
     buildActionItemPrompt,
     buildActionItemSystemPrompt,
     parseActionItems,
@@ -79,6 +80,22 @@ suite('actionItemLlmExtractor', () => {
             });
             const prompt = buildActionItemPrompt(session);
             assert.ok(prompt.length < 5000);
+        });
+
+        test('caps the whole conversation, not just each message', () => {
+            const session = makeSession({
+                id: 's1',
+                messages: Array.from({ length: 200 }, () =>
+                    msg('assistant', 'A'.repeat(5000))),
+            });
+
+            const prompt = buildActionItemPrompt(session);
+
+            assert.ok(
+                prompt.length <= ACTION_ITEMS_PROMPT_MAX_CHARS + 500,
+                `prompt is ${prompt.length} characters`,
+            );
+            assert.ok(prompt.includes('more message(s) omitted'), 'says that it was cut');
         });
     });
 

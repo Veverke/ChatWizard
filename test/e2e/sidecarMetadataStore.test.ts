@@ -4,6 +4,7 @@ import * as path from 'path';
 import * as os from 'os';
 import * as fs from 'fs';
 import { SidecarMetadataStore } from '../../src/index/sidecarMetadataStore';
+import type { SessionMetadata } from '../../src/types/index';
 import { removeTempDir } from '../helpers/fsCleanup';
 
 suite('SidecarMetadataStore', () => {
@@ -167,6 +168,66 @@ suite('SidecarMetadataStore', () => {
         await store.setSummary('sess-sum', 'This is a summary.');
         const meta = await store.get('sess-sum');
         assert.strictEqual(meta?.summary, 'This is a summary.');
+    });
+
+    // ── Parallel writes ───────────────────────────────────────────────────────
+    // `runSummaryBackgroundJob` saves a whole batch through `Promise.all`, and
+    // the entity job runs alongside it. Every save used to write the same
+    // `<file>.tmp` and then rename it, so one rename consumed the temp file and
+    // the other nineteen failed with
+    //   ENOENT: no such file or directory, rename '…json.tmp' -> '…json'
+    // on every activation.
+
+    test('a parallel save batch logs no failure', async () => {
+        const logged: unknown[][] = [];
+        const originalError = console.error;
+        console.error = (...args: unknown[]) => { logged.push(args); };
+
+        try {
+            await Promise.all(Array.from({ length: 20 }, (_, i) =>
+                store.setSummary(`sess-par-${i}`, `summary ${i}`)));
+        } finally {
+            console.error = originalError;
+        }
+
+        assert.deepStrictEqual(
+            logged, [],
+            `save() reported failures: ${JSON.stringify(logged.map(args => String(args[1] ?? args[0])))}`,
+        );
+    });
+
+    test('a parallel save batch is fully persisted', async () => {
+        await Promise.all(Array.from({ length: 20 }, (_, i) =>
+            store.setSummary(`sess-batch-${i}`, `summary ${i}`)));
+
+        const reloaded = new SidecarMetadataStore(tmpDir);
+        const map = await reloaded.load();
+        assert.strictEqual(map.size, 20);
+        for (let i = 0; i < 20; i++) {
+            assert.strictEqual(map.get(`sess-batch-${i}`)?.summary, `summary ${i}`);
+        }
+    });
+
+    test('a parallel save batch leaves no temp files behind', async () => {
+        await Promise.all(Array.from({ length: 10 }, (_, i) =>
+            store.setSummary(`sess-tmp-${i}`, 'summary')));
+
+        const leftovers = fs.readdirSync(tmpDir).filter(name => name !== 'chatwizard-metadata.json');
+        assert.deepStrictEqual(leftovers, []);
+    });
+
+    test('concurrent saves of different maps end with one readable snapshot', async () => {
+        const first: Map<string, SessionMetadata> = new Map([['a', { sessionId: 'a', customTitle: 'first' }]]);
+        const second: Map<string, SessionMetadata> = new Map([['b', { sessionId: 'b', customTitle: 'second' }]]);
+
+        await Promise.all([store.save(first), store.save(second)]);
+
+        const onDisk = JSON.parse(
+            fs.readFileSync(path.join(tmpDir, 'chatwizard-metadata.json'), 'utf-8'),
+        ) as Array<{ sessionId: string }>;
+        assert.ok(Array.isArray(onDisk));
+        assert.strictEqual(onDisk.length, 1);
+        assert.ok(['a', 'b'].includes(onDisk[0].sessionId), onDisk[0].sessionId);
     });
 
     // ── Feature 29: Bookmarks ─────────────────────────────────────────────────

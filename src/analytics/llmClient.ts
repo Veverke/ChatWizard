@@ -69,6 +69,34 @@ const VSCODE_MODEL_CHAIN = [
 
 const MODEL_TIMEOUT_MS = 2_000;
 
+/** Characters per token used by {@link estimatePromptTokens} (English + code). */
+export const CHARS_PER_TOKEN = 4;
+
+/**
+ * Rough token count for a prompt — `chars / 4`, the usual English/code rule of
+ * thumb. Only ever used to decide whether a request can fit a model's context
+ * window at all, so it deliberately rounds *up* (a prompt that looks too big is
+ * skipped instead of sent and rejected).
+ */
+export function estimatePromptTokens(text: string): number {
+    return Math.ceil((text?.length ?? 0) / CHARS_PER_TOKEN);
+}
+
+/**
+ * Whether a prompt of `promptText` can be sent to a model that accepts
+ * `maxInputTokens` input tokens.
+ *
+ * Sending an over-budget request does not degrade gracefully: the provider
+ * answers `Message exceeds token limit`, which VS Code logs as
+ * `[CHAT] extension request ERRORED in STREAM` for every model the chain
+ * tries. A `maxInputTokens` of 0/undefined means the model does not report a
+ * limit, so nothing is assumed and the request is allowed through.
+ */
+export function fitsInputBudget(maxInputTokens: number | undefined, promptText: string): boolean {
+    if (!maxInputTokens || maxInputTokens <= 0) { return true; }
+    return estimatePromptTokens(promptText) <= maxInputTokens;
+}
+
 /**
  * Try the VS Code LM API (works in VS Code with Copilot free tier, and in
  * Cursor when a compatible LM provider is registered).
@@ -145,6 +173,17 @@ async function doSendRequest(
         const finalContent = systemPrompt
             ? `${systemPrompt}\n\n${userContent}`
             : userContent;
+
+        // Skip a model whose context window cannot hold this prompt: sending it
+        // anyway is rejected with `Message exceeds token limit` and turns into an
+        // error in the chat log for every model in the chain.
+        if (!fitsInputBudget(model.maxInputTokens, finalContent)) {
+            log.warn(
+                `VS Code LM: skipping ${model.name || model.family || 'model'} — prompt is ~` +
+                `${estimatePromptTokens(finalContent)} tokens, the model accepts ${model.maxInputTokens}`,
+            );
+            return null;
+        }
 
         const messages = [vscode.LanguageModelChatMessage.User(finalContent)];
 
