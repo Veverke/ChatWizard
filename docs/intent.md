@@ -140,7 +140,7 @@ Aggregate statistics computed from the session index.
 **Session-level metrics:**
 - Total sessions, prompts, responses per workspace
 - User prompt count / LLM response count per session
-- **Token count per session** — computed client-side using the same BPE tokenizer the chat extensions ship locally (`js-tiktoken` for Copilot/GPT models, `@anthropic-ai/tokenizer` for Claude)
+- **Token count per session** — an estimate computed on your machine from the text itself (≈4 characters per token for prose, ≈3.5 for code-heavy text). No vendor tokenizer or vocabulary file is downloaded or shipped, so the figure is indicative, not billing-accurate (`src/utils/tokenizer.ts`).
 - Tokens broken down by: user prompts vs. LLM responses
 - Longest sessions by message count and token count
 
@@ -179,7 +179,17 @@ The following were considered and ruled out:
 - **Ctrl+F / find within Copilot or Claude chat panels** — chat UIs are sandboxed webviews; cross-extension DOM access is not possible
 - **Highlighting or annotating within the original chat UI** — same reason; no access to the rendering context
 - **Injecting context menus into other extensions' webviews** — not supported by VS Code's extension API
-- **Cloud sync or external data transmission** — all processing is local; no data leaves the machine
+- **Cloud sync or external data transmission** — ruled out as a *default*. Everything is processed locally; the only outbound traffic is described under **Privacy** below.
+
+---
+
+## Privacy
+
+Local by default; the only outbound traffic is what the user asks for:
+
+- **Model calls.** Knowledge Base classification, session summaries, digests and prompt consolidation ask the editor's model — the VS Code / Copilot LM API, or Cursor's `agent` CLI when `chatwizard.llmProvider` says so. The text being summarised or classified is the only content sent, and it goes to the provider the user already pays for. Every such feature has a deterministic local fallback, and the UI states which engine produced a result.
+- **Opt-in or one-off:** the semantic model download (once, verified), optional cloud sync to the user's own GitHub Gist, the local MCP/REST servers (bound to `127.0.0.1`), and a daily Marketplace update check (extension id only).
+- **Writes.** Chat Wizard writes only inside its own global storage folder, plus — when enabled — `~/.copilot/instructions/chatwizard-global.instructions.md`. That file's hash is recorded in an ownership manifest, so a file the user edited is never overwritten automatically.
 
 ---
 
@@ -188,4 +198,4 @@ The following were considered and ruled out:
 - All session data remains on the local file system; the extension only reads, never writes to source files
 - `FileSystemWatcher` provides live updates as sessions are written during active chats
 - Copilot JSONL files are append-only operation logs (not snapshots) and require log replay to reconstruct conversation state
-- Token counting uses the tokenizer vocab files already present on disk from the Copilot Chat extension installation
+- Token counting is an in-house estimate (characters ÷ 4 for prose, ÷ 3.5 for code-heavy text); no vendor tokenizer or vocabulary file is shipped or downloaded, and no count is presented as billing-accurate

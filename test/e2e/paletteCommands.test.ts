@@ -139,6 +139,23 @@ suite('paletteCommands — data structure', () => {
         }
     });
 
+    // The instructions setup command keeps its 1.4.0 ID (decision D12): users may
+    // have it bound to a key, and three inventories enumerate it. It must stay
+    // reachable from exactly one palette category so the list cannot drift.
+
+    test('the instructions setup command is reachable from exactly one palette category', () => {
+        const occurrences = PALETTE_CATEGORIES.flatMap(cat =>
+            cat.items
+                .filter(item => item.commandId === 'chatwizard.setupGlobalInstructions')
+                .map(() => cat.commandId),
+        );
+        assert.strictEqual(
+            occurrences.length,
+            1,
+            `expected chatwizard.setupGlobalInstructions in exactly one category, found ${occurrences.length}`,
+        );
+    });
+
 });
 
 suite('paletteCommands — no duplicates', () => {

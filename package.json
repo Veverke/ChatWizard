@@ -2162,6 +2162,26 @@
         }
       },
       {
+        "title": "Chat Wizard: AI Model",
+        "properties": {
+          "chatwizard.llmProvider": {
+            "type": "string",
+            "enum": [
+              "auto",
+              "vscode",
+              "cursor"
+            ],
+            "enumDescriptions": [
+              "Prefer the editor's own model access (VS Code / Copilot LM API) and fall back to the Cursor agent CLI. Inside Cursor nothing is available, so model-assisted features degrade to their local heuristics.",
+              "Only use the VS Code / Copilot LM API. Features that need a model stay disabled when no model is available.",
+              "Only use the Cursor `agent` CLI."
+            ],
+            "default": "auto",
+            "markdownDescription": "Which provider Chat Wizard asks for model completions — Knowledge Base classification, session summaries, digests and prompt consolidation.\\n\\n- `auto` (default) — the VS Code / Copilot LM API first, the Cursor `agent` CLI as a fallback.\\n- `vscode` — the VS Code / Copilot LM API only.\\n- `cursor` — the Cursor `agent` CLI only.\\n\\nOnly the text that is being summarised or classified leaves your machine, and it goes to the provider you already use. Everything else in Chat Wizard is local."
+          }
+        }
+      },
+      {
         "title": "Chat Wizard: MCP Server",
         "properties": {
           "chatwizard.mcpServer.enabled": {

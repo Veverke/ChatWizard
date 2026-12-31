@@ -1,0 +1,89 @@
+{
+  "schemaVersion": 1,
+  "instructions": [
+    {
+      "id": "instr_fixture_01",
+      "wording": "Always prefer small, reviewable commits.",
+      "category": "process",
+      "conditions": {
+        "appliesTo": ["**/*.ts"]
+      },
+      "scope": "workspace",
+      "evidence": [
+        {
+          "sessionId": "fixture-session-1",
+          "messageIndex": 3,
+          "messageId": "m-3",
+          "role": "user",
+          "timestamp": "2026-01-02T10:00:00.000Z",
+          "quote": "always keep commits small and reviewable"
+        }
+      ],
+      "confidence": {
+        "value": 0.8,
+        "evidenceType": "directive"
+      },
+      "extractedBy": "heuristic",
+      "origin": "discovered",
+      "status": "approved",
+      "revision": 1,
+      "deployment": ["c:/tmp/.copilot/instructions/chatwizard-global.instructions.md"]
+    },
+    {
+      "id": "instr_fixture_02",
+      "wording": "Never commit generated files.",
+      "category": "testing",
+      "conditions": {},
+      "scope": "global",
+      "evidence": [
+        {
+          "sessionId": "fixture-session-2",
+          "messageIndex": 7,
+          "role": "user",
+          "quote": "never commit dist/"
+        }
+      ],
+      "confidence": {
+        "value": 0.6,
+        "evidenceType": "correction"
+      },
+      "extractedBy": "llm",
+      "origin": "discovered",
+      "status": "proposed",
+      "revision": 1
+    }
+  ],
+  "evidence": [
+    {
+      "sessionId": "fixture-session-1",
+      "messageIndex": 3,
+      "messageId": "m-3",
+      "role": "user",
+      "timestamp": "2026-01-02T10:00:00.000Z",
+      "quote": "always keep commits small and reviewable"
+    },
+    {
+      "sessionId": "fixture-session-2",
+      "messageIndex": 7,
+      "role": "user",
+      "quote": "never commit dist/"
+    }
+  ],
+  "consent": {
+    "llmDiscovery": {
+      "granted": true,
+      "date": "2026-01-02T09:59:00.000Z",
+      "provider": "vscode",
+      "model": "gpt-4o-mini"
+    }
+  },
+  "revisions": [
+    {
+      "instructionId": "instr_fixture_01",
+      "revision": 1,
+      "wording": "Always prefer small, reviewable commits.",
+      "date": "2026-01-02T10:05:00.000Z",
+      "reason": "first approval"
+    }
+  ]
+}

@@ -216,10 +216,11 @@ Every source participates in search, the Prompt Library, Code Blocks, analytics,
 
 ## Privacy & how it works
 
-- **Local by default.** All indexing, searching and analytics run on your machine. Nothing is uploaded, and there is no account or telemetry service.
-- **Read-only toward your tools.** Chat Wizard only reads the session files your AI tools write — it never edits them. It keeps its own sidecar metadata, SQLite cache and archive under its global storage folder (or `chatwizard.sharedCacheDir` if you want to share them across IDEs).
+- **Local by default.** All indexing, searching and analytics run on your machine. There is no account and no telemetry service, and nothing is uploaded in the background.
+- **Model calls happen only where you ask for them.** Knowledge Base classification, session summaries, digests and prompt consolidation ask the editor's model — the VS Code / Copilot LM API, or Cursor's `agent` CLI (`chatwizard.llmProvider`) — so the chat text being summarised or classified is sent to the provider you already use. Every feature that needs a model has a local fallback, and the UI says which one answered.
+- **Read-only toward your tools.** Chat Wizard only reads the session files your AI tools write — it never edits them. It keeps its own sidecar metadata, SQLite cache and archive under its global storage folder (or `chatwizard.sharedCacheDir` if you want to share them across IDEs). The one file it writes outside that folder is `~/.copilot/instructions/chatwizard-global.instructions.md`, and only when you enable it — its hash is recorded so a file you edited is never overwritten automatically.
 - **Live updates.** File watchers pick up new and changed sessions (including in-progress chats) and refresh the views.
-- **The only network access** is opt-in or one-off: the semantic model download (once, verified), optional cloud sync to *your* GitHub Gist, the local MCP/REST servers (bound to `127.0.0.1`), and a daily Marketplace update check (extension id only — no version data, no usage information).
+- **Everything else is opt-in or one-off:** the semantic model download (once, verified), optional cloud sync to *your* GitHub Gist, the local MCP/REST servers (bound to `127.0.0.1`), and a daily Marketplace update check (extension id only — no version data, no usage information).
 - **Updates reach you even from a VSIX.** VS Code keeps its own *Auto Update* switched off for an extension installed from a VSIX (the install is recorded as a pinned version), and no extension can turn it back on. Chat Wizard therefore checks the Marketplace itself once a day and offers **Update Now**, which installs the published build in place — or run **Chat Wizard: Check for Updates** at any time. `chatwizard.updateCheck.enabled: false` silences the automatic check.
 - **MCP & REST are hardened.** Bearer-token auth, bound to loopback, read-only endpoints, token stored in VS Code secret storage and never logged.
 

@@ -82,12 +82,16 @@ import { extractWorkItemsFromSession } from './utils/workItemExtractor';
 import { SemanticSearchPanel } from './search/semanticSearchPanel';
 import { McpServer } from './mcp/mcpServer';
 import {
-    GLOBAL_INSTRUCTIONS_CONTENT,
     GLOBAL_INSTRUCTIONS_FILENAME,
     GLOBAL_INSTRUCTIONS_SETTING,
-    decideGlobalInstructionsAction,
+    MCP_SERVER_SETTING,
+    applyGlobalInstructions,
     resolveGlobalInstructionsEnabled,
+    resolveMcpServerEnabled,
+    type GlobalInstructionsFileSystem,
+    type GlobalInstructionsResult,
 } from './mcp/globalInstructions';
+import { ManifestStore } from './instructions/manifest';
 import { McpAuthManager } from './mcp/mcpAuthManager';
 import { McpConfigHelper, McpConfigTarget } from './mcp/mcpConfigHelper';
 import { SearchTool } from './mcp/tools/searchTool';
@@ -4721,106 +4725,131 @@ async function pickSessionId(index: SessionIndex): Promise<string | undefined> {
  * GitHub Copilot to call the Chat Wizard MCP tools before answering questions
  * about earlier work.
  *
- * The automatic path (activation, MCP server start) is **opt-out**: it runs
- * unless `chatwizard.mcpServer.instructions.enabled` is `false`. It never
- * replaces a file whose content differs from the one this extension writes - a
- * file the user edited is left untouched and reported in the output channel.
+ * Everything that can be decided wrongly lives in `applyGlobalInstructions()`
+ * (host-free, unit-tested): the settings gate, the write decision, the write and
+ * the ownership record. This function is the plumbing only — it reads the two
+ * settings, adapts `vscode.workspace.fs` to the writer's seam, hands over the
+ * `ManifestStore` and reports the result.
+ *
+ * The automatic path (activation, MCP server start) is **opt-out**
+ * (`chatwizard.mcpServer.instructions.enabled`) and additionally requires the MCP
+ * server to be enabled (decision D3). It never replaces a file whose bytes differ
+ * from the hash the manifest recorded — a file the user edited is left untouched
+ * and reported in the output channel.
  *
  * @param silent  When true, suppresses success/info UI popups. `silent` also
- *                marks the automatic path: only an explicit command run is
- *                allowed to replace a modified file.
+ *                marks the automatic path: only an explicit command run may
+ *                replace a file it has no record of.
  */
 async function setupGlobalCopilotInstructions(
     context: vscode.ExtensionContext,
     channel: vscode.OutputChannel,
     silent = false,
 ): Promise<void> {
-    void context; // Reserved for future migration/version tracking in globalState.
-
-    const autoEnabled = resolveGlobalInstructionsEnabled(
-        vscode.workspace.getConfiguration('chatwizard').get<boolean>(GLOBAL_INSTRUCTIONS_SETTING),
-    );
-    if (silent && !autoEnabled) {
-        channel.appendLine(
-            `[Chat Wizard] Global instructions: automatic setup is off (chatwizard.${GLOBAL_INSTRUCTIONS_SETTING} = false).`,
-        );
-        return;
-    }
+    const config = vscode.workspace.getConfiguration('chatwizard');
+    const settings = {
+        automaticEnabled: resolveGlobalInstructionsEnabled(config.get<boolean>(GLOBAL_INSTRUCTIONS_SETTING)),
+        mcpEnabled: resolveMcpServerEnabled(config.get<boolean>(MCP_SERVER_SETTING)),
+    };
 
     const homeDir = process.env.USERPROFILE ?? process.env.HOME;
     if (!homeDir) {
-        void vscode.window.showErrorMessage('Chat Wizard: Could not locate your home directory to set up global instructions.');
+        if (!silent) {
+            void vscode.window.showErrorMessage(
+                'Chat Wizard: Could not locate your home directory to set up global instructions.',
+            );
+        }
         return;
     }
 
     const instructionsDirUri = vscode.Uri.joinPath(vscode.Uri.file(homeDir), '.copilot', 'instructions');
     const instructionsUri = vscode.Uri.joinPath(instructionsDirUri, GLOBAL_INSTRUCTIONS_FILENAME);
-    const instructionsPath = instructionsUri.fsPath;
 
-    let existingContent: string | null = null;
-    try {
-        const existingBytes = await vscode.workspace.fs.readFile(instructionsUri);
-        existingContent = Buffer.from(existingBytes).toString('utf8');
-    } catch {
-        existingContent = null; // no file yet
-    }
-
-    const action = decideGlobalInstructionsAction(existingContent, GLOBAL_INSTRUCTIONS_CONTENT, {
-        allowReplace: !silent,
+    const manifest = new ManifestStore({
+        storageDir: context.globalStorageUri.fsPath,
+        // A corrupt manifest is reported, never silently discarded.
+        report: (message) => channel.appendLine(`[Chat Wizard] ${message}`),
     });
 
-    if (action === 'unchanged') {
-        channel.appendLine(`[Chat Wizard] Global instructions already present: ${instructionsPath}`);
-        if (!silent) {
-            void vscode.window.showInformationMessage('Chat Wizard: Global Copilot instructions are already set up.');
-        }
-        return;
-    }
+    /** The writer's filesystem seam, backed by the VS Code API. */
+    const fileSystem: GlobalInstructionsFileSystem = {
+        readFile: async (filePath) => {
+            try {
+                const bytes = await vscode.workspace.fs.readFile(vscode.Uri.file(filePath));
+                return Buffer.from(bytes).toString('utf8');
+            } catch (error) {
+                const code = (error as { code?: string } | undefined)?.code;
+                // "The file is not there" is an answer; anything else (permissions,
+                // a directory in the way, an I/O error) must propagate so the writer
+                // never overwrites a file it could not read.
+                if (code === 'FileNotFound' || code === 'ENOENT') {
+                    return null;
+                }
+                throw error;
+            }
+        },
+        writeFile: async (filePath, content) => {
+            await vscode.workspace.fs.createDirectory(instructionsDirUri);
+            await vscode.workspace.fs.writeFile(vscode.Uri.file(filePath), Buffer.from(content, 'utf8'));
+        },
+    };
 
-    if (action === 'skip-modified') {
-        // The file was edited after Chat Wizard wrote it. Replacing it here would
-        // silently discard that work - which is exactly what every activation used
-        // to do - so leave it alone and say so.
-        channel.appendLine(
-            `[Chat Wizard] Global instructions left unchanged (modified outside Chat Wizard): ${instructionsPath}. ` +
-            'Run "Chat Wizard: Set Up Global Copilot Instructions" to review or replace it.',
-        );
-        return;
-    }
-
+    let result: GlobalInstructionsResult;
     try {
-        await vscode.workspace.fs.createDirectory(instructionsDirUri);
-        await vscode.workspace.fs.writeFile(instructionsUri, Buffer.from(GLOBAL_INSTRUCTIONS_CONTENT, 'utf8'));
-        channel.appendLine(
-            `[Chat Wizard] Global instructions ${action === 'create' ? 'created' : 'updated'}: ${instructionsPath}`,
-        );
-
-        const instructionLocations = vscode.workspace.getConfiguration().get<Record<string, boolean>>('chat.instructionsFilesLocations');
-        if (instructionLocations && instructionLocations['~/.copilot/instructions'] === false) {
-            if (!silent) {
-                void vscode.window.showWarningMessage(
-                    'Chat Wizard: ~/.copilot/instructions is disabled in chat.instructionsFilesLocations. Enable it so global instructions are applied.',
-                    'Open Setting',
-                ).then(choice => {
-                    if (choice === 'Open Setting') {
-                        void vscode.commands.executeCommand('workbench.action.openSettings', 'chat.instructionsFilesLocations');
-                    }
-                });
-            }
-        } else {
-            if (!silent) {
-                void vscode.window.showInformationMessage(
-                    'Chat Wizard: Global Copilot instructions set up via ~/.copilot/instructions.',
-                    'Open Instructions',
-                ).then(choice => {
-                    if (choice === 'Open Instructions') {
-                        void vscode.window.showTextDocument(instructionsUri);
-                    }
-                });
-            }
-        }
+        result = await applyGlobalInstructions({
+            filePath: instructionsUri.fsPath,
+            fileSystem,
+            manifest,
+            settings,
+            explicit: !silent,
+        });
     } catch (err) {
-        channel.appendLine(`[Chat Wizard] Failed to write global instructions file: ${String(err)}`);
-        void vscode.window.showErrorMessage(`Chat Wizard: Could not write global instructions file - ${String(err)}`);
+        channel.appendLine(`[Chat Wizard] Failed to set up global instructions: ${String(err)}`);
+        if (!silent) {
+            void vscode.window.showErrorMessage(`Chat Wizard: Could not set up global instructions - ${String(err)}`);
+        }
+        return;
     }
+
+    channel.appendLine(`[Chat Wizard] ${result.message}`);
+
+    if (result.wroteFile) {
+        // Pointer to the owner of this file, in place of the old advice about the
+        // additional-locations setting (which does not govern `~/.copilot/instructions`,
+        // so warning about it could only mislead).
+        channel.appendLine(
+            '[Chat Wizard] This file is managed by Chat Wizard; ' +
+            `chatwizard.${GLOBAL_INSTRUCTIONS_SETTING} switches the automatic write on/off.`,
+        );
+    }
+
+    if (silent) {
+        return;
+    }
+
+    if (result.warning) {
+        channel.appendLine(`[Chat Wizard] ${result.warning}`);
+        void vscode.window.showWarningMessage(`Chat Wizard: ${result.warning}`);
+    }
+
+    if (result.outcome === 'write-failed' || result.outcome === 'record-failed') {
+        void vscode.window.showErrorMessage(`Chat Wizard: ${result.message}`);
+        return;
+    }
+
+    if (result.wroteFile) {
+        void vscode.window.showInformationMessage(
+            'Chat Wizard: Global Copilot instructions set up via ~/.copilot/instructions.',
+            'Open Instructions',
+        ).then(choice => {
+            if (choice === 'Open Instructions') {
+                void vscode.window.showTextDocument(instructionsUri);
+            }
+        });
+        return;
+    }
+
+    void vscode.window.showInformationMessage('Chat Wizard: Global Copilot instructions are already set up.');
 }
+
+

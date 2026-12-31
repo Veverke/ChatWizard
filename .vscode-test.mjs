@@ -50,9 +50,30 @@ const testEnv = hermeticHome ? {
 } : undefined;
 for (const dir of Object.values(testEnv ?? {})) { mkdirSync(dir, { recursive: true }); }
 
+// ── Test-only environment ────────────────────────────────────────────────────
+//
+// `context.globalStorageUri` lives in the test profile (`.vscode-test/user-data`),
+// not under HOME, and no extension API exposes it. The instructions suite asserts
+// that every write lands inside the Chat Wizard-owned set, so it needs to know
+// where that set is: pass the path in rather than reverse-engineering it.
+const globalStorageDir = join(process.cwd(), '.vscode-test', 'user-data', 'User', 'globalStorage', 'veverke.chatwizard');
+
+// ── Clean priming file ───────────────────────────────────────────────────────
+//
+// A previous local run may have left `~/.copilot/instructions/chatwizard-global
+// .instructions.md` behind in the test home. The activation test asserts that a
+// cold activation writes *nothing* while the MCP server is disabled (decision D3),
+// which is only observable from a clean slate. This clears the hermetic test home
+// only — never a developer's real `~/.copilot`.
+try {
+    rmSync(join(testHome, '.copilot', 'instructions', 'chatwizard-global.instructions.md'), { force: true });
+} catch { /* test home may not exist yet — nothing to clear */ }
+
 // Spread into each test config only when the hermetic home is in use, so macOS
-// inherits the runner's own environment unchanged.
-const envEntry = testEnv ? { env: testEnv } : {};
+// inherits the runner's own environment unchanged. The CW_TEST_* variable is not
+// a home redirect, so it is always passed.
+const envEntry = { env: { ...(testEnv ?? {}), CW_TEST_GLOBAL_STORAGE: globalStorageDir } };
+
 
 // ── Pristine extension state ─────────────────────────────────────────────────
 //

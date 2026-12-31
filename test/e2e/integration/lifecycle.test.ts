@@ -7,7 +7,12 @@
 // contributed commands are registered.
 
 import * as assert from 'assert';
+import * as fs from 'fs';
+import * as path from 'path';
 import * as vscode from 'vscode';
+
+import { sha256Hex } from '../../../src/instructions/hash';
+import { instructionsPathKey } from '../../../src/instructions/paths';
 
 // The publisher.name used in package.json
 const EXTENSION_ID = 'Veverke.chatwizard';
@@ -344,6 +349,56 @@ suite('Extension Lifecycle', function () {
             sortCommand?.icon,
             '$(sort-precedence)',
             'The sort button needs an icon to render as a title-bar button',
+        );
+    });
+
+    // ── Test 3i: the instructions write-safety suites are part of the run ─────
+    // Phase 0 added two suites that encode the feature's promises: the import
+    // boundary (unit) and the no-stray-writes snapshot (e2e). A rename or a moved
+    // file would silently drop them from the label globs, so assert they exist.
+
+    test('instructions write-safety suites are compiled into the run', () => {
+        const unitSuite = path.join(__dirname, '..', '..', 'unit', 'instructionsBoundaries.test.js');
+        const e2eSuite = path.join(__dirname, '..', 'instructionsNoStrayWrites.e2e.test.js');
+        assert.ok(fs.existsSync(unitSuite), `missing compiled suite: ${unitSuite}`);
+        assert.ok(fs.existsSync(e2eSuite), `missing compiled suite: ${e2eSuite}`);
+    });
+
+    // ── Test 3j: no Chat Wizard-owned file exists without an ownership record ──
+    // Phase 0's exit criterion. Activation with default settings must not install
+    // anything (the MCP server is off, D3), but if a previous step did install the
+    // priming file, the manifest must own it — with the hash of the bytes on disk.
+
+    test('the priming file, if present, is owned by the manifest', () => {
+        const homeDir = process.env.USERPROFILE ?? process.env.HOME;
+        const globalStorage = process.env.CW_TEST_GLOBAL_STORAGE;
+        if (!homeDir || !globalStorage) {
+            // No hermetic home (macOS) or no injected path: nothing to assert safely.
+            return;
+        }
+        const primingPath = path.join(homeDir, '.copilot', 'instructions', 'chatwizard-global.instructions.md');
+        const manifestPath = path.join(globalStorage, 'instructions', 'manifest.json');
+
+        if (!fs.existsSync(primingPath)) {
+            assert.ok(
+                !fs.existsSync(manifestPath),
+                'a manifest entry exists but there is no priming file — nothing should have been installed',
+            );
+            return;
+        }
+
+        assert.ok(fs.existsSync(manifestPath), `${primingPath} exists without a manifest entry`);
+        const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8')) as {
+            deployments: Array<{ key: string; hash: string }>;
+        };
+        const entry = manifest.deployments.find(
+            deployment => deployment.key === instructionsPathKey(primingPath),
+        );
+        assert.ok(entry, 'the priming file exists but the manifest does not own it');
+        assert.strictEqual(
+            entry!.hash,
+            sha256Hex(fs.readFileSync(primingPath, 'utf8')),
+            'the manifest hash no longer matches the bytes on disk',
         );
     });
 

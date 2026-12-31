@@ -1,0 +1,23 @@
+{
+  "instructions": [
+    {
+      "id": "instr_legacy_01",
+      "wording": "Prefer composition over inheritance.",
+      "category": "architecture",
+      "conditions": {},
+      "scope": "global",
+      "evidence": [],
+      "confidence": {
+        "value": 0.5,
+        "evidenceType": "endorsed-principle"
+      },
+      "extractedBy": "file-ingest",
+      "origin": "existing",
+      "status": "already-present",
+      "revision": 1
+    }
+  ],
+  "evidence": [],
+  "consent": {},
+  "revisions": []
+}
