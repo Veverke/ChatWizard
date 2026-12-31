@@ -14,6 +14,7 @@
 // glob or a regex typo cannot make this suite pass silently.
 
 import * as assert from 'assert';
+import * as childProcess from 'child_process';
 import * as fs from 'fs';
 import * as path from 'path';
 
@@ -176,6 +177,10 @@ const READ_ONLY_MODULES: readonly string[] = [
     'ruleKey.ts',
     'formatterStub.ts',
     'textLines.ts',
+    // Phase 3: the renderer and the validator are pure functions of their input.
+    'formatter.ts',
+    'validator.ts',
+    'adjudication.ts',
     path.join('adapters', 'types.ts'),
     path.join('adapters', 'fs.ts'),
     path.join('adapters', 'helpers.ts'),
@@ -327,6 +332,85 @@ suite('instructionsBoundaries — discovery has no memory or feature shortcuts',
             `undeclared cross-feature import(s):\n${violations.join('\n')}`,
         );
         assert.ok(/analytics\/freeModel/.test(sourceOf('llm.ts')));
+    });
+});
+
+
+// ── Phase 3 additions: validator and formatter are separate, pure and host-free ─
+
+/**
+ * The Phase 3 modules, named so the assertions below cannot silently stop applying
+ * to one of them.
+ */
+const PHASE3_MODULES: readonly string[] = ['validator.ts', 'formatter.ts', 'adjudication.ts'];
+
+suite('instructionsBoundaries — validator and formatter', () => {
+    function sourceOf(relative: string): string {
+        const full = path.join(INSTRUCTIONS_DIR, relative);
+        assert.ok(fs.existsSync(full), `expected ${relative} to exist`);
+        return fs.readFileSync(full, 'utf8');
+    }
+
+    test('neither the validator nor the formatter imports `vscode` or the other tokenizer', () => {
+        for (const module of PHASE3_MODULES) {
+            const source = sourceOf(module);
+            assert.ok(!/from\s+'vscode'|require\(\s*'vscode'\s*\)/.test(source), `${module} must stay host-free`);
+            assert.ok(
+                !source.includes('analytics/tokenCounter'),
+                `${module} must use src/utils/tokenizer.ts — one estimator, one label`,
+            );
+        }
+    });
+
+    test('validator ≠ formatter: neither reaches into the other', () => {
+        const validator = sourceOf('validator.ts');
+        const formatter = sourceOf('formatter.ts');
+        // The validator measures the text the pipeline hands it; it never renders.
+        assert.ok(
+            !/\brenderInstructions\b|\brenderPreview\b|\bparseRendered\b/.test(validator),
+            'validator.ts must not call the renderer: the pipeline composes them',
+        );
+        // The renderer never validates, and cannot change a finding or a rule.
+        assert.ok(
+            !/\brunDeterministicChecks\b|\bvalidateInstructions\b|\bbudgetFindings\b|\bevaluateBudget\b/.test(formatter),
+            'formatter.ts must not call the validator',
+        );
+        // One byte counter for the feature, and it lives in the renderer.
+        assert.ok(validator.includes('utf8Bytes'), 'the validator reuses the renderer\'s byte counter');
+    });
+
+    test('the two modules actually load and run in a plain Node process', () => {
+        // The compiled output, not the sources: this is the same code the extension
+        // loads, and a `vscode` import anywhere in the graph would make `require`
+        // throw `Cannot find module 'vscode'`.
+        const formatterPath = path.join(REPO_ROOT, 'out', 'src', 'instructions', 'formatter.js');
+        const validatorPath = path.join(REPO_ROOT, 'out', 'src', 'instructions', 'validator.js');
+        assert.ok(fs.existsSync(formatterPath), 'expected the compiled formatter (run `npm run build`)');
+        assert.ok(fs.existsSync(validatorPath), 'expected the compiled validator (run `npm run build`)');
+
+        const script = [
+            `const formatter = require(${JSON.stringify(formatterPath)});`,
+            `const validator = require(${JSON.stringify(validatorPath)});`,
+            "const formatted = formatter.renderInstructions({",
+            "  rules: [{ instructionId: 'a', wording: 'Always write tests.', category: 'testing' }],",
+            "  target: 'copilot',",
+            '});',
+            "if (!formatted.markdown.includes('- Always write tests.')) { throw new Error('render failed'); }",
+            'validator.validateInstructions({',
+            "  rules: [{ instructionId: 'a', wording: 'Always write tests.' }],",
+            '  budget: validator.evaluateBudget({ rendered: formatted.markdown, rules: [] }),',
+            '}).then(report => {',
+            '  if (report.adjudication.status !== "unavailable") { throw new Error("expected no model"); }',
+            '  process.stdout.write("phase3-ok");',
+            '});',
+        ].join('\n');
+
+        const output = childProcess.execFileSync(process.execPath, ['-e', script], {
+            encoding: 'utf8',
+            timeout: 30_000,
+            windowsHide: true,
+        });
+        assert.strictEqual(output.trim(), 'phase3-ok');
     });
 });
 

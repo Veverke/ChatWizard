@@ -1,0 +1,39 @@
+{
+  "description": "Phase 3 golden-render fixture. The wordings are the approved text; the goldens are what a deterministic renderer is allowed to produce from them (no added obligation words, no reformulation, fixed taxonomy order).",
+  "title": "Chat Wizard team instructions",
+  "appliesTo": [
+    "**/*.ts"
+  ],
+  "rules": [
+    {
+      "instructionId": "instr_a2",
+      "wording": "Prefer small, single-purpose modules.",
+      "category": "modularity",
+      "scope": "workspace"
+    },
+    {
+      "instructionId": "instr_a1",
+      "wording": "Always write tests for new behaviour.",
+      "category": "testing",
+      "scope": "workspace"
+    },
+    {
+      "instructionId": "instr_a5",
+      "wording": "Explain a non-obvious decision in one sentence.",
+      "category": "reasoning",
+      "scope": "workspace"
+    },
+    {
+      "instructionId": "instr_a4",
+      "wording": "When working on the MCP server, keep tool descriptions short.",
+      "category": "process",
+      "scope": "workspace"
+    },
+    {
+      "instructionId": "instr_a3",
+      "wording": "Never commit a failing build.",
+      "category": "reliability",
+      "scope": "workspace"
+    }
+  ]
+}

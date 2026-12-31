@@ -1,17 +1,22 @@
 // src/instructions/formatterStub.ts
 //
-// The Phase 3 formatter *contract*, stubbed.
+// The Phase 1 *budget* contract, now backed by the real renderer.
 //
-// Phase 1 has to answer "how big is the effective set" before a formatter exists,
-// and the honest answer includes the bytes a formatter adds: headings,
-// separators, bullet markers. So this module freezes the shape —
-// `renderForBudget(entries) -> { text, bytes, wordingBytes, overheadBytes }` —
-// and implements the smallest deterministic renderer that satisfies it. Phase 3
-// replaces the body; a Phase 1 test that asserts the *contract* (bytes are the
-// UTF-8 length of the rendered text, overhead is the difference) keeps passing.
+// Phase 1 had to answer "how big is the effective set" before a formatter existed,
+// so this module froze the shape — `renderForBudget(entries) -> { text, bytes,
+// wordingBytes, overheadBytes }` — and implemented the smallest deterministic
+// renderer that satisfied it. Phase 3 built the deployable renderer
+// (`formatter.ts`), and this file is now a thin adapter over it: the budget is
+// measured with the same code that writes the document, so the two figures cannot
+// drift apart.
 //
-// Deterministic by construction: fixed scope order, fixed separators, no
-// timestamps, no environment lookups.
+// The published shape is unchanged on purpose (`FORMATTER_CONTRACT_VERSION` 1,
+// scope-grouped sections, byte-identical output for the same entries), because the
+// Phase 1 tests and the inspect report both rest on it. The renderer's own,
+// category-grouped contract is `RENDER_CONTRACT_VERSION` in `formatter.ts`.
+
+import { renderInstructions, utf8Bytes } from './formatter';
+import type { InstructionScope } from './registry';
 
 /** Bumped when the rendered shape changes in a way a caller must know about. */
 export const FORMATTER_CONTRACT_VERSION = 1;
@@ -23,7 +28,8 @@ export interface BudgetRenderEntry {
     scope: string;
 }
 
-export interface FormattedInstructions {
+/** The budget renderer's result: the document plus its size accounting. */
+export interface BudgetRender {
     /** The rendered document. */
     text: string;
     /** Exact UTF-8 byte length of {@link text}. */
@@ -36,60 +42,39 @@ export interface FormattedInstructions {
     rules: number;
 }
 
-/** Fixed order and wording of the stub's section headings. */
-const SECTIONS: ReadonlyArray<{ scope: string; heading: string }> = [
-    { scope: 'workspace', heading: '## Workspace instructions' },
-    { scope: 'project', heading: '## Nested project instructions' },
-    { scope: 'global', heading: '## User instructions' },
-];
+/** @deprecated The Phase 1 name of {@link BudgetRender}; kept so old imports compile. */
+export type FormattedInstructions = BudgetRender;
 
-/** Bytes of a string as UTF-8, the only size figure in this feature that is exact. */
-export function utf8Bytes(text: string): number {
-    return Buffer.byteLength(text, 'utf8');
-}
+// One byte counter for the whole feature: re-exported so nobody grows a second.
+export { utf8Bytes };
 
 /**
  * Renders the rules that would be sent, in a fixed order, for size accounting.
  *
  * Wording is never altered: a rule is emitted verbatim after a `- ` marker, so
- * the "bytes minus wording bytes equals overhead" invariant is checkable.
+ * the "bytes minus wording bytes equals overhead" invariant is checkable. A rule
+ * whose wording cannot be copied verbatim (empty, or carrying its own list marker)
+ * contributes no line, and the caller still counts it in its own set — the budget
+ * never silently shrinks a rule set.
  */
-export function renderForBudget(entries: readonly BudgetRenderEntry[]): FormattedInstructions {
-    const blocks: string[] = [];
-    let wordingBytes = 0;
-    let rules = 0;
-
-    for (const section of SECTIONS) {
-        const sectionEntries = entries.filter(entry => entry.scope === section.scope);
-        if (sectionEntries.length === 0) { continue; }
-        const lines = [section.heading, ''];
-        for (const entry of sectionEntries) {
-            lines.push(`- ${entry.wording}`);
-            wordingBytes += utf8Bytes(entry.wording);
-            rules++;
-        }
-        blocks.push(lines.join('\n'));
-    }
-
-    // Rules whose scope the stub does not know are still counted, never dropped.
-    const other = entries.filter(entry => !SECTIONS.some(section => section.scope === entry.scope));
-    if (other.length > 0) {
-        const lines = ['## Other instructions', ''];
-        for (const entry of other) {
-            lines.push(`- ${entry.wording}`);
-            wordingBytes += utf8Bytes(entry.wording);
-            rules++;
-        }
-        blocks.push(lines.join('\n'));
-    }
-
-    const text = blocks.length > 0 ? `${blocks.join('\n\n')}\n` : '';
-    const bytes = utf8Bytes(text);
+export function renderForBudget(entries: readonly BudgetRenderEntry[]): BudgetRender {
+    const rendered = renderInstructions({
+        rules: entries.map((entry, index) => ({
+            // The budget has no instruction ids; the id is only the renderer's
+            // de-duplication key, so an index keeps every entry written.
+            instructionId: `budget_${index}`,
+            wording: entry.wording,
+            scope: entry.scope as InstructionScope,
+        })),
+        // Scope grouping preserves the Phase 1 bytes exactly.
+        grouping: 'scope',
+        target: 'copilot',
+    });
     return {
-        text,
-        bytes,
-        wordingBytes,
-        overheadBytes: bytes - wordingBytes,
-        rules,
+        text: rendered.markdown,
+        bytes: rendered.bytes,
+        wordingBytes: rendered.wordingBytes,
+        overheadBytes: rendered.overhead,
+        rules: rendered.rules.length,
     };
 }
