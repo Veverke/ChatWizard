@@ -594,6 +594,11 @@
         "category": "Chat Wizard"
       },
       {
+        "command": "chatwizard.instructions.inspect",
+        "title": "Inspect Effective Instructions",
+        "category": "Chat Wizard"
+      },
+      {
         "command": "chatwizard.addTag",
         "title": "Add Tag to Session",
         "category": "Chat Wizard"
@@ -1660,6 +1665,10 @@
           "when": "false"
         },
         {
+          "command": "chatwizard.instructions.inspect",
+          "when": "false"
+        },
+        {
           "command": "chatwizard.addTag",
           "when": "false"
         },
@@ -2205,6 +2214,23 @@
             "type": "boolean",
             "default": false,
             "markdownDescription": "When `true`, the **Chat Wizard: Rotate MCP Token** command (`chatwizard.rotateMcpToken`) is permitted to generate a new MCP bearer token, immediately invalidating the previous one. All AI tools configured with the old token must be reconfigured after rotation."
+          }
+        }
+      },
+      {
+        "title": "Chat Wizard: Instructions",
+        "properties": {
+          "chatwizard.instructions.budget.warnTokens": {
+            "type": "number",
+            "default": 2000,
+            "minimum": 0,
+            "markdownDescription": "Soft budget for the instruction set that applies to the selected agent harness: the Effective Instructions report turns yellow above this figure. The value is an **estimate** (`≈ tokens`, ±10%), never a hard cap, and it is shown next to an exact byte count. No vendor publishes a limit for instruction files, so 2,000 is a judgement call rather than a documented threshold."
+          },
+          "chatwizard.instructions.budget.blockTokens": {
+            "type": "number",
+            "default": 8000,
+            "minimum": 0,
+            "markdownDescription": "Blocking budget for the instruction set: the Effective Instructions report is marked red above this figure and deployment requires an explicit override. Also an **estimate** (`≈ tokens`, ±10%) — raising it never truncates a rule, it only stops reporting a warning state as acceptable."
           }
         }
       },

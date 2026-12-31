@@ -148,3 +148,69 @@ suite('instructionsBoundaries', () => {
         assert.deepStrictEqual(violations, [], `forbidden coupling:\n${formatViolations(violations)}`);
     });
 });
+
+// ── Phase 1 additions: the read-only core stays read-only, and host-free ──────
+
+/** The only module of the feature allowed to touch `vscode` (P1-E's plumbing). */
+const HOST_MODULE = 'inspectCommand.ts';
+
+/** Modules that read the filesystem and must therefore never write to it. */
+const READ_ONLY_MODULES: readonly string[] = [
+    'ingest.ts',
+    'effectiveSet.ts',
+    'report.ts',
+    'ruleSpans.ts',
+    'frontmatter.ts',
+    'globMatch.ts',
+    'ruleKey.ts',
+    'formatterStub.ts',
+    'textLines.ts',
+    path.join('adapters', 'types.ts'),
+    path.join('adapters', 'fs.ts'),
+    path.join('adapters', 'helpers.ts'),
+    path.join('adapters', 'index.ts'),
+    path.join('adapters', 'copilot.ts'),
+    path.join('adapters', 'claude.ts'),
+    path.join('adapters', 'codex.ts'),
+];
+
+suite('instructionsBoundaries — host-free, read-only core', () => {
+    /** Source text of one module of the feature. */
+    function readModule(relative: string): string {
+        const full = path.join(INSTRUCTIONS_DIR, relative);
+        assert.ok(fs.existsSync(full), `expected ${relative} to exist`);
+        return fs.readFileSync(full, 'utf8');
+    }
+
+    test('exactly one module imports `vscode`, and it is the command wiring', () => {
+        const importers = listTypeScriptFiles(INSTRUCTIONS_DIR)
+            .filter(file => /from\s+'vscode'|require\(\s*'vscode'\s*\)/.test(fs.readFileSync(file, 'utf8')))
+            .map(file => path.basename(file))
+            .sort();
+        assert.deepStrictEqual(
+            importers,
+            [HOST_MODULE],
+            'the adapters, ingest and resolver must run under plain Node, as the fixture tests assume',
+        );
+    });
+
+    test('no read-only module can write: the seam has no write method and nobody reaches around it', () => {
+        const writeCall = /\bwriteFile\b|\bappendFile\b|\bcreateWriteStream\b|\bmkdir\b|\brmSync\b|\bunlink\b/;
+        for (const module of new Set(READ_ONLY_MODULES)) {
+            const source = readModule(module);
+            assert.ok(
+                !writeCall.test(source),
+                `${module} must not write: Path 1 has no write path at all`,
+            );
+        }
+    });
+
+    test('the read-only modules declare the seam rather than importing `fs` for writes', () => {
+        const fsImporters = READ_ONLY_MODULES
+            .filter(module => /from\s+'fs'/.test(readModule(module)))
+            .map(module => path.basename(module));
+        // Only the production seam implementation may import `fs`, and only to read.
+        assert.deepStrictEqual(fsImporters, ['fs.ts']);
+    });
+});
+

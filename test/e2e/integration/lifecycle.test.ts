@@ -46,6 +46,8 @@ const EXPECTED_COMMANDS = [
     'chatwizard.rotateMcpToken',
     'chatwizard.connectCopilot',
     'chatwizard.setupGlobalInstructions',
+    // 1.9.x instructions manager (Phase 1) — read-only effective-set report.
+    'chatwizard.instructions.inspect',
     // 1.8.4 addition — an explicit update check, because VS Code's own Auto
     // Update stays off for a VSIX install (the version is pinned).
     'chatwizard.checkForUpdates',

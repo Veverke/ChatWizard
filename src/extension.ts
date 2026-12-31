@@ -92,6 +92,7 @@ import {
     type GlobalInstructionsResult,
 } from './mcp/globalInstructions';
 import { ManifestStore } from './instructions/manifest';
+import { registerInstructionsInspectCommand } from './instructions/inspectCommand';
 import { McpAuthManager } from './mcp/mcpAuthManager';
 import { McpConfigHelper, McpConfigTarget } from './mcp/mcpConfigHelper';
 import { SearchTool } from './mcp/tools/searchTool';
@@ -3995,6 +3996,11 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
             await setupGlobalCopilotInstructions(context, channel);
         })
     );
+
+    // ── Instructions manager (Phase 1): read-only effective-set report ────────
+    // One line of activation for the whole feature: everything it needs lives in
+    // `src/instructions/`, and nothing here reads chat data.
+    registerInstructionsInspectCommand(context);
 
     // Build the workspace scope manager (persists scope across VS Code restarts).
     const scopeManager = new WorkspaceScopeManager(context);

@@ -81,6 +81,8 @@ const EXPECTED_LEAF_COMMANDS: ReadonlySet<string> = new Set([
     'chatwizard.copyMcpConfig',
     'chatwizard.rotateMcpToken',
     'chatwizard.setupGlobalInstructions',
+    // Instructions manager (Phase 1): the read-only effective-set report.
+    'chatwizard.instructions.inspect',
     'chatwizard.connectCopilot',
     'chatwizard.showFileHistory',
     'chatwizard.checkForUpdates',
