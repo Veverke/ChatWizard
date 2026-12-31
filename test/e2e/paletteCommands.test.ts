@@ -83,6 +83,8 @@ const EXPECTED_LEAF_COMMANDS: ReadonlySet<string> = new Set([
     'chatwizard.setupGlobalInstructions',
     // Instructions manager (Phase 1): the read-only effective-set report.
     'chatwizard.instructions.inspect',
+    // Instructions manager (Phase 2): streaming discovery from the history.
+    'chatwizard.instructions.discover',
     'chatwizard.connectCopilot',
     'chatwizard.showFileHistory',
     'chatwizard.checkForUpdates',

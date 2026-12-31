@@ -124,7 +124,12 @@ suite('instructionsBoundaries', () => {
     test('the scanned set is real (the Phase 0 modules exist)', () => {
         const files = listTypeScriptFiles(INSTRUCTIONS_DIR);
         assert.ok(files.length >= 5, `expected the src/instructions modules, found ${files.length}`);
-        for (const required of ['hash.ts', 'paths.ts', 'jsonStore.ts', 'registry.ts', 'manifest.ts']) {
+        for (const required of [
+            'hash.ts', 'paths.ts', 'jsonStore.ts', 'registry.ts', 'manifest.ts',
+            // Phase 2
+            'discovery.ts', 'discoveryState.ts', 'discoveryText.ts', 'llm.ts', 'llmPrompt.ts',
+            'sessionIndexSource.ts',
+        ]) {
             assert.ok(
                 files.some(file => path.basename(file) === required),
                 `${required} is missing from src/instructions`,
@@ -151,8 +156,14 @@ suite('instructionsBoundaries', () => {
 
 // ── Phase 1 additions: the read-only core stays read-only, and host-free ──────
 
-/** The only module of the feature allowed to touch `vscode` (P1-E's plumbing). */
-const HOST_MODULE = 'inspectCommand.ts';
+/**
+ * The only modules of the feature allowed to touch `vscode` (the command wiring).
+ *
+ * Phase 2 added the discovery command, so the boundary is now a *named list*
+ * rather than a single file: the adapters, the scanner, the state store, the LLM
+ * seam and the safety lint must still run under plain Node.
+ */
+const HOST_MODULES: readonly string[] = ['inspectCommand.ts', 'discoverCommand.ts'];
 
 /** Modules that read the filesystem and must therefore never write to it. */
 const READ_ONLY_MODULES: readonly string[] = [
@@ -182,15 +193,15 @@ suite('instructionsBoundaries — host-free, read-only core', () => {
         return fs.readFileSync(full, 'utf8');
     }
 
-    test('exactly one module imports `vscode`, and it is the command wiring', () => {
+    test('only the command-wiring modules import `vscode`', () => {
         const importers = listTypeScriptFiles(INSTRUCTIONS_DIR)
             .filter(file => /from\s+'vscode'|require\(\s*'vscode'\s*\)/.test(fs.readFileSync(file, 'utf8')))
             .map(file => path.basename(file))
             .sort();
         assert.deepStrictEqual(
             importers,
-            [HOST_MODULE],
-            'the adapters, ingest and resolver must run under plain Node, as the fixture tests assume',
+            [...HOST_MODULES].sort(),
+            'the adapters, scanner, state store and resolver must run under plain Node, as the fixture tests assume',
         );
     });
 
@@ -211,6 +222,111 @@ suite('instructionsBoundaries — host-free, read-only core', () => {
             .map(module => path.basename(module));
         // Only the production seam implementation may import `fs`, and only to read.
         assert.deepStrictEqual(fsImporters, ['fs.ts']);
+    });
+});
+
+
+// ── Phase 2 additions: streaming, no embeddings, one cross-feature import ─────
+
+/** Modules that scan chat history and must therefore stay dependency-free. */
+const DISCOVERY_MODULES: readonly string[] = [
+    'discovery.ts',
+    'discoveryText.ts',
+    'discoveryState.ts',
+    'discoverySource.ts',
+    'llm.ts',
+    'llmPrompt.ts',
+    'sessionIndexSource.ts',
+];
+
+suite('instructionsBoundaries — discovery has no memory or feature shortcuts', () => {
+    function sourceOf(relative: string): string {
+        const full = path.join(INSTRUCTIONS_DIR, relative);
+        assert.ok(fs.existsSync(full), `expected ${relative} to exist`);
+        return fs.readFileSync(full, 'utf8');
+    }
+
+    test('the scan does not call `getAllPrompts()` (it caches every prompt body)', () => {
+        // A *call*, not a mention: the modules document why they avoid it.
+        const offenders = listTypeScriptFiles(INSTRUCTIONS_DIR)
+            .filter(file => /\.getAllPrompts\s*\(/.test(fs.readFileSync(file, 'utf8')))
+            .map(file => path.relative(REPO_ROOT, file));
+        assert.deepStrictEqual(
+            offenders,
+            [],
+            'discovery must hydrate one body at a time, not materialise the corpus',
+        );
+    });
+
+    test('no module of the feature depends on an embeddings model', () => {
+        const offenders = listTypeScriptFiles(INSTRUCTIONS_DIR)
+            .filter(file => fs.readFileSync(file, 'utf8').includes('@xenova/transformers'))
+            .map(file => path.relative(REPO_ROOT, file));
+        assert.deepStrictEqual(
+            offenders,
+            [],
+            'semantic grouping is Phase 3 work with a deterministic fallback; discovery may not assume an embedding model',
+        );
+    });
+
+    test('no discovery module reaches for the filesystem or the host directly', () => {
+        for (const module of DISCOVERY_MODULES) {
+            const source = sourceOf(module);
+            assert.ok(!/from\s+'fs'/.test(source), `${module} must write through JsonStore, never fs`);
+            assert.ok(!/from\s+'vscode'/.test(source), `${module} must stay host-free`);
+        }
+    });
+
+    test('the transport is loaded lazily, so a heuristics-only scan needs no host', () => {
+        const source = sourceOf('discovery.ts');
+        // A static value import would pull `analytics/freeModel` → `vscode` into
+        // every heuristics-only run (and into the precision study, which executes
+        // under plain Node).
+        assert.ok(
+            !/import\s+(?!type\b)[^;']*from\s+'\.\/llm(?:\.js)?'/.test(source),
+            'discovery.ts must not import the transport at module load: use `import type` or a dynamic import',
+        );
+        assert.ok(
+            /import\(\s*'\.\/llm(?:\.js)?'\s*\)/.test(source),
+            'discovery.ts must load the transport dynamically, once, when the model stage is allowed',
+        );
+        // The pure half stays free of the analytics feature on purpose. Check the
+        // import specifiers, not the prose that explains the split.
+        assert.ok(
+            !/from\s+'[^']*analytics\//.test(sourceOf('llmPrompt.ts')),
+            'llmPrompt.ts must stay free of the analytics feature, so it loads under plain Node',
+        );
+    });
+
+    test('only the documented cross-feature imports exist', () => {
+        /** The complete allow-list: target → the modules permitted to import it. */
+        const allowed: Record<string, readonly string[]> = {
+            'analytics/freeModel': ['llm.ts'],
+            'index/sessionIndex': ['sessionIndexSource.ts', 'discoverCommand.ts'],
+        };
+        const srcDir = path.join(REPO_ROOT, 'src');
+        const violations: string[] = [];
+        for (const file of listTypeScriptFiles(INSTRUCTIONS_DIR)) {
+            const relative = path.relative(INSTRUCTIONS_DIR, file).replace(/\\/g, '/');
+            const source = fs.readFileSync(file, 'utf8');
+            for (const match of source.matchAll(/from\s+'(\.\.[^']+)'/g)) {
+                const resolved = path.resolve(path.dirname(file), match[1]);
+                // Imports inside the feature are its own business.
+                if (!path.relative(INSTRUCTIONS_DIR, resolved).startsWith('..')) { continue; }
+                const target = path.relative(srcDir, resolved).replace(/\\/g, '/');
+                // Shared infrastructure — types and utilities — is not a feature.
+                if (/^(types|utils)(\/|$)/.test(target)) { continue; }
+                if (!(allowed[target] ?? []).includes(relative)) {
+                    violations.push(`${relative} imports ${match[1]}`);
+                }
+            }
+        }
+        assert.deepStrictEqual(
+            violations,
+            [],
+            `undeclared cross-feature import(s):\n${violations.join('\n')}`,
+        );
+        assert.ok(/analytics\/freeModel/.test(sourceOf('llm.ts')));
     });
 });
 

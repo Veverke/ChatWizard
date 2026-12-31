@@ -139,6 +139,7 @@ export const PALETTE_CATEGORIES: readonly PaletteCategory[] = [
             { commandId: 'chatwizard.rotateMcpToken',          label: 'Rotate MCP Token',               icon: '$(sync)'          },
             { commandId: 'chatwizard.setupGlobalInstructions', label: 'Set Up Global Copilot Instructions', icon: '$(book)'       },
             { commandId: 'chatwizard.instructions.inspect',    label: 'Inspect Effective Instructions',     icon: '$(checklist)'  },
+    { commandId: 'chatwizard.instructions.discover',   label: 'Discover AI Instructions',           icon: '$(search)'     },
             { commandId: 'chatwizard.connectCopilot',          label: 'Connect GitHub Copilot',          icon: '$(broadcast)'     },
             { commandId: 'chatwizard.showFileHistory',         label: 'Show File Session History',       icon: '$(history)'       },
             { commandId: 'chatwizard.checkForUpdates',         label: 'Check for Updates',               icon: '$(cloud-download)' },

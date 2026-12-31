@@ -484,6 +484,24 @@ export class SessionIndex {
     }
 
     /**
+     * Drops a resident body that was explicitly marked reloadable.
+     *
+     * Phase 2's discovery scan hydrates one session at a time and hands it back
+     * when its messages have been processed (work plan §5.5: the index caches
+     * every hydrated body, so a scan that kept them would be the memory cliff
+     * `getAllPrompts()` causes). Only a body that was persisted — therefore
+     * reloadable through `_bodyLoader` — is dropped: a session that was parsed but
+     * never written to the cache is left alone, exactly like the LRU budget.
+     *
+     * Returns true when a body was dropped.
+     */
+    releaseBody(sessionId: string): boolean {
+        if (!this._bodies.has(sessionId)) { return false; }
+        if (!this._rehydratableBodies.has(sessionId)) { return false; }
+        return this._bodies.delete(sessionId);
+    }
+
+    /**
      * Remove a session by id.
      * Returns true if the session existed and was removed, false otherwise.
      */

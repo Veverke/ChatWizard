@@ -93,6 +93,7 @@ import {
 } from './mcp/globalInstructions';
 import { ManifestStore } from './instructions/manifest';
 import { registerInstructionsInspectCommand } from './instructions/inspectCommand';
+import { registerInstructionsDiscoverCommand } from './instructions/discoverCommand';
 import { McpAuthManager } from './mcp/mcpAuthManager';
 import { McpConfigHelper, McpConfigTarget } from './mcp/mcpConfigHelper';
 import { SearchTool } from './mcp/tools/searchTool';
@@ -4001,6 +4002,9 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     // One line of activation for the whole feature: everything it needs lives in
     // `src/instructions/`, and nothing here reads chat data.
     registerInstructionsInspectCommand(context);
+    // Phase 2: discovery from the indexed history. Registration only — the scan
+    // runs when the command is invoked, never at activation.
+    registerInstructionsDiscoverCommand(context, index);
 
     // Build the workspace scope manager (persists scope across VS Code restarts).
     const scopeManager = new WorkspaceScopeManager(context);

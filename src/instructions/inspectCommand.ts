@@ -55,7 +55,7 @@ export interface InspectCommandArgs {
 }
 
 /** `vscode.workspace.fs` behind the read-only seam. */
-function createVsCodeInstructionFs(): InstructionFs {
+export function createVsCodeInstructionFs(): InstructionFs {
     return {
         readFile: async (filePath) => {
             const bytes = await vscode.workspace.fs.readFile(vscode.Uri.file(filePath));
@@ -88,7 +88,7 @@ function createVsCodeInstructionFs(): InstructionFs {
 }
 
 /** The home directory the harnesses read user scope from. */
-function resolveUserHome(): string | undefined {
+export function resolveUserHome(): string | undefined {
     const fromEnv = process.env.USERPROFILE ?? process.env.HOME;
     if (fromEnv && fromEnv.trim().length > 0) { return fromEnv; }
     try {

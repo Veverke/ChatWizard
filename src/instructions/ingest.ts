@@ -321,7 +321,12 @@ export async function ingestExistingInstructions(input: IngestInput): Promise<In
         rejected,
         unreadable,
         notes,
-        suppression: buildSuppressionIndex(rules),
+        // The files are carried into the index so a Phase 2 candidate can name
+        // *which* instruction file already says the same thing.
+        suppression: buildSuppressionIndex(rules.map(rule => ({
+            ...rule,
+            files: rule.sources.map(source => source.file),
+        }))),
     };
 }
 

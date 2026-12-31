@@ -20,6 +20,15 @@ export const REGISTRY_FILENAME = 'registry.json';
 /** Which files Chat Wizard owns, and the hash/revision it wrote. */
 export const MANIFEST_FILENAME = 'manifest.json';
 
+/**
+ * Per-session scan fingerprints, statuses and the resume checkpoint (Phase 2).
+ *
+ * Separate from the registry on purpose: discovery can abandon a scan at any
+ * point without touching approved wording, and a corrupt checkpoint costs a
+ * re-scan, not a lost rule.
+ */
+export const SCAN_STATE_FILENAME = 'scan-state.json';
+
 /** The directory the stores live in: `<globalStorage>/instructions`. */
 export function instructionsDir(storageDir: string): string {
     return path.join(storageDir, INSTRUCTIONS_DIR_NAME);
@@ -33,6 +42,11 @@ export function registryPath(storageDir: string): string {
 /** `manifest.json` inside {@link instructionsDir}. */
 export function manifestPath(storageDir: string): string {
     return path.join(instructionsDir(storageDir), MANIFEST_FILENAME);
+}
+
+/** `scan-state.json` inside {@link instructionsDir}. */
+export function scanStatePath(storageDir: string): string {
+    return path.join(instructionsDir(storageDir), SCAN_STATE_FILENAME);
 }
 
 /**

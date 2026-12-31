@@ -77,6 +77,41 @@ export interface InstructionEvidenceRef {
     quote?: string;
     sessionTruncated?: boolean;
     messageSkipped?: boolean;
+    /**
+     * Phase 2: the quote could not be re-found in the session on a later pass
+     * (a re-parsed or deleted chat, or an edited message).
+     *
+     * A stale ref is *flagged*, never silently dropped — the same discipline the
+     * deployment manifest applies to file hashes: a rule whose justification no
+     * longer exists is something the user has to look at, not something to lose.
+     */
+    stale?: boolean;
+    /** Why the ref is stale, in one sentence. */
+    staleReason?: string;
+    /** Phase 2: which endorsement/directive signal this particular quote matched. */
+    matchedRule?: string;
+}
+
+/** One thing the safety lint found in a proposed rule (Phase 2 / P2-D). */
+export interface InstructionSafetyFinding {
+    /** `command` (executable), `url`, `credential`, `permission` (changes a gate). */
+    kind: 'command' | 'url' | 'credential' | 'permission';
+    /** The lint rule that matched (`pipe-to-shell`, `http-url`, `auto-approve`, …). */
+    rule: string;
+    /** The text that matched, so the reason is inspectable. */
+    found: string;
+}
+
+/** The existing instruction that already says the same thing (P2-D suppression). */
+export interface InstructionSuppression {
+    /** `existing_…` ids of the rules that already carry this wording. */
+    ruleIds: string[];
+    /** The instruction files that carry them. */
+    files: string[];
+    /** `exact` when the normalised wording is identical, `near` for a near-duplicate. */
+    match: 'exact' | 'near';
+    /** Overlap figure for a `near` match (`0..1`), omitted for `exact`. */
+    similarity?: number;
 }
 
 /** Free-text qualifiers kept verbatim plus structured globs. */
@@ -110,7 +145,40 @@ export interface InstructionRecord {
     revision: number;
     /** Managed files that carry it — added on deploy, never a source of truth. */
     deployment?: string[];
+    // ── Phase 2 (discovery) fields, published for the Phase 4 review UI ──────
+    /**
+     * The endorsement rule that decided `confidence.evidenceType`, e.g.
+     * `directive:from-now-on`, `correction:rejects-previous-assistant-turn`,
+     * `repetition:independent-sessions`. Stored so the UI can explain a score
+     * instead of showing a bare number.
+     */
+    endorsementRule?: string;
+    /**
+     * Directive-lexicon ids that matched the wording (`always`, `instead-of`, …).
+     *
+     * Persisted so a resumed scan can re-derive the same score from the record
+     * alone — otherwise an interrupted run would converge on different
+     * confidences than an uninterrupted one.
+     */
+    signals?: string[];
+    /** How many independent sessions carry the wording (`repetition` needs ≥ 2). */
+    evidenceSessions?: number;
+    /** True when some evidence came from a truncated transcript or a skipped turn. */
+    partialEvidence?: boolean;
+    /**
+     * True when the rule needs a distinct "I understand the risk" confirmation
+     * rather than the ordinary approve path (executable commands, URLs,
+     * credential-like strings, permission-changing phrases).
+     */
+    requiresExplicitConfirmation?: boolean;
+    /** What the safety lint matched; empty when nothing did. */
+    safety?: InstructionSafetyFinding[];
+    /** Set when a rule that already exists in an instruction file says the same thing. */
+    suppressedBy?: InstructionSuppression;
+    /** Workspace roots the evidence came from, sorted; empty for a global rule. */
+    workspacePaths?: string[];
 }
+
 
 /** An approved wording change, kept so a deployment can be explained later. */
 export interface RegistryRevision {

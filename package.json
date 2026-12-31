@@ -599,6 +599,11 @@
         "category": "Chat Wizard"
       },
       {
+        "command": "chatwizard.instructions.discover",
+        "title": "Discover AI Instructions",
+        "category": "Chat Wizard"
+      },
+      {
         "command": "chatwizard.addTag",
         "title": "Add Tag to Session",
         "category": "Chat Wizard"
@@ -1669,6 +1674,10 @@
           "when": "false"
         },
         {
+          "command": "chatwizard.instructions.discover",
+          "when": "false"
+        },
+        {
           "command": "chatwizard.addTag",
           "when": "false"
         },
@@ -2231,6 +2240,17 @@
             "default": 8000,
             "minimum": 0,
             "markdownDescription": "Blocking budget for the instruction set: the Effective Instructions report is marked red above this figure and deployment requires an explicit override. Also an **estimate** (`≈ tokens`, ±10%) — raising it never truncates a rule, it only stops reporting a warning state as acceptable."
+          },
+          "chatwizard.instructions.discovery.useLlm": {
+            "type": "boolean",
+            "default": true,
+            "markdownDescription": "Allow **Discover AI Instructions** to send your own chat turns to a model for extraction. Off means discovery makes **zero** model calls and runs on the deterministic directive filter alone; the report always says which one happened. Consent to send turns is asked separately and recorded in `registry.json`, and an assistant's text is never a source for a rule either way."
+          },
+          "chatwizard.instructions.discovery.sinceDays": {
+            "type": "number",
+            "default": 0,
+            "minimum": 0,
+            "markdownDescription": "How far back discovery looks, in days. `0` scans the whole indexed history. A scan of a very large history can take minutes and holds only one chat body at a time; lower this figure to bound the work."
           }
         }
       },
